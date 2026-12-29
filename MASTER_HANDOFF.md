@@ -20,7 +20,7 @@
 | 自定义语音包与普通话拼接 | 已完成并实测 | 本机离线 WAV/MP3/文件夹/ZIP 安全导入、1~99 拼接、单条替换即时生效、停车高优先级抢占 |
 | 极简驾驶悬浮窗 + 初始化向导 | 已完成并实测 | 无边框/半透明/置顶/鼠标穿透/不抢焦点/无灯平滑隐藏/自由拖动缩放/位置记忆/中文三步向导 |
 | 插件一键管理与独立更新 | 已完成并实测 | 游戏运行保护、SHA-256 备份清单、多版本 `vendor/ets2la_sdk_*` 自动匹配与界面导入更新 |
-| 绿色便携版打包（PyInstaller） | 已完成并独立解压实测 | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码；**待解决默认语音再分发授权后再上传公开/远端二进制附件** |
+| 绿色便携版打包（PyInstaller） | 已完成并上传 Pre-release | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码与 HachiMic 官方预设 AI 合成语音（已移除 Windows TTS 音频），已上传至 `v1.0.0-beta` Pre-release 并附 SHA-256 校验文件 |
 
 ---
 
@@ -95,9 +95,8 @@ python scripts\build_portable_release.py
 2. **共享内存结构检查**：仅当 ETS2LA 上游改动共享内存结构体字段偏移时，才需同步更新 `src/ets2_greenlight/readers/*.py`。
 3. **地图格式版本号检查**：仅当 SCS 升级 `.base`（当前 v907）或 `.ppd`（当前 v25）二进制版本号时，才需更新 `src/ets2_greenlight/scs_map_parser.py` 并递增 `map_builder.py` 中的 `PARSER_VERSION`。
 
-### C. 公开分发绿色版 ZIP 前的必做事项
-1. **默认语音授权收口**：
-   - 当前本地测试包内置的自定义替换语音与 Windows 系统 TTS 语音未取得公开再分发授权，**暂未作为 GitHub Release 二进制附件上传**。
-   - 后续建议二选一：（1）录制/采购明确可分发（如 CC0 / 自录授权）的 19 条中文默认语音替换 `builtin_default`；（2）改为绿色版不含预设音频，首次启动向导中在本机调用 Windows 离线语音现场生成。
+### C. 正式公开仓库前的必做事项
+1. **默认语音署名与规范复核**：
+   - 绿色便携版内置的 19 条默认语音及兜底提示音均统一使用 [HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic) 官方预设音色（AI 合成，依据其 `presets/LICENSE.md` 允许用于游戏及相关作品并发行），已彻底替换移除 Windows 系统 TTS 音频。公开发布时请保持 AI 合成标识与 HachiMic 来源署名。
 2. **确定项目开源协议**：在公开仓库前由作者选定 `LICENSE`（如 MIT / Apache-2.0 / GPL-3.0）。
 3. **公开发布红线复核**：确认仓库与安装包中均不包含 `*.sqlite`、个人配置路径、个人录音、`logs/`、`backups/` 与任何凭据。

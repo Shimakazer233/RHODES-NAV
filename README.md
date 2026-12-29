@@ -110,7 +110,8 @@ python scripts\build_portable_release.py
 
 ---
 
-## 第三方许可与版权说明
+## 第三方许可、语音来源与版权说明
 
-- 本仓库**暂未指定项目自身开源许可证**（保留所有权利，待正式公开发布前由作者决定）。
-- 第三方开源依赖、插件与参考协议详见 [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)。
+- **项目自身协议**：本仓库**暂未指定项目自身开源许可证**（保留所有权利，待正式公开发布前由作者决定）。
+- **内置默认语音来源（AI 合成内容标识）**：绿色便携版内置的默认中文提示语音由开源项目 **[HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic)** 的官方预设音色 AI 合成生成，依据其[官方音色使用许可](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md)免费随本工具提供（绿色版已完全移除 Windows 系统自带 TTS 音频）；请勿将内置语音拆出单独售卖或用于收费代配服务。
+- 全部第三方开源组件、插件与参考协议详见 [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)。

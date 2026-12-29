@@ -40,13 +40,23 @@
 
 ---
 
-## 4. 语音素材与地图数据授权边界（暂不随源码库上传）
+## 4. 语音素材授权与地图数据合规说明
 
-- **语音音频文件（`assets/audio/*.wav`、`data/voice_packs/`）**：
-  - 由于 Windows 系统内置语音（`Microsoft Huihui Desktop`）及个人自定义替换录音的公开再分发授权不明确，本仓库**不上传任何音频二进制文件**，仅保留空白模板 `voice_pack_template/` 与生成脚本 `tools/generate_voice.py`。
-  - **本机获取方式**：
-    1. 运行 `python tools\generate_voice.py` 调用本机 Windows 离线语音生成基础提示音；
-    2. 或参考 `voice_pack_template/台词参考_README.txt` 录制/准备自有授权的 WAV/MP3，在界面「语音与地图」中一键导入。
-  - **公开发布二进制压缩包前置条件**：在对外公开分发含音频的绿色版 ZIP 前，应将内置语音替换为 CC0 / 自录明确授权人声，或改为首次启动时在玩家本机离线现场生成。
-- **地图索引与行驶数据（`data/*.sqlite`、`data/verified_timings.json`、`data/dlc_scan_cache.json`、`logs/`）**：
-  - 严禁上传或分发任何由游戏档案提取的地图索引或个人行程记录；全部由软件在玩家本机现场只读生成与保存。
+### 4.1 绿色便携版内置默认语音（AI 合成内容标识）
+
+| 项目 | 说明 |
+|---|---|
+| **音色来源** | 开源项目 **[HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic)** 官方预设音色（AI 合成语音，初始音色基于 Qwen3-TTS VoiceDesign） |
+| **官方许可** | [哈基米录音与配文使用许可（presets/LICENSE.md）](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md) |
+| **授权范围** | 全球、非独占、免许可费；官方明确允许将合成语音用于视频、游戏等作品并发布/发行，也允许免费分享 |
+| **使用限制与声明** | 本语音为 **AI 合成内容**，不代表获得 HachiMic 官方背书，不得冒充他人；未经原授权方书面同意，不得出售/出租该音色素材或基于其提供付费配音/代配服务。欢迎支持 HachiMic 原项目及原作者。 |
+| **随包范围** | 绿色便携版（`RHODES_NAV_v1.0.0-beta_win64.zip`）内置的 19 条默认语音（`data/voice_packs/builtin_default/`）及兜底语音（`assets/audio/green_soon_zh.wav`）**均统一使用 HachiMic 官方预设音色合成版本**；源码仓库仍保持纯文本轻量化，不直接提交 `.wav` 二进制。 |
+
+### 4.2 Windows 系统自带 TTS 语音核查结论（已从发行包移除）
+
+- 早期开发脚本 `tools/generate_voice.py` 调用的 Windows 系统自带离线语音（`Microsoft Huihui Desktop`）归属操作系统内置组件，微软未提供面向第三方软件打包再分发的明确授权。
+- 为确保发行包授权清晰无风险，**绿色便携版打包流程已将兜底文件 `assets/audio/green_soon_zh.wav` 替换为 HachiMic 官方预设音色合成的 `ready.wav`，安装包内不包含任何 Windows 系统 TTS 音频文件**；`tools/generate_voice.py` 仅保留作为源码开发者在本机离线自测的可选工具。
+
+### 4.3 地图索引与行驶数据
+
+- 严禁上传或分发任何由游戏档案提取的地图索引或个人行程记录（`data/*.sqlite`、`data/verified_timings.json`、`data/dlc_scan_cache.json`、`logs/`）；全部由软件在玩家本机现场只读生成与保存。

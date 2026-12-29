@@ -58,8 +58,11 @@ README_PORTABLE_ZH = """========================================================
   ETS2LA DLL/ZIP（或在 vendor\\ 下放入 ets2la_sdk_1.63\\），再点「一键安装插件」即可。
 - 地图 DLC 自动适配：新购官方地图 DLC 或地图 Mod 只需在界面点「重建地图索引」即可自动识别。
 
-【合规与隐私说明】
+【合规、语音来源与隐私说明】
 - 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
+- 内置默认中文语音由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
+  许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
+  提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
 - 第三方组件与开源许可详见 docs\\THIRD_PARTY_LICENSES.md。
 """
 
@@ -118,6 +121,12 @@ def _audit_release_dir(release_dir: Path) -> None:
         if not (release_dir / r).exists():
             raise RuntimeError(f"Release audit failed: missing required asset {r}")
 
+    # Verify fallback green_soon_zh.wav uses the HachiMic preset ready.wav (zero Windows TTS bundled)
+    ready_wav = release_dir / "data" / "voice_packs" / "builtin_default" / "processed" / "ready.wav"
+    fallback_wav = release_dir / "assets" / "audio" / "green_soon_zh.wav"
+    if ready_wav.read_bytes() != fallback_wav.read_bytes():
+        raise RuntimeError("Release audit failed: fallback green_soon_zh.wav does not match HachiMic ready.wav")
+
 
 def main() -> int:
     print(f"=== 构建 {RELEASE_NAME} ===")
@@ -151,15 +160,31 @@ def main() -> int:
     (RELEASE_DIR / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "config" / "config.example.json", RELEASE_DIR / "config" / "default_config.json")
 
-    # Legacy ready WAV fallback
-    (RELEASE_DIR / "assets" / "audio").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "assets" / "audio" / "green_soon_zh.wav", RELEASE_DIR / "assets" / "audio" / "green_soon_zh.wav")
-
-    # Builtin default voice pack (ONLY builtin_default, never user custom packs!)
+    # Builtin default voice pack (HachiMic official preset AI-synthesized voice; ONLY builtin_default)
+    builtin_dst = RELEASE_DIR / "data" / "voice_packs" / "builtin_default"
     _copy_clean_tree(
         ROOT / "data" / "voice_packs" / "builtin_default",
-        RELEASE_DIR / "data" / "voice_packs" / "builtin_default",
+        builtin_dst,
     )
+    # Normalize packaged builtin_default manifest metadata accurately (HachiMic AI-synthesized voice)
+    manifest_p = builtin_dst / "manifest.json"
+    if manifest_p.exists():
+        mdata = json.loads(manifest_p.read_text(encoding="utf-8"))
+        mdata["name"] = "默认离线语音 (HachiMic 预设 · AI合成)"
+        mdata["builtin"] = True
+        mdata["voice_source"] = "HachiMic Official Preset (AI-synthesized)"
+        mdata["voice_license_url"] = "https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md"
+        for clip_meta in mdata.get("clips", {}).values():
+            if isinstance(clip_meta, dict):
+                clip_meta["custom"] = False
+        manifest_p.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Use HachiMic preset ready.wav as legacy fallback green_soon_zh.wav (replaces Windows TTS completely)
+    (RELEASE_DIR / "assets" / "audio").mkdir(parents=True, exist_ok=True)
+    hachi_ready = builtin_dst / "processed" / "ready.wav"
+    if not hachi_ready.exists():
+        raise RuntimeError(f"Missing HachiMic ready.wav at {hachi_ready}")
+    shutil.copy2(hachi_ready, RELEASE_DIR / "assets" / "audio" / "green_soon_zh.wav")
 
     # Blank custom voice pack template
     _copy_clean_tree(ROOT / "voice_pack_template", RELEASE_DIR / "voice_pack_template")

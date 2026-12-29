@@ -1,0 +1,429 @@
+"""Pure-Python read-only reader for SCS Software HashFS (v1 & v2) and ZIP archives.
+
+Format specifications cross-referenced against MIT-licensed sk-zk/TruckLib.HashFs
+and Google's CityHash64 (MIT). Reads local user-owned ETS2 `.scs` and `.zip`
+archives strictly read-only without unpacking game assets to disk.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import struct
+from typing import BinaryIO
+import zipfile
+import zlib
+
+
+MASK64 = 0xFFFFFFFFFFFFFFFF
+_K0 = 0xC3A5C85C97CB3127
+_K1 = 0xB492B66FBE98F273
+_K2 = 0x9AE16A3B2F90404F
+_K3 = 0xC949D7C7509E6557
+_KMUL = 0x9DDFEA08EB382D69
+
+
+def _rot64(val: int, shift: int) -> int:
+    if shift == 0:
+        return val & MASK64
+    return ((val >> shift) | ((val << (64 - shift)) & MASK64)) & MASK64
+
+
+def _shift_mix(val: int) -> int:
+    return (val ^ (val >> 47)) & MASK64
+
+
+def _hash_len_16(u: int, v: int) -> int:
+    a = ((u ^ v) * _KMUL) & MASK64
+    a ^= a >> 47
+    b = ((v ^ a) * _KMUL) & MASK64
+    b ^= b >> 47
+    b = (b * _KMUL) & MASK64
+    return b
+
+
+def _fetch32(data: bytes, pos: int) -> int:
+    return struct.unpack_from("<I", data, pos)[0]
+
+
+def _fetch64(data: bytes, pos: int) -> int:
+    return struct.unpack_from("<Q", data, pos)[0]
+
+
+def _weak_hash_len_32(w: int, x: int, y: int, z: int, a: int, b: int) -> tuple[int, int]:
+    a = (a + w) & MASK64
+    b = _rot64((b + a + z) & MASK64, 21)
+    c = a
+    a = (a + x) & MASK64
+    a = (a + y) & MASK64
+    b = (b + _rot64(a, 44)) & MASK64
+    return ((a + z) & MASK64, (b + c) & MASK64)
+
+
+def cityhash64(data: bytes) -> int:
+    """Google CityHash64 matching SCS HashFS path hashing."""
+    n = len(data)
+    if n <= 16:
+        if n > 8:
+            a = _fetch64(data, 0)
+            b = _fetch64(data, n - 8)
+            return (_hash_len_16(a, _rot64((b + n) & MASK64, n)) ^ b) & MASK64
+        if n >= 4:
+            a = _fetch32(data, 0)
+            return _hash_len_16((n + (a << 3)) & MASK64, _fetch32(data, n - 4))
+        if n > 0:
+            a = data[0]
+            b = data[n >> 1]
+            c = data[n - 1]
+            y = (a + (b << 8)) & MASK64
+            z = (n + (c << 2)) & MASK64
+            return (_shift_mix(((y * _K2) & MASK64) ^ ((z * _K3) & MASK64)) * _K2) & MASK64
+        return _K2
+
+    if n <= 32:
+        a = (_fetch64(data, 0) * _K1) & MASK64
+        b = _fetch64(data, 8)
+        c = (_fetch64(data, n - 8) * _K2) & MASK64
+        d = (_fetch64(data, n - 16) * _K0) & MASK64
+        return _hash_len_16(
+            (_rot64((a - b) & MASK64, 43) + _rot64(c, 30) + d) & MASK64,
+            (a + _rot64(b ^ _K3, 20) - c + n) & MASK64,
+        )
+
+    if n <= 64:
+        z = _fetch64(data, 24)
+        a = (_fetch64(data, 0) + ((n + _fetch64(data, n - 16)) * _K0)) & MASK64
+        b = _rot64((a + z) & MASK64, 52)
+        c = _rot64(a, 37)
+        a = (a + _fetch64(data, 8)) & MASK64
+        c = (c + _rot64(a, 7)) & MASK64
+        a = (a + _fetch64(data, 16)) & MASK64
+        vf = (a + z) & MASK64
+        vs = (b + _rot64(a, 31) + c) & MASK64
+        a = (_fetch64(data, 16) + _fetch64(data, n - 32)) & MASK64
+        z = _fetch64(data, n - 8)
+        b = _rot64((a + z) & MASK64, 52)
+        c = _rot64(a, 37)
+        a = (a + _fetch64(data, n - 24)) & MASK64
+        c = (c + _rot64(a, 7)) & MASK64
+        a = (a + _fetch64(data, n - 16)) & MASK64
+        wf = (a + z) & MASK64
+        ws = (b + _rot64(a, 31) + c) & MASK64
+        r = _shift_mix((((vf + ws) * _K2) + ((wf + vs) * _K0)) & MASK64)
+        return (_shift_mix(((r * _K0) + vs) & MASK64) * _K2) & MASK64
+
+    x = _fetch64(data, n - 40)
+    y = (_fetch64(data, n - 16) + _fetch64(data, n - 56)) & MASK64
+    z = _hash_len_16((_fetch64(data, n - 48) + n) & MASK64, _fetch64(data, n - 24))
+    v0, v1 = _weak_hash_len_32(
+        _fetch64(data, n - 64),
+        _fetch64(data, n - 56),
+        _fetch64(data, n - 48),
+        _fetch64(data, n - 40),
+        n,
+        z,
+    )
+    w0, w1 = _weak_hash_len_32(
+        _fetch64(data, n - 32),
+        _fetch64(data, n - 24),
+        _fetch64(data, n - 16),
+        _fetch64(data, n - 8),
+        (y + _K1) & MASK64,
+        x,
+    )
+    x = ((x * _K1) + _fetch64(data, 0)) & MASK64
+
+    pos = 0
+    rem = (n - 1) & ~63
+    while rem != 0:
+        x = (_rot64((x + y + v0 + _fetch64(data, pos + 8)) & MASK64, 37) * _K1) & MASK64
+        y = (_rot64((y + v1 + _fetch64(data, pos + 48)) & MASK64, 42) * _K1) & MASK64
+        x ^= w1
+        y = (y + v0 + _fetch64(data, pos + 40)) & MASK64
+        z = (_rot64((z + w0) & MASK64, 33) * _K1) & MASK64
+        v0, v1 = _weak_hash_len_32(
+            _fetch64(data, pos),
+            _fetch64(data, pos + 8),
+            _fetch64(data, pos + 16),
+            _fetch64(data, pos + 24),
+            (v1 * _K1) & MASK64,
+            (x + w0) & MASK64,
+        )
+        w0, w1 = _weak_hash_len_32(
+            _fetch64(data, pos + 32),
+            _fetch64(data, pos + 40),
+            _fetch64(data, pos + 48),
+            _fetch64(data, pos + 56),
+            (z + w1) & MASK64,
+            (y + _fetch64(data, pos + 16)) & MASK64,
+        )
+        z, x = x, z
+        pos += 64
+        rem -= 64
+
+    return _hash_len_16(
+        (_hash_len_16(v0, w0) + ((_shift_mix(y) * _K1) & MASK64) + z) & MASK64,
+        (_hash_len_16(v1, w1) + x) & MASK64,
+    )
+
+
+def normalize_scs_path(path: str) -> str:
+    p = path.replace("\\", "/").strip("/")
+    return p
+
+
+@dataclass(frozen=True)
+class _HashFsEntry:
+    offset: int
+    compressed_size: int
+    size: int
+    is_compressed: bool
+    is_directory: bool
+
+
+class ScsArchive:
+    """Unified read-only interface for HashFS v1, HashFS v2, and standard ZIP `.scs`/`.zip`."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self.kind: str = "unknown"
+        self._salt: int = 0
+        self._fh: BinaryIO | None = None
+        self._zip: zipfile.ZipFile | None = None
+        self._entries: dict[int, _HashFsEntry] = {}
+        self._zip_names: dict[str, str] = {}
+        self._open()
+
+    def _open(self) -> None:
+        with self.path.open("rb") as probe:
+            magic = probe.read(4)
+        if magic[:2] == b"PK":
+            self.kind = "zip"
+            self._zip = zipfile.ZipFile(self.path, "r")
+            for info in self._zip.infolist():
+                if not info.is_dir():
+                    norm = normalize_scs_path(info.filename).lower()
+                    self._zip_names[norm] = info.filename
+            return
+        if magic != b"SCS#":
+            raise ValueError(f"Unsupported archive magic in {self.path.name}: {magic!r}")
+
+        self._fh = self.path.open("rb")
+        hdr_prefix = self._fh.read(12)
+        _, version, salt, hash_method = struct.unpack("<4sHH4s", hdr_prefix)
+        self._salt = salt
+        if hash_method != b"CITY":
+            raise ValueError(f"Unsupported HashFS hash method {hash_method!r} in {self.path.name}")
+
+        if version == 1:
+            self.kind = "hashfs_v1"
+            num_entries, start_offset = struct.unpack("<IQ", self._fh.read(12))
+            self._parse_v1(num_entries, start_offset)
+        elif version == 2:
+            self.kind = "hashfs_v2"
+            (
+                _num_entries,
+                entry_table_len,
+                _num_meta,
+                meta_table_len,
+                entry_table_start,
+                meta_table_start,
+            ) = struct.unpack("<IIIIQQ", self._fh.read(32))
+            self._parse_v2(entry_table_start, entry_table_len, meta_table_start, meta_table_len)
+        else:
+            raise ValueError(f"Unsupported HashFS version {version} in {self.path.name}")
+
+    def _parse_v1(self, num_entries: int, start_offset: int) -> None:
+        assert self._fh is not None
+        self._fh.seek(start_offset)
+        raw = self._fh.read(num_entries * 32)
+        for off in range(0, len(raw), 32):
+            h, offset, flags, _crc, size, zsize = struct.unpack_from("<QQIIII", raw, off)
+            is_dir = bool(flags & 0x01)
+            is_comp = bool(flags & 0x02) or (zsize != size and zsize > 0)
+            self._entries[h] = _HashFsEntry(
+                offset=offset,
+                compressed_size=zsize,
+                size=size,
+                is_compressed=is_comp,
+                is_directory=is_dir,
+            )
+
+    def _parse_v2(
+        self,
+        entry_table_start: int,
+        entry_table_len: int,
+        meta_table_start: int,
+        meta_table_len: int,
+    ) -> None:
+        assert self._fh is not None
+        self._fh.seek(entry_table_start)
+        entry_buf = zlib.decompress(self._fh.read(entry_table_len))
+        self._fh.seek(meta_table_start)
+        meta_buf = zlib.decompress(self._fh.read(meta_table_len))
+
+        entry_struct = struct.Struct("<QIHH")
+        for h, meta_idx, meta_count, _flags in entry_struct.iter_unpack(entry_buf):
+            pos = meta_idx * 4
+            if meta_count == 0 or pos + meta_count * 4 > len(meta_buf):
+                continue
+            primary_type = meta_buf[pos + 3]
+            pos += meta_count * 4
+            if primary_type not in (128, 129):  # 128=Plain, 129=Directory
+                continue
+            if pos + 16 > len(meta_buf):
+                continue
+            c0, c1, c2, c3, s0, s1, s2, s3, _unk, off_block = struct.unpack_from("<BBBBBBBBII", meta_buf, pos)
+            comp_size = c0 | (c1 << 8) | (c2 << 16) | ((c3 & 0x0F) << 24)
+            is_comp = bool(c3 & 0x10)
+            size = s0 | (s1 << 8) | (s2 << 16) | ((s3 & 0x0F) << 24)
+            self._entries[h] = _HashFsEntry(
+                offset=off_block * 16,
+                compressed_size=comp_size,
+                size=size,
+                is_compressed=is_comp,
+                is_directory=(primary_type == 129),
+            )
+
+    def _hash_path(self, rel_path: str) -> int:
+        norm = normalize_scs_path(rel_path)
+        if self._salt != 0:
+            norm = f"{self._salt}{norm}"
+        return cityhash64(norm.encode("utf-8"))
+
+    def exists(self, rel_path: str) -> bool:
+        if self.kind == "zip":
+            return normalize_scs_path(rel_path).lower() in self._zip_names
+        return self._hash_path(rel_path) in self._entries
+
+    def read_bytes(self, rel_path: str) -> bytes | None:
+        if self.kind == "zip":
+            assert self._zip is not None
+            key = normalize_scs_path(rel_path).lower()
+            actual = self._zip_names.get(key)
+            if actual is None:
+                return None
+            return self._zip.read(actual)
+
+        entry = self._entries.get(self._hash_path(rel_path))
+        if entry is None or entry.is_directory:
+            return None
+        return self._read_entry_raw(entry)
+
+    def _read_entry_raw(self, entry: _HashFsEntry) -> bytes:
+        assert self._fh is not None
+        if entry.size == 0 and entry.compressed_size == 0:
+            return b""
+        self._fh.seek(entry.offset)
+        if entry.is_compressed:
+            raw = self._fh.read(entry.compressed_size)
+            return zlib.decompress(raw)
+        return self._fh.read(entry.size)
+
+    def list_dir(self, rel_dir: str = "") -> tuple[list[str], list[str]]:
+        """Return `(subdirs, files)` for `rel_dir`."""
+        norm = normalize_scs_path(rel_dir)
+        if self.kind == "zip":
+            prefix = f"{norm.lower()}/" if norm else ""
+            subdirs: set[str] = set()
+            files: set[str] = set()
+            for p_low, orig in self._zip_names.items():
+                if not p_low.startswith(prefix):
+                    continue
+                rest = normalize_scs_path(orig)[len(prefix) :]
+                if "/" in rest:
+                    subdirs.add(rest.split("/", 1)[0])
+                elif rest:
+                    files.add(rest)
+            return (sorted(subdirs), sorted(files))
+
+        entry = self._entries.get(self._hash_path(norm))
+        if entry is None or not entry.is_directory:
+            return ([], [])
+
+        data = self._read_entry_raw(entry)
+        if self.kind == "hashfs_v1":
+            subdirs_l: list[str] = []
+            files_l: list[str] = []
+            for line in data.decode("utf-8", errors="replace").splitlines():
+                if not line:
+                    continue
+                if line.startswith("*"):
+                    subdirs_l.append(line[1:])
+                else:
+                    files_l.append(line)
+            return (subdirs_l, files_l)
+
+        # HashFS v2 directory listing: uint32 count, count length bytes, then UTF-8 names ('/' prefix = dir)
+        if len(data) < 4:
+            return ([], [])
+        count = struct.unpack_from("<I", data, 0)[0]
+        lengths = data[4 : 4 + count]
+        pos = 4 + count
+        subdirs_v2: list[str] = []
+        files_v2: list[str] = []
+        for ln in lengths:
+            name = data[pos : pos + ln].decode("utf-8", errors="replace")
+            pos += ln
+            if name.startswith("/"):
+                subdirs_v2.append(name[1:])
+            else:
+                files_v2.append(name)
+        return (subdirs_v2, files_v2)
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+        if self._zip is not None:
+            self._zip.close()
+            self._zip = None
+
+    def __enter__(self) -> "ScsArchive":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+class LayeredScsFs:
+    """Read-only layered virtual filesystem honoring ETS2 base < DLC < mod override order."""
+
+    def __init__(self, archive_paths: list[Path]) -> None:
+        self.archives: list[ScsArchive] = []
+        self.failed_archives: list[tuple[str, str]] = []
+        for p in archive_paths:
+            if not p.exists():
+                continue
+            try:
+                self.archives.append(ScsArchive(p))
+            except Exception as exc:
+                self.failed_archives.append((p.name, str(exc)))
+
+    def read_bytes(self, rel_path: str) -> bytes | None:
+        # Highest-priority (last mounted) wins
+        for arc in reversed(self.archives):
+            data = arc.read_bytes(rel_path)
+            if data is not None:
+                return data
+        return None
+
+    def list_dir_merged(self, rel_dir: str) -> tuple[list[str], list[str]]:
+        subdirs: set[str] = set()
+        files: set[str] = set()
+        for arc in self.archives:
+            sd, fl = arc.list_dir(rel_dir)
+            subdirs.update(sd)
+            files.update(fl)
+        return (sorted(subdirs), sorted(files))
+
+    def close(self) -> None:
+        for arc in self.archives:
+            arc.close()
+        self.archives.clear()
+
+    def __enter__(self) -> "LayeredScsFs":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()

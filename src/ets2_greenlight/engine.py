@@ -1,0 +1,548 @@
+"""Core real-time orchestration engine for ETS2 Green-Light Assistant (v1.1).
+
+Wires together:
+- Read-only shared memory readers (Telemetry, Semaphores, Route, Camera)
+- Local SQLite Map Index + background async MapIndexBuilder with atomic swap
+- Lane matcher, Timing estimator (with cycle verification), Announcement state machine
+- Independent two-line A/B Preview engine & Green Wave speed advisory controller
+- Local VoicePackManager (custom WAV/MP3/ZIP packs + Mandarin number stitching)
+- Non-intrusive priority-aware winmm waveOut VoiceAnnouncer
+- Compact sanitized JSONL session recorder & optional loopback JSON status endpoint
+"""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import logging
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+from .audio import (
+    PRIORITY_GREENWAVE,
+    PRIORITY_STOP,
+    AudioPlaybackResult,
+    VoiceAnnouncer,
+)
+from .config import AppConfig
+from .green_wave import GreenWaveController
+from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment
+from .map_index import MapIndex
+from .matcher import LaneTrafficLightMatcher
+from .models import ChannelStatus, EngineFrame, TimingEstimate
+from .preview import IntersectionPreviewEngine
+from .readers.camera_reader import CameraReader
+from .readers.route_reader import RouteReader
+from .readers.semaphore_reader import SemaphoreReader
+from .readers.telemetry_reader import TelemetryReader
+from .recorder import SessionRecorder
+from .state_machine import AnnouncementStateMachine
+from .timing import TimingEstimator
+from .voice_pack import VoicePackManager
+
+
+logger = logging.getLogger(__name__)
+
+
+class CoreEngine:
+    """Thread-safe 10 Hz engine consumable by Tk UI, CLI probe, or external dashboard host."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        telemetry_reader: TelemetryReader | None = None,
+        semaphore_reader: SemaphoreReader | None = None,
+        route_reader: RouteReader | None = None,
+        camera_reader: CameraReader | None = None,
+        map_index: MapIndex | None = None,
+        voice_manager: VoicePackManager | None = None,
+        announcer: VoiceAnnouncer | None = None,
+        dry_run_audio: bool = False,
+        enable_recording: bool | None = None,
+        auto_detect_env: bool = True,
+    ) -> None:
+        self.cfg = config
+        self.session_id = uuid.uuid4().hex[:8]
+        self._lock = threading.RLock()
+
+        self.telemetry_reader = telemetry_reader or TelemetryReader(
+            heartbeat_timeout_sec=self.cfg.heartbeat_timeout_sec
+        )
+        self.semaphore_reader = semaphore_reader or SemaphoreReader()
+        self.route_reader = route_reader or RouteReader()
+        self.camera_reader = camera_reader or CameraReader()
+
+        # Auto-detect ETS2 environment for cache compatibility validation (fast, read-only)
+        self.detected_env: DetectedEts2Env | None = (
+            detect_ets2_environment(
+                game_dir_override=self.cfg.ets2_game_dir,
+                docs_dir_override=self.cfg.ets2_docs_dir,
+            )
+            if auto_detect_env
+            else None
+        )
+
+        self._map_db_path = self.cfg.resolve_path(self.cfg.map_index_path)
+        if map_index is not None:
+            self.map_index = map_index
+        else:
+            exp_ver = self.detected_env.game_version if self.detected_env else ""
+            exp_fp = self.detected_env.map_fingerprint if self.detected_env else ""
+            self.map_index = MapIndex.load_file(
+                self._map_db_path,
+                expected_version=exp_ver,
+                expected_fingerprint=exp_fp,
+            )
+        self.map_builder = MapIndexBuilder(self._map_db_path)
+
+        # Voice packs & non-intrusive audio playback
+        self.voice_manager = voice_manager or VoicePackManager(
+            self.cfg.resolve_path(self.cfg.voice_packs_dir),
+            active_pack_id=self.cfg.active_voice_pack,
+            missing_fallback=self.cfg.voice_missing_fallback,
+            speech_mode=self.cfg.greenwave_speech_mode,
+            legacy_ready_wav=self.cfg.resolve_path(self.cfg.audio_path),
+        )
+        self.announcer = announcer or VoiceAnnouncer(
+            self.cfg.resolve_path(self.cfg.audio_path), dry_run=dry_run_audio
+        )
+        self._sync_default_ready_clip()
+
+        self.matcher = LaneTrafficLightMatcher(self.cfg)
+        self.timing = TimingEstimator(self.cfg, cache_path=self.cfg.resolve_path(self.cfg.timing_cache_path))
+        self.state_machine = AnnouncementStateMachine(self.cfg, session_id=self.session_id)
+        self.preview = IntersectionPreviewEngine(self.cfg, map_index=self.map_index)
+        self.green_wave = GreenWaveController(self.cfg)
+
+        rec_enabled = self.cfg.recording_enabled if enable_recording is None else enable_recording
+        self.recorder = SessionRecorder(
+            self.cfg.resolve_path(self.cfg.recording_dir),
+            session_id=self.session_id,
+            enabled=rec_enabled,
+            max_files=self.cfg.max_session_files,
+            max_total_mb=self.cfg.max_session_mb,
+        )
+
+        self._frame_seq = 0
+        self._latest_frame: EngineFrame | None = None
+        self._last_audio_event: dict[str, Any] | None = None
+        self._listeners: list[Callable[[EngineFrame], None]] = []
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._http_server: HTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
+
+    def _sync_default_ready_clip(self) -> None:
+        clip = self.voice_manager.resolve_event("ready")
+        if clip is not None:
+            self.announcer.load_pcm_clip_as_default(clip)
+        else:
+            # Fallback to legacy wav path if pack muted or missing
+            self.announcer.reload(self.cfg.resolve_path(self.cfg.audio_path))
+
+    def add_listener(self, fn: Callable[[EngineFrame], None]) -> None:
+        with self._lock:
+            self._listeners.append(fn)
+
+    @property
+    def latest_frame(self) -> EngineFrame | None:
+        with self._lock:
+            return self._latest_frame
+
+    def update_settings(
+        self,
+        *,
+        voice_enabled: bool | None = None,
+        preview_enabled: bool | None = None,
+        greenwave_enabled: bool | None = None,
+        greenwave_voice_enabled: bool | None = None,
+        greenwave_use_map_timing: bool | None = None,
+        lead_time_sec: float | None = None,
+        audio_path: str | None = None,
+        active_voice_pack: str | None = None,
+        voice_missing_fallback: str | None = None,
+        greenwave_speech_mode: str | None = None,
+    ) -> None:
+        with self._lock:
+            if voice_enabled is not None:
+                self.cfg.voice_enabled = bool(voice_enabled)
+                if not self.cfg.voice_enabled:
+                    self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
+            if preview_enabled is not None:
+                self.cfg.preview_enabled = bool(preview_enabled)
+            if greenwave_enabled is not None:
+                self.cfg.greenwave_enabled = bool(greenwave_enabled)
+                if not self.cfg.greenwave_enabled:
+                    self.green_wave.reset()
+                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+            if greenwave_voice_enabled is not None:
+                self.cfg.greenwave_voice_enabled = bool(greenwave_voice_enabled)
+                if not self.cfg.greenwave_voice_enabled:
+                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+            if greenwave_use_map_timing is not None:
+                self.cfg.greenwave_use_map_timing = bool(greenwave_use_map_timing)
+            if lead_time_sec is not None:
+                self.cfg.lead_time_sec = max(1.0, min(15.0, float(lead_time_sec)))
+            if audio_path is not None:
+                self.cfg.audio_path = audio_path
+                self.announcer.reload(self.cfg.resolve_path(audio_path))
+            if active_voice_pack is not None:
+                self.voice_manager.switch_pack(active_voice_pack)
+                self.cfg.active_voice_pack = self.voice_manager.active_pack_id
+                self._sync_default_ready_clip()
+            if voice_missing_fallback is not None:
+                self.cfg.voice_missing_fallback = voice_missing_fallback
+                self.voice_manager.missing_fallback = voice_missing_fallback
+                self._sync_default_ready_clip()
+            if greenwave_speech_mode is not None:
+                self.cfg.greenwave_speech_mode = greenwave_speech_mode
+                self.voice_manager.speech_mode = greenwave_speech_mode
+
+    def refresh_voice_packs(self) -> None:
+        with self._lock:
+            self._sync_default_ready_clip()
+
+    def rebuild_map_index_async(
+        self,
+        *,
+        on_progress: Callable[[MapBuildStatus], None] | None = None,
+        on_done: Callable[[MapBuildStatus], None] | None = None,
+    ) -> bool:
+        """Rebuild local SQLite map index in background thread and hot-swap atomically upon success."""
+        env = detect_ets2_environment(
+            game_dir_override=self.cfg.ets2_game_dir,
+            docs_dir_override=self.cfg.ets2_docs_dir,
+        )
+        self.detected_env = env
+
+        def _before_swap() -> None:
+            with self._lock:
+                self.map_index.close()
+                self.map_index = MapIndex(load_error="rebuilding_swap")
+                self.preview.set_map_index(self.map_index)
+
+        def _after(st: MapBuildStatus) -> None:
+            if st.state == "ready":
+                new_idx = MapIndex.load_sqlite(
+                    self._map_db_path,
+                    expected_version=env.game_version,
+                    expected_fingerprint=env.map_fingerprint,
+                )
+                with self._lock:
+                    old = self.map_index
+                    self.map_index = new_idx
+                    self.preview.set_map_index(new_idx)
+                    self.green_wave.reset(clear_spoken=True)
+                    old.close()
+            else:
+                # Re-open existing DB if swap did not happen
+                reopened = MapIndex.load_file(
+                    self._map_db_path,
+                    expected_version=env.game_version,
+                    expected_fingerprint=env.map_fingerprint,
+                )
+                with self._lock:
+                    self.map_index = reopened
+                    self.preview.set_map_index(reopened)
+            if on_done is not None:
+                on_done(st)
+
+        return self.map_builder.build_async(
+            env=env,
+            on_progress=on_progress,
+            before_swap=_before_swap,
+            on_done=_after,
+        )
+
+    def cancel_map_index_build(self) -> None:
+        self.map_builder.cancel()
+
+    def test_voice(
+        self,
+        event: str = "ready",
+        *,
+        kmh: int | None = None,
+        pack_id: str | None = None,
+        speech_mode: str | None = None,
+    ) -> AudioPlaybackResult:
+        clip = self.voice_manager.resolve_event(
+            event, kmh=kmh, pack_id=pack_id, speech_mode=speech_mode
+        )
+        if clip is None:
+            return AudioPlaybackResult(
+                played=False,
+                reason=f"clip_unavailable:{event}" + (f"_{kmh}" if kmh is not None else ""),
+                request_mono=time.monotonic(),
+            )
+        return self.announcer.play_blocking_test(clip=clip)
+
+    def _can_still_play_stop_now(self, expected_group_id: str | None) -> bool:
+        with self._lock:
+            if not self.cfg.voice_enabled:
+                return False
+            fr = self._latest_frame
+            if fr is None or not fr.telemetry.is_valid_driving_data:
+                return False
+            if not self.state_machine.is_stopped_locked:
+                return False
+            if abs(fr.telemetry.speed_kmh) >= self.cfg.stop_speed_kmh:
+                return False
+            if fr.match.lane_uncertain or fr.match.target_group_id != expected_group_id:
+                return False
+            return True
+
+    def _can_still_play_greenwave_now(self, expected_window_key: str) -> bool:
+        with self._lock:
+            if not self.cfg.greenwave_enabled or not self.cfg.greenwave_voice_enabled:
+                return False
+            fr = self._latest_frame
+            if fr is None or not fr.telemetry.is_valid_driving_data:
+                return False
+            if self.state_machine.is_stopped_locked or abs(fr.telemetry.speed_kmh) < 5.0:
+                return False
+            if not fr.green_wave.active or fr.green_wave.window_key != expected_window_key:
+                return False
+            return True
+
+    def step_once(self, now_mono: float | None = None) -> EngineFrame:
+        ts = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._frame_seq += 1
+
+            tel = self.telemetry_reader.read(now_mono=ts)
+            producer_online = tel.status == ChannelStatus.ONLINE and tel.sdk_active
+            sems = self.semaphore_reader.read(now_mono=ts, producer_confirmed_online=producer_online)
+            route = self.route_reader.read(now_mono=ts)
+
+            if tel.teleport_or_reload or tel.status in (ChannelStatus.OFFLINE, ChannelStatus.STALE):
+                self.timing.reset_transient_tracks()
+                self.green_wave.reset(clear_spoken=tel.teleport_or_reload)
+                if tel.teleport_or_reload:
+                    self.matcher.clear_lock()
+
+            match = self.matcher.match(
+                tel,
+                sems.items,
+                is_stopped=self.state_machine.is_stopped_locked,
+            )
+
+            target_timing: TimingEstimate | None = None
+            if tel.status == ChannelStatus.ONLINE and sems.items:
+                item_by_pkey = {item.physical_key: item for item in sems.items}
+                for cand in match.candidates:
+                    item = item_by_pkey.get(cand.physical_key)
+                    if item is None:
+                        continue
+                    est = self.timing.observe(cand.group_id, item, ts, paused=tel.paused)
+                    if cand.selected:
+                        target_timing = est
+
+            decision = self.state_machine.step(ts, tel, match, target_timing)
+
+            # Independent ahead-intersection live preview (unaffected by voice toggle or 100m stop filter)
+            prev_state = self.preview.update(
+                ts,
+                tel,
+                sems.items,
+                route,
+                match,
+                self.timing,
+                is_stopped=self.state_machine.is_stopped_locked,
+            )
+
+            # Green Wave speed advisory (respects voice pack capabilities without hardcoding numbers!)
+            tiers, can_stitch = self.voice_manager.available_greenwave_capabilities()
+            gw_advice = self.green_wave.step(
+                ts,
+                tel,
+                prev_state,
+                route,
+                is_stopped=self.state_machine.is_stopped_locked,
+                discrete_voice_tiers=tiers if tiers else None,
+                supports_exact_integer_voice=can_stitch,
+            )
+
+            if decision.cancel_pending_audio:
+                self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
+            elif gw_advice.cancel_pending_audio:
+                self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+
+            audio_event: dict[str, Any] | None = None
+
+            # Stop reminder ALWAYS takes strict priority over Green Wave!
+            if decision.should_speak:
+                expected_gid = match.target_group_id
+                stop_clip = self.voice_manager.resolve_event("ready")
+
+                def _on_stop_audio_done(res: AudioPlaybackResult) -> None:
+                    ev = {
+                        "event_kind": "stop_ready",
+                        "played": res.played,
+                        "reason": res.reason,
+                        "clip_label": res.clip_label,
+                        "request_mono": round(res.request_mono, 4),
+                        "audio_start_mono": round(res.audio_start_mono, 4) if res.audio_start_mono else None,
+                        "dispatch_latency_ms": res.dispatch_latency_ms,
+                        "cycle_key": decision.cycle_key,
+                    }
+                    with self._lock:
+                        self._last_audio_event = ev
+                    self.recorder.write_event("audio_playback", ev)
+
+                queued = self.announcer.trigger_async(
+                    request_mono=ts,
+                    clip=stop_clip,
+                    priority=PRIORITY_STOP,
+                    recheck_fn=lambda: self._can_still_play_stop_now(expected_gid),
+                    on_done=_on_stop_audio_done,
+                )
+                audio_event = {
+                    "event_kind": "stop_ready",
+                    "queued": queued,
+                    "request_mono": round(ts, 4),
+                    "cycle_key": decision.cycle_key,
+                    "eta_to_green_sec": round(decision.eta_to_green_sec, 3)
+                    if decision.eta_to_green_sec is not None
+                    else None,
+                }
+            elif gw_advice.should_speak:
+                gw_clip = self.voice_manager.resolve_event(
+                    gw_advice.voice_event,
+                    kmh=gw_advice.voice_kmh,
+                )
+                if gw_clip is not None:
+                    expected_wkey = gw_advice.window_key
+
+                    def _on_gw_audio_done(res: AudioPlaybackResult) -> None:
+                        ev = {
+                            "event_kind": gw_advice.voice_event,
+                            "kmh": gw_advice.voice_kmh,
+                            "played": res.played,
+                            "reason": res.reason,
+                            "clip_label": res.clip_label,
+                            "request_mono": round(res.request_mono, 4),
+                            "audio_start_mono": round(res.audio_start_mono, 4) if res.audio_start_mono else None,
+                            "dispatch_latency_ms": res.dispatch_latency_ms,
+                            "window_key": expected_wkey,
+                        }
+                        with self._lock:
+                            self._last_audio_event = ev
+                        self.recorder.write_event("audio_playback", ev)
+
+                    queued = self.announcer.trigger_async(
+                        request_mono=ts,
+                        clip=gw_clip,
+                        priority=PRIORITY_GREENWAVE,
+                        recheck_fn=lambda: self._can_still_play_greenwave_now(expected_wkey),
+                        on_done=_on_gw_audio_done,
+                    )
+                    audio_event = {
+                        "event_kind": gw_advice.voice_event,
+                        "kmh": gw_advice.voice_kmh,
+                        "clip_label": gw_clip.resolved_label,
+                        "queued": queued,
+                        "request_mono": round(ts, 4),
+                        "window_key": expected_wkey,
+                    }
+
+            frame = EngineFrame(
+                timestamp_mono=ts,
+                session_id=self.session_id,
+                frame_seq=self._frame_seq,
+                telemetry=tel,
+                semaphores=sems,
+                route=route,
+                match=match,
+                timing=target_timing,
+                preview=prev_state,
+                decision=decision,
+                green_wave=gw_advice,
+                audio_event=audio_event,
+            )
+            self._latest_frame = frame
+            self.recorder.write_frame(frame)
+            listeners = list(self._listeners)
+
+        for fn in listeners:
+            try:
+                fn(frame)
+            except Exception as exc:
+                logger.debug("Engine listener error: %s", exc)
+        return frame
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self.announcer.start()
+        self._thread = threading.Thread(target=self._loop, name="ETS2GreenLightLoop", daemon=True)
+        self._thread.start()
+        if self.cfg.status_api_enabled:
+            self._start_status_api()
+
+    def _loop(self) -> None:
+        period = 1.0 / max(1.0, self.cfg.sample_hz)
+        while not self._stop_event.is_set():
+            t0 = time.monotonic()
+            try:
+                self.step_once(now_mono=t0)
+            except Exception as exc:
+                logger.exception("Unhandled error in CoreEngine step: %s", exc)
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.005, period - elapsed)
+            self._stop_event.wait(timeout=sleep_for)
+
+    def _start_status_api(self) -> None:
+        engine_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path not in ("/status", "/"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                fr = engine_ref.latest_frame
+                body = json.dumps(
+                    fr.to_dict() if fr else {"status": "starting"},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        try:
+            self._http_server = HTTPServer((self.cfg.status_api_host, self.cfg.status_api_port), _Handler)
+            self._http_thread = threading.Thread(
+                target=self._http_server.serve_forever, name="ETS2StatusHTTP", daemon=True
+            )
+            self._http_thread.start()
+        except OSError as exc:
+            logger.warning("Could not start loopback status API: %s", exc)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.map_builder.cancel()
+        if self._http_server is not None:
+            self._http_server.shutdown()
+            self._http_server.server_close()
+            self._http_server = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        self.announcer.stop()
+        self.timing.save_cache()
+        self.recorder.close()
+        self.map_index.close()
+        self.telemetry_reader.close()
+        self.semaphore_reader.close()
+        self.route_reader.close()
+        self.camera_reader.close()

@@ -1,0 +1,329 @@
+"""Unified CLI entry point for UI, probe, record, selfcheck, audio test, replay, and map index build."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+from pathlib import Path
+import sys
+import time
+
+from . import __version__
+from .audio import VoiceAnnouncer
+from .config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, AppConfig
+from .engine import CoreEngine
+from .map_builder import MapIndexBuilder, detect_ets2_environment
+from .map_index import MapIndex
+from .models import TrafficLightState
+from .plugin_ops import resolve_stage_dir
+from .replay import replay_session_file
+from .voice_pack import VoicePackManager
+from .win_shm import SingleInstanceGuard, is_process_running
+
+
+def _setup_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    stream = sys.stderr if sys.stderr is not None else None
+    handlers: list[logging.Handler] = []
+    if stream is not None:
+        handlers.append(logging.StreamHandler(stream))
+    else:
+        handlers.append(logging.NullHandler())
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=handlers,
+    )
+
+
+def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
+    out_lines: list[str] = []
+
+    def _emit(line: str) -> None:
+        out_lines.append(line)
+        if sys.stdout is not None:
+            print(line)
+
+    _emit(f"=== RHODES NAV · ETS2 信号灯助手 v{__version__} 自检 ===")
+    _emit(f"Python: {sys.version.split()[0]} (64-bit={sys.maxsize > 2**32}, frozen={getattr(sys, 'frozen', False)})")
+    _emit(f"程序根目录: {PROJECT_ROOT}")
+    _emit(
+        f"配置校验: 通过 (lead={cfg.lead_time_sec}s, latency_comp={cfg.audio_latency_sec}s, "
+        f"stop<{cfg.stop_speed_kmh}km/h for {cfg.stop_hold_sec}s, greenwave={cfg.greenwave_enabled})"
+    )
+    _emit(f"ETS2 进程运行中: {'是' if is_process_running('eurotrucks2.exe') else '否'}")
+
+    # Check MP3 decoding capability
+    try:
+        import miniaudio  # type: ignore[import-not-found]
+        _emit(f"MP3 解码后端: miniaudio {getattr(miniaudio, '__version__', 'ready')} (已内置)")
+    except Exception:
+        _emit("MP3 解码后端: 未找到 miniaudio（仅回退系统 ffmpeg）")
+
+    # Environment & Map index check
+    env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+    _emit(f"自动识别 ETS2 版本: {env.game_version or '未检测到'} | 资料档案: {env.active_profile or '未检测到'} | 档案数: {len(env.archives)}")
+    db_path = cfg.resolve_path(cfg.map_index_path)
+    idx = MapIndex.load_file(db_path, expected_version=env.game_version, expected_fingerprint=env.map_fingerprint)
+    if idx.is_loaded:
+        _emit(
+            f"本地地图索引: 就绪 ({idx.index_version_tag}) | "
+            f"节点={idx.meta.get('node_count')} 道路={idx.meta.get('road_count')} "
+            f"信号灯路口={idx.meta.get('traffic_light_prefab_count')}"
+        )
+    else:
+        _emit(f"本地地图索引: 未就绪 ({idx.load_error}) -> 可运行 --mode build-map 或在界面点击「重建地图索引」")
+    idx.close()
+
+    # Voice pack check
+    vm = VoicePackManager(
+        cfg.resolve_path(cfg.voice_packs_dir),
+        active_pack_id=cfg.active_voice_pack,
+        missing_fallback=cfg.voice_missing_fallback,
+        speech_mode=cfg.greenwave_speech_mode,
+        legacy_ready_wav=cfg.resolve_path(cfg.audio_path),
+    )
+    pack = vm.get_pack()
+    if pack is not None:
+        _emit(
+            f"当前语音包: {pack.name} ({pack.pack_id}) | 片段={len(pack.clips)} | "
+            f"整句档位={pack.available_full_speed_tiers()} | 拼接就绪={pack.supports_full_stitching()} | "
+            f"缺失核心={pack.missing_core_keys()}"
+        )
+    else:
+        _emit("当前语音包: 未就绪")
+
+    # Check staged plugin DLLs (version-aware external vendor/ets2la_sdk_* lookup)
+    stage_dir, staged_ver, ver_ok = resolve_stage_dir(env.game_version)
+    _emit(f"暂存区插件检查 ({stage_dir.relative_to(PROJECT_ROOT) if stage_dir.is_relative_to(PROJECT_ROOT) else stage_dir} | 适配={staged_ver} | 版本匹配={'是' if ver_ok else '否'}):")
+    for dll in ("ets2la_plugin.dll", "scs-telemetry.dll"):
+        p = stage_dir / dll
+        if p.exists():
+            h = hashlib.sha256(p.read_bytes()).hexdigest().upper()
+            _emit(f"  [OK] {dll} ({p.stat().st_size} B) SHA256={h[:16]}...")
+        else:
+            _emit(f"  [缺失] {dll}")
+
+    game_plugins = (env.game_dir / "bin" / "win_x64" / "plugins") if env.game_dir else Path(
+        r"D:\SteamLibrary\steamapps\common\Euro Truck Simulator 2\bin\win_x64\plugins"
+    )
+    if game_plugins.exists():
+        dlls = sorted(p.name for p in game_plugins.glob("*.dll"))
+        _emit(f"游戏插件目录当前 DLL: {dlls}")
+        has_both = "ets2la_plugin.dll" in dlls and "scs-telemetry.dll" in dlls
+        _emit(f"ETS2LA 1.62 数据源就绪: {'是' if has_both else '否 (需用户授权后部署)'}")
+
+    sample = PROJECT_ROOT / "samples" / "synthetic_ab_demo.jsonl"
+    if sample.exists():
+        rep = replay_session_file(
+            sample,
+            config=cfg,
+            seed_verified_timings={"IX_0_-50": ("red_yellow_verified", 2.0)},
+        )
+        _emit(f"合成样本回放校验: frames={rep.total_frames}, triggers={rep.trigger_count}, A/B同显帧={rep.preview_both_ab_frames}")
+
+    _emit("=== 自检完成 ===")
+    if report_file:
+        Path(report_file).write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return 0
+
+
+def _cmd_build_map(cfg: AppConfig) -> int:
+    env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+    print(f"检测到 ETS2 {env.game_version} (档案: {env.active_profile})，共 {len(env.archives)} 个档案。")
+    db_path = cfg.resolve_path(cfg.map_index_path)
+    builder = MapIndexBuilder(db_path)
+
+    def _prog(st) -> None:
+        print(f"  [{st.progress_pct:5.1f}%] {st.stage}", flush=True)
+
+    st = builder.build_sync(env=env, on_progress=_prog)
+    print(
+        f"构建结果: {st.state} | 耗时 {st.build_sec:.2f}s | 大小 {st.db_size_bytes / 1024 / 1024:.2f} MB | "
+        f"节点={st.node_count} 道路={st.road_count} Prefab={st.prefab_count} 信号灯路口={st.traffic_light_prefab_count} "
+        f"缺失扇区={len(st.missing_sectors)}"
+    )
+    if st.error:
+        print(f"失败原因: {st.error}")
+        return 1
+    return 0
+
+
+def _cmd_test_audio(cfg: AppConfig, *, event: str = "ready", kmh: int | None = None, speech_mode: str | None = None) -> int:
+    vm = VoicePackManager(
+        cfg.resolve_path(cfg.voice_packs_dir),
+        active_pack_id=cfg.active_voice_pack,
+        missing_fallback=cfg.voice_missing_fallback,
+        speech_mode=cfg.greenwave_speech_mode,
+        legacy_ready_wav=cfg.resolve_path(cfg.audio_path),
+    )
+    clip = vm.resolve_event(event, kmh=kmh, speech_mode=speech_mode)
+    if clip is None:
+        print(f"无可用音频素材: event={event} kmh={kmh} mode={speech_mode}")
+        return 1
+    print(f"正在试听: {clip.resolved_label} ({clip.source_kind}, {clip.duration_ms:.1f} ms)")
+    announcer = VoiceAnnouncer(cfg.resolve_path(cfg.audio_path), dry_run=False)
+    res = announcer.play_blocking_test(clip=clip)
+    print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+    return 0 if res.played else 1
+
+
+def _cmd_probe_or_record(cfg: AppConfig, *, record_only: bool, duration_sec: float | None) -> int:
+    guard = SingleInstanceGuard(
+        r"Local\ETS2GreenLightProbeMutex" if record_only else r"Local\ETS2GreenLightAssistantMutex"
+    )
+    if not guard.acquire():
+        print("已有同类实例正在运行，已阻止重复启动。")
+        return 2
+
+    engine = CoreEngine(cfg, dry_run_audio=record_only, enable_recording=True)
+    if record_only:
+        engine.update_settings(voice_enabled=False, greenwave_voice_enabled=False)
+
+    print("=== 欧卡2 信号灯只读探针 / 自动采样模式 ===")
+    print(f"会话文件: {engine.recorder.file_path}")
+    print(f"地图索引: {engine.map_index.index_version_tag}")
+    print("等待游戏连接中... 按 Ctrl+C 安全停止并生成回放摘要。")
+
+    t_start = time.monotonic()
+    last_print = 0.0
+    period = 1.0 / max(1.0, cfg.sample_hz)
+
+    try:
+        while True:
+            now = time.monotonic()
+            fr = engine.step_once(now_mono=now)
+
+            if now - last_print >= 1.0:
+                last_print = now
+                tel = fr.telemetry
+                sems = fr.semaphores
+                print(
+                    f"[{now - t_start:6.1f}s] 遥测={tel.status.value}({tel.reason}) "
+                    f"速度={tel.speed_kmh:5.1f}km/h 限速={tel.speed_limit_mps*3.6:4.0f} 暂停={tel.paused} | "
+                    f"灯={sems.status.value}({len(sems.items)}) 路线={fr.route.status.value}({len(fr.route.nodes)}) | "
+                    f"状态机={fr.decision.state_name}"
+                )
+                print(f"  L1: {fr.preview.current.format_line()}")
+                print(f"  L2: {fr.preview.next_intersection.format_line()}")
+                if fr.green_wave.active:
+                    print(f"  GW: {fr.green_wave.display_text} ({fr.green_wave.basis_text})")
+                if not record_only and fr.match.candidates:
+                    for c in fr.match.candidates[:4]:
+                        mark = "*" if c.selected else " "
+                        print(
+                            f"   {mark} lamp={c.lamp_id:<6} {TrafficLightState.label_zh(c.state):<6} "
+                            f"rem={c.time_remaining:5.1f}s dist={c.distance_m:5.1f}m "
+                            f"ahead={c.ahead_m:5.1f}m lat={c.lateral_m:+5.1f}m ang={c.facing_angle_deg:5.1f}° ({c.reason})"
+                        )
+
+            if duration_sec is not None and (now - t_start) >= duration_sec:
+                break
+
+            sleep_for = max(0.01, period - (time.monotonic() - now))
+            time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        print("\n收到停止信号，正在安全关闭...")
+    finally:
+        rec_path = engine.recorder.file_path
+        engine.stop()
+        guard.release()
+
+    if rec_path and rec_path.exists():
+        rep = replay_session_file(rec_path, config=cfg)
+        print("\n" + rep.format_summary_zh())
+    return 0
+
+
+def _cmd_ui(cfg: AppConfig, *, mutex_name: str | None = None) -> int:
+    guard = SingleInstanceGuard(mutex_name or r"Local\ETS2GreenLightAssistantMutex")
+    if not guard.acquire():
+        msg = "RHODES NAV 信号灯助手已在运行中。\n\n请在 Windows 任务栏点击图标，或按 Ctrl + Alt + S 呼出设置窗口。"
+        if sys.stdout is not None:
+            print(msg)
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            r = tk.Tk()
+            r.withdraw()
+            r.attributes("-topmost", True)
+            messagebox.showinfo("RHODES NAV 已在运行", msg)
+            r.destroy()
+        except Exception:
+            pass
+        return 2
+    try:
+        from .ui import GreenLightWindow
+
+        engine = CoreEngine(cfg)
+        win = GreenLightWindow(engine, cfg)
+        win.run()
+        return 0
+    finally:
+        guard.release()
+
+
+def _cmd_replay(cfg: AppConfig, input_path: str, json_out: str | None) -> int:
+    env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+    idx = MapIndex.load_file(
+        cfg.resolve_path(cfg.map_index_path),
+        expected_version=env.game_version,
+        expected_fingerprint=env.map_fingerprint,
+    )
+    try:
+        rep = replay_session_file(input_path, config=cfg, map_index=idx if idx.is_loaded else None)
+    finally:
+        idx.close()
+    print(rep.format_summary_zh())
+    if json_out:
+        Path(json_out).write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"JSON 报告已保存至: {json_out}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="RHODES NAV · ETS2 信号灯助手（停车提前播报 / 路线预览 / 绿波车速 / 自定义语音）")
+    parser.add_argument(
+        "--mode",
+        choices=("ui", "probe", "record", "selfcheck", "test-audio", "replay", "build-map"),
+        default="ui",
+        help="运行模式",
+    )
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    parser.add_argument("--input", help="replay 模式输入的 JSONL 会话文件")
+    parser.add_argument("--json-out", help="replay 模式输出 JSON 报告路径")
+    parser.add_argument("--duration", type=float, default=None, help="probe/record 模式限时运行秒数")
+    parser.add_argument("--event", default="ready", choices=("ready", "hold_speed", "greenwave_speed"), help="test-audio 试听事件")
+    parser.add_argument("--kmh", type=int, default=40, help="test-audio 绿波时速示例 (如 40 或 45)")
+    parser.add_argument("--speech-mode", default=None, choices=("auto", "full_only", "stitch_only"), help="test-audio 报数方式")
+    parser.add_argument("--report-file", default=None, help="selfcheck 模式将自检报告写入指定文本文件")
+    parser.add_argument("--mutex-name", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--verbose", action="store_true", help="启用调试日志")
+
+    args = parser.parse_args(argv)
+    _setup_logging(verbose=args.verbose)
+    cfg = AppConfig.load(args.config)
+
+    if args.mode == "selfcheck":
+        return _cmd_selfcheck(cfg, report_file=args.report_file)
+    if args.mode == "build-map":
+        return _cmd_build_map(cfg)
+    if args.mode == "test-audio":
+        return _cmd_test_audio(cfg, event=args.event, kmh=args.kmh, speech_mode=args.speech_mode)
+    if args.mode == "probe":
+        return _cmd_probe_or_record(cfg, record_only=False, duration_sec=args.duration)
+    if args.mode == "record":
+        return _cmd_probe_or_record(cfg, record_only=True, duration_sec=args.duration)
+    if args.mode == "replay":
+        if not args.input:
+            parser.error("--mode replay 需要指定 --input <session.jsonl>")
+        return _cmd_replay(cfg, args.input, args.json_out)
+    return _cmd_ui(cfg, mutex_name=args.mutex_name)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

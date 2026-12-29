@@ -1,0 +1,64 @@
+# ====================================================================
+# RHODES NAV (.gitignore)
+# Excludes local game data, SQLite map caches, personal configs/audio,
+# logs, backups, build artifacts, and third-party binary DLLs.
+# ====================================================================
+
+# Python bytecode & dev caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller build outputs & portable release bundles
+build/
+dist/
+*.spec.bak
+
+# Local runtime data, ETS2 map indexes, timing caches & personal voice packs
+data/
+*.sqlite
+*.sqlite3
+*.sqlite.tmp
+*.db
+
+# Personal configuration (track only config/config.example.json)
+config/default_config.json
+
+# Logs, session recordings, and pre-deploy plugin backups
+logs/
+backups/
+*.log
+*.jsonl
+!samples/synthetic_ab_demo.jsonl
+
+# Third-party binary DLLs & unverified/OS-TTS audio assets (see docs/THIRD_PARTY_LICENSES.md)
+vendor/**/*.dll
+assets/audio/*.wav
+assets/audio/*.mp3
+
+# Local personal development specs & machine-specific reports
+ETS2_绿灯提前播报_Antigravity开发任务书_v1.0.md
+docs/P0_ENVIRONMENT_AND_SOURCES.md
+docs/HANDOVER.md
+docs/TEST_REPORT.md
+
+# Secrets, environment variables, keys & OS/IDE clutter
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

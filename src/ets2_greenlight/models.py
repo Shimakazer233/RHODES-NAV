@@ -1,0 +1,462 @@
+"""Core data models for telemetry, semaphores, route, matching, preview, green wave, and voice state."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum, IntEnum
+from typing import Any
+
+
+class SemaphoreKind(IntEnum):
+    EMPTY = 0
+    TRAFFIC_LIGHT = 1
+    GATE = 2
+
+
+class TrafficLightState(IntEnum):
+    OFF = 0
+    ORANGE_TO_RED = 1
+    RED = 2
+    ORANGE_TO_GREEN = 4
+    GREEN = 8
+    SLEEP = 32
+
+    @classmethod
+    def is_known(cls, value: int) -> bool:
+        return value in (0, 1, 2, 4, 8, 32)
+
+    @classmethod
+    def label_zh(cls, value: int) -> str:
+        mapping = {
+            0: "熄灭",
+            1: "黄灯(转红)",
+            2: "红灯",
+            4: "红黄(转绿)",
+            8: "绿灯",
+            32: "黄闪",
+        }
+        return mapping.get(value, f"未知({value})")
+
+    @classmethod
+    def short_icon(cls, value: int) -> str:
+        mapping = {
+            0: "○",
+            1: "◐",
+            2: "●",
+            4: "◑",
+            8: "●",
+            32: "◎",
+        }
+        return mapping.get(value, "?")
+
+
+class ChannelStatus(str, Enum):
+    OFFLINE = "offline"
+    UNINITIALIZED_ZERO = "uninitialized_zero"
+    SIZE_MISMATCH = "size_mismatch"
+    DATA_INVALID = "data_invalid"
+    STALE = "stale"
+    ONLINE_EMPTY = "online_empty"
+    ONLINE = "online"
+
+
+class DirectionHint(str, Enum):
+    STRAIGHT = "直行"
+    LEFT = "左转"
+    RIGHT = "右转"
+    UNKNOWN = "方向待确认"
+
+
+@dataclass(frozen=True)
+class SemaphoreItem:
+    slot_index: int
+    lamp_id: int
+    kind: int
+    state: int
+    time_remaining: float
+    local_x: float
+    local_y: float
+    local_z: float
+    cx: int
+    cz: int
+    world_x: float
+    world_y: float
+    world_z: float
+    qw: float
+    qx: float
+    qy: float
+    qz: float
+
+    @property
+    def is_traffic_light(self) -> bool:
+        return self.kind == SemaphoreKind.TRAFFIC_LIGHT
+
+    @property
+    def is_known_state(self) -> bool:
+        return TrafficLightState.is_known(self.state)
+
+    @property
+    def physical_key(self) -> str:
+        """Session-stable key distinguishing prefab-local lamp_ids across intersections."""
+        return f"{round(self.world_x, 1):.1f},{round(self.world_z, 1):.1f}:{self.lamp_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SemaphoreSnapshot:
+    timestamp_mono: float
+    status: ChannelStatus
+    items: list[SemaphoreItem] = field(default_factory=list)
+    total_raw_non_empty: int = 0
+    excluded_gates: int = 0
+    excluded_unknown_state: int = 0
+    excluded_invalid_values: int = 0
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp_mono": round(self.timestamp_mono, 4),
+            "status": self.status.value,
+            "total_raw_non_empty": self.total_raw_non_empty,
+            "excluded_gates": self.excluded_gates,
+            "excluded_unknown_state": self.excluded_unknown_state,
+            "excluded_invalid_values": self.excluded_invalid_values,
+            "reason": self.reason,
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
+@dataclass
+class TelemetrySnapshot:
+    timestamp_mono: float
+    status: ChannelStatus
+    backend: str = "none"
+    game_running: bool = False
+    sdk_active: bool = False
+    paused: bool = False
+    heartbeat_alive: bool = False
+    teleport_or_reload: bool = False
+    sim_time_us: int = 0
+    render_time_us: int = 0
+    game_time_us: int = 0
+    world_scale: float = 0.0
+    speed_mps: float = 0.0
+    speed_kmh: float = 0.0
+    gear: int = 0
+    gear_dashboard: int = 0
+    blinker_left: bool = False
+    blinker_right: bool = False
+    lights_reverse: bool = False
+    lights_hazard: bool = False
+    parking_brake: bool = False
+    world_x: float = 0.0
+    world_y: float = 0.0
+    world_z: float = 0.0
+    heading_turns: float = 0.0
+    pitch_turns: float = 0.0
+    roll_turns: float = 0.0
+    route_distance_m: float = 0.0
+    route_time_sec: float = 0.0
+    speed_limit_mps: float = 0.0
+    reason: str = ""
+
+    @property
+    def is_reversing(self) -> bool:
+        return self.gear < 0 or self.speed_mps < -0.15
+
+    @property
+    def is_valid_driving_data(self) -> bool:
+        return (
+            self.status == ChannelStatus.ONLINE
+            and self.sdk_active
+            and self.heartbeat_alive
+            and not self.paused
+            and not self.teleport_or_reload
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["status"] = self.status.value
+        return d
+
+
+@dataclass(frozen=True)
+class RouteNode:
+    node_uid: int
+    distance_to_end_m: float
+    time_to_end_sec: float
+
+
+@dataclass
+class RouteSnapshot:
+    timestamp_mono: float
+    status: ChannelStatus
+    nodes: list[RouteNode] = field(default_factory=list)
+    route_hash: str = ""
+    rerouted: bool = False
+    reason: str = ""
+
+    def to_dict(self, *, include_all_nodes: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "timestamp_mono": round(self.timestamp_mono, 4),
+            "status": self.status.value,
+            "node_count": len(self.nodes),
+            "route_hash": self.route_hash,
+            "rerouted": self.rerouted,
+            "head_uids": [n.node_uid for n in self.nodes[:5]],
+            "reason": self.reason,
+        }
+        if include_all_nodes:
+            out["nodes_snapshot"] = [
+                [n.node_uid, round(n.distance_to_end_m, 1), round(n.time_to_end_sec, 1)]
+                for n in self.nodes[:600]
+            ]
+        return out
+
+
+@dataclass
+class CandidateEvaluation:
+    lamp_id: int
+    group_id: str
+    state: int
+    time_remaining: float
+    world_x: float
+    world_y: float
+    world_z: float
+    distance_m: float
+    ahead_m: float
+    lateral_m: float
+    facing_angle_deg: float
+    selected: bool = False
+    eligible: bool = False
+    reason: str = ""
+    direction_hint: str = DirectionHint.UNKNOWN.value
+    physical_key: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Compact candidate entry avoiding redundant coordinate duplication in JSONL logs."""
+        return {
+            "lamp_id": self.lamp_id,
+            "physical_key": self.physical_key,
+            "group_id": self.group_id,
+            "dist": round(self.distance_m, 2),
+            "ahead": round(self.ahead_m, 2),
+            "lat": round(self.lateral_m, 2),
+            "ang": round(self.facing_angle_deg, 1),
+            "sel": self.selected,
+            "elig": self.eligible,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class TimingEstimate:
+    lamp_id: int
+    group_id: str
+    state: int
+    raw_remaining_sec: float
+    eta_to_green_sec: float | None
+    timing_trusted: bool
+    transition_mode: str  # direct_verified | red_yellow_verified | in_orange_to_green | unverified | frozen | jump | non_red
+    orange_to_green_sec: float | None = None
+    decrement_rate: float | None = None
+    reason: str = ""
+    cycle_verified_count: int = 0
+    green_duration_sec: float | None = None
+    orange_to_red_sec: float | None = None
+    red_duration_sec: float | None = None
+    cycle_consistent: bool = False
+    timing_source: str = "live_unverified"  # live_learned | map_profile | live_unverified
+    map_timing_available: bool = False
+    map_profile_name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class TargetMatchResult:
+    target_lamp_id: int | None = None
+    target_physical_key: str | None = None
+    target_group_id: str | None = None
+    target_state: int | None = None
+    target_remaining_sec: float | None = None
+    target_distance_m: float | None = None
+    direction_label: str = DirectionHint.UNKNOWN.value
+    lane_uncertain: bool = False
+    locked_while_stopped: bool = False
+    reason: str = ""
+    candidates: list[CandidateEvaluation] = field(default_factory=list)
+    phase_breakdown: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self, *, compact_candidates: bool = False) -> dict[str, Any]:
+        return {
+            "target_lamp_id": self.target_lamp_id,
+            "target_physical_key": self.target_physical_key,
+            "target_group_id": self.target_group_id,
+            "target_state": self.target_state,
+            "target_remaining_sec": self.target_remaining_sec,
+            "target_distance_m": self.target_distance_m,
+            "direction_label": self.direction_label,
+            "lane_uncertain": self.lane_uncertain,
+            "locked_while_stopped": self.locked_while_stopped,
+            "reason": self.reason,
+            "phase_breakdown": self.phase_breakdown,
+            "candidates": [
+                c.to_compact_dict() if compact_candidates else c.to_dict()
+                for c in self.candidates
+            ],
+        }
+
+
+@dataclass
+class PreviewSlot:
+    role: str  # "current" | "next"
+    intersection_id: str | None = None
+    direction_label: str = DirectionHint.UNKNOWN.value
+    distance_m: float | None = None
+    distance_ref: str = "灯组位置"
+    distance_error_m: float = 12.0
+    state: int | None = None
+    state_text: str = "暂无实时灯色"
+    icon: str = "○"
+    time_text: str = ""
+    eta_to_green_sec: float | None = None
+    raw_remaining_sec: float | None = None
+    timing_trusted: bool = False
+    mode_tag: str = ""  # e.g. "按导航路线" | "按当前道路" | "路线未确定"
+    phase_summary: list[str] = field(default_factory=list)
+    available: bool = False
+    lane_uncertain: bool = False
+    entry_node_idx: int | None = None
+    exit_node_idx: int | None = None
+    bound_semaphore_ids: list[int] = field(default_factory=list)
+    bound_semaphore_timing: tuple[float, float, float, float] | None = None
+    bound_semaphore_profile: str = ""
+    matched_lamp_id: int | None = None
+    matched_physical_key: str | None = None
+    match_basis: str = ""
+    reason: str = ""
+    timing_snapshot: TimingEstimate | None = None
+
+    def format_line(self) -> str:
+        prefix = "当前" if self.role == "current" else "下一路口"
+        parts = [f"{prefix} · {self.direction_label}"]
+        if self.role == "next" and self.distance_m is not None:
+            parts.append(f"约 {int(round(self.distance_m))} 米")
+        elif self.role == "current" and self.distance_m is not None and self.distance_m > 15:
+            parts.append(f"约 {int(round(self.distance_m))} 米")
+        parts.append(f"{self.icon} {self.state_text}")
+        if self.time_text:
+            parts.append(self.time_text)
+        if self.mode_tag:
+            parts.append(f"[{self.mode_tag}]")
+        return "  ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["formatted"] = self.format_line()
+        return d
+
+
+@dataclass
+class PreviewState:
+    current: PreviewSlot = field(default_factory=lambda: PreviewSlot(role="current"))
+    next_intersection: PreviewSlot = field(default_factory=lambda: PreviewSlot(role="next"))
+    route_mode: str = "road_corridor"  # route_indexed | road_corridor | uncertain | disabled | offline
+    both_live_visible: bool = False
+    map_index_version: str = "unloaded"
+    route_node_hit_ratio: float | None = None
+    discard_reason: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "current": self.current.to_dict(),
+            "next_intersection": self.next_intersection.to_dict(),
+            "route_mode": self.route_mode,
+            "both_live_visible": self.both_live_visible,
+            "map_index_version": self.map_index_version,
+            "route_node_hit_ratio": self.route_node_hit_ratio,
+            "discard_reason": self.discard_reason,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class GreenWaveAdvice:
+    active: bool = False
+    scope: str = "none"  # "none" | "a_only" | "ab"
+    intersection_count: int = 0
+    action: str = "none"  # "none" | "hold_speed" | "decelerate_to" | "range_only"
+    speed_min_kmh: float | None = None
+    speed_max_kmh: float | None = None
+    display_min_kmh: int | None = None
+    display_max_kmh: int | None = None
+    recommended_kmh: int | None = None
+    speed_limit_kmh: float | None = None
+    display_text: str = ""
+    basis_text: str = ""
+    reject_reason: str = ""
+    should_speak: bool = False
+    cancel_pending_audio: bool = False
+    voice_event: str = ""  # "" | "hold_speed" | "greenwave_speed"
+    voice_kmh: int | None = None
+    window_key: str = ""
+    stable_elapsed_sec: float = 0.0
+    intervals_a: list[tuple[float, float]] = field(default_factory=list)
+    intervals_b: list[tuple[float, float]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AnnounceDecision:
+    state_name: str  # OBSERVING | STOPPING_DEBOUNCE | STOPPED_WAITING | ANNOUNCED | EXITED | MUTED
+    should_speak: bool = False
+    cancel_pending_audio: bool = False
+    cycle_key: str | None = None
+    eta_to_green_sec: float | None = None
+    reason: str = ""
+    event_tag: str = ""  # trigger | late_stop | skipped_threshold_jump | duplicate_blocked | paused | etc.
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class EngineFrame:
+    timestamp_mono: float
+    session_id: str
+    frame_seq: int
+    telemetry: TelemetrySnapshot
+    semaphores: SemaphoreSnapshot
+    route: RouteSnapshot
+    match: TargetMatchResult
+    timing: TimingEstimate | None
+    preview: PreviewState
+    decision: AnnounceDecision
+    green_wave: GreenWaveAdvice = field(default_factory=GreenWaveAdvice)
+    audio_event: dict[str, Any] | None = None
+
+    def to_dict(self, *, compact: bool = False, include_route_snapshot: bool = False) -> dict[str, Any]:
+        return {
+            "timestamp_mono": round(self.timestamp_mono, 4),
+            "session_id": self.session_id,
+            "frame_seq": self.frame_seq,
+            "telemetry": self.telemetry.to_dict(),
+            "semaphores": self.semaphores.to_dict(),
+            "route": self.route.to_dict(include_all_nodes=include_route_snapshot),
+            "match": self.match.to_dict(compact_candidates=compact),
+            "timing": self.timing.to_dict() if self.timing else None,
+            "preview": self.preview.to_dict(),
+            "decision": self.decision.to_dict(),
+            "green_wave": self.green_wave.to_dict(),
+            "audio_event": self.audio_event,
+        }

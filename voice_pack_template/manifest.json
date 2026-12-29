@@ -1,0 +1,30 @@
+{
+  "name": "我的自定义语音包",
+  "format_version": "1.0",
+  "supported_audio": [
+    "wav",
+    "mp3"
+  ],
+  "description": "可将任意一条或多条 WAV/MP3 放入此目录后打包 ZIP 或直接选择文件夹导入。",
+  "clips": {
+    "ready": "即将绿灯",
+    "greenwave_hold": "请保持车速",
+    "greenwave_30": "绿波建议时速三十公里",
+    "greenwave_40": "绿波建议时速四十公里",
+    "greenwave_45": "绿波建议时速四十五公里",
+    "greenwave_50": "绿波建议时速五十公里",
+    "parts/prefix": "绿波建议时速",
+    "parts/0": "零",
+    "parts/1": "一",
+    "parts/2": "二",
+    "parts/3": "三",
+    "parts/4": "四",
+    "parts/5": "五",
+    "parts/6": "六",
+    "parts/7": "七",
+    "parts/8": "八",
+    "parts/9": "九",
+    "parts/10": "十",
+    "parts/suffix": "公里"
+  }
+}

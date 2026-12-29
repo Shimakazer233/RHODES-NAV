@@ -1,0 +1,6 @@
+{
+  "ets2_version": "1.62",
+  "source": "ETS2LA/ETS2LA Assets/SDKs/1.62/Windows (commit 572e945b)",
+  "license": "MIT",
+  "notes": "可独立于 RHODES_NAV.exe 升级：未来欧卡2大版本更新后，在 vendor/ 下新建 ets2la_sdk_<版本号>/ 或在界面点「导入新版插件」即可。"
+}

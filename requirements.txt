@@ -1,0 +1,10 @@
+# RHODES NAV 依赖说明
+#
+# 核心运行完全基于 Python 3.10+ 标准库（tkinter / sqlite3 / ctypes / wave / zipfile / zlib），
+# 若仅使用 WAV 音频则无需安装任何第三方依赖。
+#
+# 可选：离线 MP3 语音包导入解码（MIT 许可）
+miniaudio>=1.70
+
+# 可选：打包免安装 Windows 绿色便携版（仅构建期使用，GPLv2 含运行时例外）
+# pyinstaller>=6.0

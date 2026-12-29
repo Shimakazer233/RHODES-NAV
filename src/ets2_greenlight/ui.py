@@ -1,0 +1,1384 @@
+"""Rhodes Island Blue tactical compact desktop UI for RHODES NAV · ETS2 Signal Assistant (v1.1).
+
+Features:
+- Two-line ahead-intersection live preview (Line 1: Current A, Line 2: Next B)
+- Unified trust badge ('已校准' / '未校准') sharing exact state with Diagnostics
+- Green Wave speed advisory strip (single or dual A+B, yields to stop reminder when stopped)
+- Independent toggles for Stop Voice, Green Wave Voice, Preview, and Always-on-top
+- Collapsible Diagnostics drawer (map index, route hit ratio, green wave basis/reject, top-5 lamps)
+- Dedicated Voice Pack & Map Index settings window with prominent '导入语音包' and '替换这一条',
+  full vs stitched 40/45 audition buttons, template export, and background map index rebuild!
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from .config import PROJECT_ROOT, AppConfig
+from .driving_hud import DrivingHudOverlay, poll_hotkey_pressed
+from .engine import CoreEngine
+from .map_builder import MapBuildStatus
+from .models import ChannelStatus, EngineFrame, TrafficLightState
+from .setup_wizard import FirstRunWizardDialog
+from .voice_pack import BUILTIN_PACK_ID, CLIP_SCRIPTS_ZH, VoicePackManager
+
+
+logger = logging.getLogger(__name__)
+
+# Rhodes Island Blue tactical palette
+BG_MAIN = "#0B121E"
+BG_CARD = "#121F33"
+BG_CARD_ALT = "#0F1A2B"
+BG_GW = "#0D2434"
+BORDER_ACCENT = "#00A8E8"
+BORDER_GW = "#1FB58F"
+BORDER_MUTED = "#1E3554"
+FG_PRIMARY = "#E8F4FF"
+FG_SECONDARY = "#8CB0D0"
+FG_ACCENT = "#29C5F6"
+
+COLOR_RED = "#FF5A5F"
+COLOR_AMBER = "#FFB703"
+COLOR_GREEN = "#2ECC71"
+COLOR_MUTED = "#7F9BB8"
+
+
+def _state_color(state: int | None) -> str:
+    if state == TrafficLightState.RED:
+        return COLOR_RED
+    if state in (TrafficLightState.ORANGE_TO_GREEN, TrafficLightState.ORANGE_TO_RED, TrafficLightState.SLEEP):
+        return COLOR_AMBER
+    if state == TrafficLightState.GREEN:
+        return COLOR_GREEN
+    return COLOR_MUTED
+
+
+class VoiceAndMapSettingsDialog:
+    """Modal/non-blocking settings window for Custom Voice Packs (Section 3) and Map Index (Section 1)."""
+
+    def __init__(self, parent: tk.Tk, engine: CoreEngine, cfg: AppConfig, on_status_msg) -> None:
+        self.parent = parent
+        self.engine = engine
+        self.cfg = cfg
+        self.on_status_msg = on_status_msg
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("语音包管理与本地地图索引 // RHODES NAV")
+        self.win.configure(bg=BG_MAIN)
+        self.win.geometry("760x600")
+        self.win.minsize(700, 540)
+        self.win.transient(parent)
+
+        self._pack_var = tk.StringVar()
+        self._fallback_var = tk.StringVar(value=self.cfg.voice_missing_fallback)
+        self._speech_mode_var = tk.StringVar(value=self.cfg.greenwave_speech_mode)
+        self._map_progress_var = tk.DoubleVar(value=0.0)
+        self._map_status_var = tk.StringVar(value=self._format_map_status())
+
+        self._build_ui()
+        self._refresh_pack_list()
+        self._poll_map_build()
+
+    def _format_map_status(self) -> str:
+        idx = self.engine.map_index
+        if idx.is_loaded:
+            return (
+                f"地图索引就绪 [{idx.index_version_tag}] | "
+                f"节点 {idx.meta.get('node_count', '?')} · 道路 {idx.meta.get('road_count', '?')} · "
+                f"信号灯路口 {idx.meta.get('traffic_light_prefab_count', '?')}"
+            )
+        return f"地图索引未就绪 ({idx.load_error or '尚未构建'}) — 当前使用直道走廊降级模式"
+
+    def _build_ui(self) -> None:
+        # Header
+        hdr = tk.Frame(self.win, bg=BG_MAIN, padx=12, pady=8)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="玩家自定义语音包（本机离线处理·绝不上传）",
+            bg=BG_MAIN,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(side=tk.LEFT)
+
+        # Prominent top actions: 导入语音包 & 替换这一条
+        top_btns = tk.Frame(self.win, bg=BG_CARD, padx=10, pady=8, highlightbackground=BORDER_ACCENT, highlightthickness=1)
+        top_btns.pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        tk.Button(
+            top_btns,
+            text="导入语音包 (ZIP / 文件夹 / 单条)",
+            command=self._on_import_pack,
+            bg="#0077B6",
+            fg="#FFFFFF",
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            top_btns,
+            text="替换这一条",
+            command=self._on_replace_selected_clip,
+            bg="#1B6B5A",
+            fg="#FFFFFF",
+            activebackground=BORDER_GW,
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            top_btns,
+            text="试听选中",
+            command=self._on_audition_selected,
+            bg="#192D47",
+            fg=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            top_btns,
+            text="恢复单条默认",
+            command=self._on_restore_single,
+            bg="#192D47",
+            fg=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=8,
+            pady=4,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            top_btns,
+            text="生成空白模板",
+            command=self._on_create_template,
+            bg="#192D47",
+            fg=FG_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            pady=4,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side=tk.RIGHT)
+
+        # Pack selector & management bar
+        pack_bar = tk.Frame(self.win, bg=BG_MAIN, padx=12, pady=4)
+        pack_bar.pack(fill=tk.X)
+
+        tk.Label(pack_bar, text="当前语音包:", bg=BG_MAIN, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT)
+        self._pack_combo = ttk.Combobox(pack_bar, textvariable=self._pack_var, state="readonly", width=26)
+        self._pack_combo.pack(side=tk.LEFT, padx=(4, 8))
+        self._pack_combo.bind("<<ComboboxSelected>>", self._on_switch_pack)
+
+        for lbl, cmd in (
+            ("新建", self._on_new_pack),
+            ("重命名", self._on_rename_pack),
+            ("导出ZIP", self._on_export_pack),
+            ("恢复整包默认", self._on_restore_pack),
+            ("删除副本", self._on_delete_pack),
+        ):
+            tk.Button(
+                pack_bar,
+                text=lbl,
+                command=cmd,
+                bg="#192D47",
+                fg=FG_PRIMARY,
+                relief=tk.FLAT,
+                padx=7,
+                pady=2,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(side=tk.LEFT, padx=2)
+
+        # Fallback & speech mode + 40/45 A/B comparison bar
+        opt_bar = tk.Frame(self.win, bg=BG_CARD_ALT, padx=10, pady=6)
+        opt_bar.pack(fill=tk.X, padx=12, pady=(4, 6))
+
+        tk.Label(opt_bar, text="缺失回退:", bg=BG_CARD_ALT, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        fb_cb = ttk.Combobox(
+            opt_bar,
+            textvariable=self._fallback_var,
+            state="readonly",
+            width=14,
+            values=("default_voice", "same_pack_generic", "mute"),
+        )
+        fb_cb.pack(side=tk.LEFT, padx=(4, 10))
+        fb_cb.bind("<<ComboboxSelected>>", self._on_voice_policy_change)
+
+        tk.Label(opt_bar, text="绿波报数:", bg=BG_CARD_ALT, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        sm_cb = ttk.Combobox(
+            opt_bar,
+            textvariable=self._speech_mode_var,
+            state="readonly",
+            width=12,
+            values=("auto", "full_only", "stitch_only"),
+        )
+        sm_cb.pack(side=tk.LEFT, padx=(4, 10))
+        sm_cb.bind("<<ComboboxSelected>>", self._on_voice_policy_change)
+
+        tk.Label(opt_bar, text="对比试听:", bg=BG_CARD_ALT, fg=FG_ACCENT, font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT)
+        for text, kmh, mode in (
+            ("40整句", 40, "full_only"),
+            ("40拼接", 40, "stitch_only"),
+            ("45整句", 45, "full_only"),
+            ("45拼接", 45, "stitch_only"),
+        ):
+            tk.Button(
+                opt_bar,
+                text=text,
+                command=lambda k=kmh, m=mode: self._on_audition_gw(k, m),
+                bg="#173A54",
+                fg=FG_PRIMARY,
+                relief=tk.FLAT,
+                padx=6,
+                pady=2,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(side=tk.LEFT, padx=2)
+
+        # Clip table (Treeview)
+        tbl_frame = tk.Frame(self.win, bg=BG_MAIN, padx=12)
+        tbl_frame.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("key", "script", "status", "duration", "loudness")
+        self._tree = ttk.Treeview(tbl_frame, columns=cols, show="headings", height=11)
+        self._tree.heading("key", text="资源键名")
+        self._tree.heading("script", text="参考台词")
+        self._tree.heading("status", text="状态")
+        self._tree.heading("duration", text="时长 (ms)")
+        self._tree.heading("loudness", text="音量 (dBFS)")
+        self._tree.column("key", width=130)
+        self._tree.column("script", width=220)
+        self._tree.column("status", width=100)
+        self._tree.column("duration", width=95, anchor=tk.E)
+        self._tree.column("loudness", width=110, anchor=tk.E)
+        self._tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        sb = ttk.Scrollbar(tbl_frame, orient=tk.VERTICAL, command=self._tree.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._tree.configure(yscrollcommand=sb.set)
+
+        self._missing_lbl = tk.Label(
+            self.win,
+            text="",
+            bg=BG_MAIN,
+            fg=FG_SECONDARY,
+            anchor="w",
+            padx=12,
+            pady=3,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._missing_lbl.pack(fill=tk.X)
+
+        # Map Index section
+        tk.Frame(self.win, bg=BORDER_MUTED, height=1).pack(fill=tk.X, padx=12, pady=4)
+        map_box = tk.Frame(self.win, bg=BG_CARD, padx=10, pady=8, highlightbackground=BORDER_MUTED, highlightthickness=1)
+        map_box.pack(fill=tk.X, padx=12, pady=(0, 10))
+
+        row_m1 = tk.Frame(map_box, bg=BG_CARD)
+        row_m1.pack(fill=tk.X)
+        tk.Label(
+            row_m1,
+            text="本地轻量地图索引 (SQLite)",
+            bg=BG_CARD,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            row_m1,
+            text="取消",
+            command=self._on_cancel_map_build,
+            bg="#4A2525",
+            fg=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=8,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            row_m1,
+            text="后台重建地图索引",
+            command=self._on_rebuild_map,
+            bg="#0077B6",
+            fg="#FFFFFF",
+            relief=tk.FLAT,
+            padx=10,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        tk.Label(
+            map_box,
+            textvariable=self._map_status_var,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            anchor="w",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(fill=tk.X, pady=(4, 4))
+
+        ttk.Progressbar(map_box, variable=self._map_progress_var, maximum=100.0).pack(fill=tk.X)
+
+    def _selected_pack_id(self) -> str:
+        val = self._pack_var.get()
+        if " (" in val and val.endswith(")"):
+            return val.rsplit(" (", 1)[1][:-1]
+        return self.engine.voice_manager.active_pack_id
+
+    def _refresh_pack_list(self) -> None:
+        vm = self.engine.voice_manager
+        packs = vm.list_packs()
+        labels = [f"{p.name} ({p.pack_id})" for p in packs]
+        self._pack_combo["values"] = labels
+        active = vm.get_pack()
+        if active is not None:
+            self._pack_var.set(f"{active.name} ({active.pack_id})")
+        self._refresh_clips_table()
+
+    def _refresh_clips_table(self) -> None:
+        for item in self._tree.get_children():
+            self._tree.delete(item)
+        vm = self.engine.voice_manager
+        pack = vm.get_pack(self._selected_pack_id())
+        if pack is None:
+            return
+        all_keys = list(CLIP_SCRIPTS_ZH.keys()) + sorted(k for k in pack.clips if k not in CLIP_SCRIPTS_ZH)
+        for key in all_keys:
+            script = CLIP_SCRIPTS_ZH.get(key, f"绿波整句 ({key})")
+            meta = pack.clips.get(key)
+            if meta is not None:
+                status = "自定义" if meta.custom else "内置"
+                dur = f"{meta.duration_ms:.0f}"
+                loud = f"RMS {meta.rms_dbfs:.1f} / 峰 {meta.peak_dbfs:.1f}"
+            else:
+                status = "缺失(按策略回退)"
+                dur = "-"
+                loud = "-"
+            self._tree.insert("", tk.END, iid=key, values=(key, script, status, dur, loud))
+
+        miss_core = pack.missing_core_keys()
+        miss_stitch = pack.missing_stitch_keys()
+        self._missing_lbl.config(
+            text=f"当前包片段: {len(pack.clips)} 条 | 缺失核心: {miss_core or '无'} | 拼接就绪: {'是' if not miss_stitch else f'缺 {len(miss_stitch)} 条'}"
+        )
+
+    def _on_switch_pack(self, _evt=None) -> None:
+        pid = self._selected_pack_id()
+        self.engine.update_settings(active_voice_pack=pid)
+        self.cfg.save()
+        self._refresh_clips_table()
+        self.on_status_msg(f"已切换语音包: {pid}")
+
+    def _on_voice_policy_change(self, _evt=None) -> None:
+        self.engine.update_settings(
+            voice_missing_fallback=self._fallback_var.get(),
+            greenwave_speech_mode=self._speech_mode_var.get(),
+        )
+        self.cfg.save()
+        self.on_status_msg(f"语音策略已更新: 回退={self._fallback_var.get()}, 报数={self._speech_mode_var.get()}")
+
+    def _on_import_pack(self) -> None:
+        choice = messagebox.askyesnocancel(
+            "导入语音包",
+            "选择导入方式：\n\n「是」= 选择 ZIP 语音包或单条 WAV/MP3 文件\n「否」= 选择包含音频的文件夹",
+            parent=self.win,
+        )
+        if choice is None:
+            return
+        if choice:
+            path = filedialog.askopenfilename(
+                parent=self.win,
+                title="选择语音包 ZIP 或音频文件",
+                filetypes=[("语音包与音频", "*.zip *.wav *.mp3"), ("所有文件", "*.*")],
+            )
+        else:
+            path = filedialog.askdirectory(parent=self.win, title="选择语音包文件夹")
+        if not path:
+            return
+        try:
+            info = self.engine.voice_manager.import_pack_from_path(path, switch_after=True)
+            self.engine.update_settings(active_voice_pack=info.pack_id)
+            self.cfg.save()
+            self._refresh_pack_list()
+            self.on_status_msg(f"导入成功: {info.name} ({len(info.clips)} 条)")
+            messagebox.showinfo(
+                "导入成功",
+                f"已导入并切换至「{info.name}」（共 {len(info.clips)} 条音频）。\n缺失项将按所选策略回退。",
+                parent=self.win,
+            )
+        except Exception as exc:
+            messagebox.showerror("导入失败（原语音包保持不变）", str(exc), parent=self.win)
+
+    def _on_replace_selected_clip(self) -> None:
+        sel = self._tree.selection()
+        clip_key = sel[0] if sel else "ready"
+        path = filedialog.askopenfilename(
+            parent=self.win,
+            title=f"选择音频替换「{clip_key}」({CLIP_SCRIPTS_ZH.get(clip_key, '')})",
+            filetypes=[("音频文件 (WAV/MP3)", "*.wav *.mp3")],
+        )
+        if not path:
+            return
+        pid = self._selected_pack_id()
+        try:
+            meta = self.engine.voice_manager.import_single_clip(pid, clip_key, path)
+            self.engine.refresh_voice_packs()
+            self._refresh_clips_table()
+            self.on_status_msg(f"已替换 {clip_key}: {meta.duration_ms:.0f} ms (RMS {meta.rms_dbfs:.1f} dBFS)")
+        except Exception as exc:
+            messagebox.showerror("替换失败", str(exc), parent=self.win)
+
+    def _on_audition_selected(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            res = self.engine.test_voice("ready")
+            self.on_status_msg(f"试听 ready: {res.reason} ({res.duration_ms} ms)")
+            return
+        key = sel[0]
+        pid = self._selected_pack_id()
+        vm = self.engine.voice_manager
+        clip = vm._load_clip_from_pack(pid, key)
+        if clip is None:
+            if key == "ready":
+                res = self.engine.test_voice("ready", pack_id=pid)
+            elif key == "greenwave_hold":
+                res = self.engine.test_voice("hold_speed", pack_id=pid)
+            elif key.startswith("greenwave_") and key[10:].isdigit():
+                res = self.engine.test_voice("greenwave_speed", kmh=int(key[10:]), pack_id=pid)
+            else:
+                messagebox.showinfo("未找到音频", f"当前包中尚未导入 {key}", parent=self.win)
+                return
+        else:
+            res = self.engine.announcer.play_blocking_test(clip=clip)
+        self.on_status_msg(f"试听 {key}: {'成功' if res.played else res.reason} ({res.duration_ms} ms)")
+
+    def _on_audition_gw(self, kmh: int, mode: str) -> None:
+        res = self.engine.test_voice("greenwave_speed", kmh=kmh, pack_id=self._selected_pack_id(), speech_mode=mode)
+        if res.played:
+            self.on_status_msg(f"试听 {kmh} ({mode}): {res.clip_label} | {res.duration_ms} ms | 延迟 {res.dispatch_latency_ms} ms")
+        else:
+            self.on_status_msg(f"试听 {kmh} ({mode}) 失败: {res.reason}")
+
+    def _on_restore_single(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            return
+        key = sel[0]
+        pid = self._selected_pack_id()
+        self.engine.voice_manager.restore_clip_default(pid, key)
+        self.engine.refresh_voice_packs()
+        self._refresh_clips_table()
+        self.on_status_msg(f"已恢复单条默认: {key}")
+
+    def _on_new_pack(self) -> None:
+        name = simpledialog.askstring("新建自定义语音包", "输入语音包名称：", parent=self.win)
+        if not name:
+            return
+        info = self.engine.voice_manager.create_pack(name)
+        self.engine.update_settings(active_voice_pack=info.pack_id)
+        self.cfg.save()
+        self._refresh_pack_list()
+
+    def _on_rename_pack(self) -> None:
+        pid = self._selected_pack_id()
+        pack = self.engine.voice_manager.get_pack(pid)
+        if pack is None:
+            return
+        name = simpledialog.askstring("重命名语音包", "输入新名称：", initialvalue=pack.name, parent=self.win)
+        if not name:
+            return
+        self.engine.voice_manager.rename_pack(pid, name)
+        self._refresh_pack_list()
+
+    def _on_export_pack(self) -> None:
+        pid = self._selected_pack_id()
+        dst = filedialog.asksaveasfilename(
+            parent=self.win,
+            title="导出语音包 ZIP",
+            defaultextension=".zip",
+            initialfile=f"{pid}.zip",
+            filetypes=[("ZIP 压缩包", "*.zip")],
+        )
+        if not dst:
+            return
+        try:
+            self.engine.voice_manager.export_pack_zip(pid, dst)
+            messagebox.showinfo("导出完成", f"已导出至:\n{dst}", parent=self.win)
+        except Exception as exc:
+            messagebox.showerror("导出失败", str(exc), parent=self.win)
+
+    def _on_restore_pack(self) -> None:
+        pid = self._selected_pack_id()
+        self.engine.voice_manager.restore_pack_default(pid)
+        self.engine.update_settings(active_voice_pack=BUILTIN_PACK_ID)
+        self.cfg.save()
+        self._refresh_pack_list()
+        self.on_status_msg("已恢复默认语音包")
+
+    def _on_delete_pack(self) -> None:
+        pid = self._selected_pack_id()
+        if pid == BUILTIN_PACK_ID:
+            messagebox.showinfo("提示", "内置默认语音包不可删除，可点击「恢复整包默认」。", parent=self.win)
+            return
+        if not messagebox.askyesno(
+            "移除自定义副本",
+            f"确定移除语音包「{pid}」的本地副本吗？\n（绝不会删除你电脑上选取的原录音文件）",
+            parent=self.win,
+        ):
+            return
+        self.engine.voice_manager.delete_pack(pid)
+        self.engine.update_settings(active_voice_pack=BUILTIN_PACK_ID)
+        self.cfg.save()
+        self._refresh_pack_list()
+
+    def _on_create_template(self) -> None:
+        dst = filedialog.askdirectory(
+            parent=self.win,
+            title="选择空白语音包模板保存位置",
+            initialdir=str(PROJECT_ROOT),
+        )
+        if not dst:
+            return
+        out = VoicePackManager.create_blank_template(Path(dst) / "voice_pack_template")
+        messagebox.showinfo("模板已生成", f"已创建空白模板与台词清单：\n{out}", parent=self.win)
+
+    def _on_rebuild_map(self) -> None:
+        started = self.engine.rebuild_map_index_async()
+        if not started:
+            self.on_status_msg("地图索引正在后台构建中...")
+
+    def _on_cancel_map_build(self) -> None:
+        self.engine.cancel_map_index_build()
+
+    def _poll_map_build(self) -> None:
+        if not self.win.winfo_exists():
+            return
+        st: MapBuildStatus = self.engine.map_builder.status
+        if st.state == "building":
+            self._map_progress_var.set(st.progress_pct)
+            self._map_status_var.set(f"后台构建中 ({st.progress_pct:.0f}%): {st.stage}")
+        elif st.state == "ready":
+            self._map_progress_var.set(100.0)
+            self._map_status_var.set(
+                f"构建完成 ({st.build_sec:.1f}s, {st.db_size_bytes / 1024 / 1024:.1f}MB) | "
+                f"节点 {st.node_count} · 道路 {st.road_count} · 信号灯路口 {st.traffic_light_prefab_count}"
+            )
+        elif st.state in ("failed", "cancelled"):
+            self._map_progress_var.set(0.0)
+            self._map_status_var.set(f"{st.stage}: {st.error}")
+        else:
+            self._map_status_var.set(self._format_map_status())
+        self.win.after(250, self._poll_map_build)
+
+
+class GreenLightWindow:
+    """Full Settings & Developer window paired with the minimalist DrivingHudOverlay."""
+
+    def __init__(self, engine: CoreEngine, config: AppConfig, *, allow_first_run_wizard: bool = True) -> None:
+        self.engine = engine
+        self.cfg = config
+        self._diag_open = False
+        self._settings_dlg: VoiceAndMapSettingsDialog | None = None
+        self._wizard_dlg: FirstRunWizardDialog | None = None
+        self._hotkey_l_prev = False
+        self._hotkey_s_prev = False
+
+        self.root = tk.Tk()
+        self.root.title("RHODES NAV v1.0.0 Beta // 设置与开发模式")
+        self.root.configure(bg=BG_MAIN)
+        self.root.geometry("630x460")
+        self.root.minsize(580, 425)
+        self.root.attributes("-topmost", bool(self.cfg.always_on_top))
+
+        self._voice_var = tk.BooleanVar(value=self.cfg.voice_enabled)
+        self._gw_voice_var = tk.BooleanVar(value=self.cfg.greenwave_voice_enabled)
+        self._gw_map_var = tk.BooleanVar(value=self.cfg.greenwave_use_map_timing)
+        self._preview_var = tk.BooleanVar(value=self.cfg.preview_enabled)
+        self._topmost_var = tk.BooleanVar(value=self.cfg.always_on_top)
+        self._lead_var = tk.DoubleVar(value=self.cfg.lead_time_sec)
+
+        # Driving HUD overlay vars
+        self._hud_dist_var = tk.IntVar(value=int(round(self.cfg.hud_show_distance_m)))
+        self._hud_scale_var = tk.DoubleVar(value=round(self.cfg.hud_scale, 2))
+        self._hud_opacity_var = tk.IntVar(value=int(round(self.cfg.hud_opacity * 100)))
+        self._hud_autohide_var = tk.BooleanVar(value=self.cfg.hud_auto_hide)
+        self._hud_click_var = tk.BooleanVar(value=self.cfg.hud_click_through)
+        self._hud_start_var = tk.BooleanVar(value=self.cfg.start_in_driving_mode)
+
+        self._build_widgets()
+        self.driving_hud = DrivingHudOverlay(
+            self.root,
+            self.cfg,
+            on_config_changed=self._sync_hud_vars_from_cfg,
+            on_open_settings=self._restore_settings_window,
+            on_edit_mode_changed=self._on_hud_edit_mode_changed,
+        )
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if allow_first_run_wizard and not self.cfg.first_run_completed:
+            self.root.after(220, lambda: self._open_setup_wizard(auto_build_map=True))
+        elif self.cfg.start_in_driving_mode:
+            self.root.after(150, self._enter_driving_mode)
+
+    def _build_widgets(self) -> None:
+        # Top status strip
+        top = tk.Frame(self.root, bg=BG_MAIN, padx=12, pady=8)
+        top.pack(fill=tk.X)
+
+        tk.Label(
+            top,
+            text="RHODES NAV // 设置与开发模式",
+            bg=BG_MAIN,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self._drive_mode_btn = tk.Button(
+            top,
+            text="进入极简驾驶模式",
+            command=self._enter_driving_mode,
+            bg="#0077B6",
+            fg="#FFFFFF",
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=9,
+            pady=2,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._drive_mode_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self._speed_lbl = tk.Label(
+            top,
+            text="0.0 km/h | 档位 N",
+            bg=BG_MAIN,
+            fg=FG_SECONDARY,
+            font=("Consolas", 9),
+        )
+        self._speed_lbl.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self._status_badge = tk.Label(
+            top,
+            text="等待游戏连接",
+            bg="#192D47",
+            fg=FG_PRIMARY,
+            padx=8,
+            pady=2,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self._status_badge.pack(side=tk.RIGHT)
+
+        tk.Frame(self.root, bg=BORDER_ACCENT, height=2).pack(fill=tk.X)
+
+        cards = tk.Frame(self.root, bg=BG_MAIN, padx=12, pady=8)
+        cards.pack(fill=tk.X)
+
+        # Line 1: Current / Approaching Intersection A
+        self._card_a = tk.Frame(
+            cards,
+            bg=BG_CARD,
+            highlightbackground=BORDER_ACCENT,
+            highlightthickness=1,
+            padx=12,
+            pady=9,
+        )
+        self._card_a.pack(fill=tk.X, pady=(0, 6))
+
+        row_a1 = tk.Frame(self._card_a, bg=BG_CARD)
+        row_a1.pack(fill=tk.X)
+        self._a_title = tk.Label(
+            row_a1,
+            text="当前 · 方向待确认",
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        self._a_title.pack(side=tk.LEFT)
+
+        self._a_trust_badge = tk.Label(
+            row_a1,
+            text="未校准",
+            bg="#26384E",
+            fg=FG_SECONDARY,
+            padx=6,
+            pady=1,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._a_trust_badge.pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._a_badge = tk.Label(
+            row_a1,
+            text="观察中",
+            bg="#17304D",
+            fg=FG_ACCENT,
+            padx=6,
+            pady=1,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._a_badge.pack(side=tk.RIGHT)
+
+        row_a2 = tk.Frame(self._card_a, bg=BG_CARD)
+        row_a2.pack(fill=tk.X, pady=(5, 0))
+        self._a_icon = tk.Label(
+            row_a2,
+            text="○",
+            bg=BG_CARD,
+            fg=COLOR_MUTED,
+            font=("Segoe UI Symbol", 16, "bold"),
+        )
+        self._a_icon.pack(side=tk.LEFT, padx=(0, 8))
+
+        self._a_state = tk.Label(
+            row_a2,
+            text="等待游戏连接",
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            font=("Microsoft YaHei UI", 14, "bold"),
+        )
+        self._a_state.pack(side=tk.LEFT)
+
+        self._a_time = tk.Label(
+            row_a2,
+            text="",
+            bg=BG_CARD,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 11, "bold"),
+        )
+        self._a_time.pack(side=tk.RIGHT)
+
+        # Line 2: Next Intersection B
+        self._card_b = tk.Frame(
+            cards,
+            bg=BG_CARD_ALT,
+            highlightbackground=BORDER_MUTED,
+            highlightthickness=1,
+            padx=12,
+            pady=7,
+        )
+        self._card_b.pack(fill=tk.X, pady=(0, 6))
+
+        row_b = tk.Frame(self._card_b, bg=BG_CARD_ALT)
+        row_b.pack(fill=tk.X)
+
+        self._b_icon = tk.Label(
+            row_b,
+            text="○",
+            bg=BG_CARD_ALT,
+            fg=COLOR_MUTED,
+            font=("Segoe UI Symbol", 12, "bold"),
+        )
+        self._b_icon.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._b_text = tk.Label(
+            row_b,
+            text="下一路口 · 暂无实时灯色",
+            bg=BG_CARD_ALT,
+            fg=FG_PRIMARY,
+            font=("Microsoft YaHei UI", 10),
+            anchor="w",
+        )
+        self._b_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self._b_mode = tk.Label(
+            row_b,
+            text="按当前道路",
+            bg=BG_CARD_ALT,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._b_mode.pack(side=tk.RIGHT)
+
+        # Green Wave advisory strip
+        self._card_gw = tk.Frame(
+            cards,
+            bg=BG_GW,
+            highlightbackground=BORDER_MUTED,
+            highlightthickness=1,
+            padx=12,
+            pady=6,
+        )
+        self._card_gw.pack(fill=tk.X)
+
+        row_gw = tk.Frame(self._card_gw, bg=BG_GW)
+        row_gw.pack(fill=tk.X)
+        self._gw_tag = tk.Label(
+            row_gw,
+            text="绿波车速",
+            bg="#153B48",
+            fg=COLOR_GREEN,
+            padx=6,
+            pady=1,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._gw_tag.pack(side=tk.LEFT, padx=(0, 8))
+
+        self._gw_text = tk.Label(
+            row_gw,
+            text="行驶中待命（停车自动让位于红灯提前播报）",
+            bg=BG_GW,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+        )
+        self._gw_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Controls bar
+        ctrl = tk.Frame(self.root, bg=BG_MAIN, padx=12, pady=4)
+        ctrl.pack(fill=tk.X)
+
+        cb_style = {
+            "bg": BG_MAIN,
+            "fg": FG_PRIMARY,
+            "selectcolor": BG_CARD,
+            "activebackground": BG_MAIN,
+            "activeforeground": FG_ACCENT,
+            "font": ("Microsoft YaHei UI", 9),
+        }
+        tk.Checkbutton(ctrl, text="停车语音", variable=self._voice_var, command=self._on_toggle_voice, **cb_style).pack(
+            side=tk.LEFT
+        )
+        tk.Checkbutton(
+            ctrl, text="绿波语音", variable=self._gw_voice_var, command=self._on_toggle_gw_voice, **cb_style
+        ).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Checkbutton(
+            ctrl, text="预览", variable=self._preview_var, command=self._on_toggle_preview, **cb_style
+        ).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Checkbutton(ctrl, text="置顶", variable=self._topmost_var, command=self._on_toggle_topmost, **cb_style).pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
+
+        tk.Label(ctrl, text="提前:", bg=BG_MAIN, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(
+            side=tk.LEFT, padx=(6, 2)
+        )
+        spin = tk.Spinbox(
+            ctrl,
+            from_=2.0,
+            to=10.0,
+            increment=0.5,
+            width=4,
+            textvariable=self._lead_var,
+            command=self._on_lead_change,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 9),
+        )
+        spin.pack(side=tk.LEFT)
+
+        tk.Button(
+            ctrl,
+            text="诊断",
+            command=self._toggle_diag,
+            bg="#192D47",
+            fg=FG_PRIMARY,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=7,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            ctrl,
+            text="插件与向导",
+            command=lambda: self._open_setup_wizard(auto_build_map=False),
+            bg="#173A54",
+            fg=FG_ACCENT,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=7,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            ctrl,
+            text="语音与地图",
+            command=self._open_settings,
+            bg="#1B6B5A",
+            fg="#FFFFFF",
+            activebackground=BORDER_GW,
+            relief=tk.FLAT,
+            padx=8,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            ctrl,
+            text="试听",
+            command=self._on_test_audio,
+            bg="#0077B6",
+            fg="#FFFFFF",
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        # Minimalist Driving HUD control card
+        hud_box = tk.Frame(
+            self.root,
+            bg=BG_CARD,
+            highlightbackground=BORDER_MUTED,
+            highlightthickness=1,
+            padx=10,
+            pady=7,
+        )
+        hud_box.pack(fill=tk.X, padx=12, pady=(4, 2))
+
+        hud_r1 = tk.Frame(hud_box, bg=BG_CARD)
+        hud_r1.pack(fill=tk.X)
+        tk.Label(
+            hud_r1,
+            text="极简驾驶悬浮窗",
+            bg=BG_CARD,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self._hud_toggle_btn = tk.Button(
+            hud_r1,
+            text="开启悬浮窗",
+            command=self._toggle_driving_hud,
+            bg="#0077B6",
+            fg="#FFFFFF",
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            pady=1,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._hud_toggle_btn.pack(side=tk.LEFT, padx=(8, 4))
+
+        self._hud_edit_btn = tk.Button(
+            hud_r1,
+            text="解锁拖动位置",
+            command=self._toggle_hud_edit_mode,
+            bg="#192D47",
+            fg=FG_PRIMARY,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            pady=1,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._hud_edit_btn.pack(side=tk.LEFT, padx=4)
+
+        tk.Button(
+            hud_r1,
+            text="重置位置",
+            command=self._on_hud_reset_pos,
+            bg="#192D47",
+            fg=FG_SECONDARY,
+            relief=tk.FLAT,
+            padx=6,
+            pady=1,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT, padx=2)
+
+        tk.Label(
+            hud_r1,
+            text="Ctrl+Alt+L 解锁拖动 · Ctrl+Alt+S 唤出设置",
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 7),
+        ).pack(side=tk.RIGHT)
+
+        hud_r2 = tk.Frame(hud_box, bg=BG_CARD)
+        hud_r2.pack(fill=tk.X, pady=(5, 0))
+
+        tk.Label(hud_r2, text="显示距离(米):", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(
+            hud_r2,
+            from_=100,
+            to=1200,
+            increment=50,
+            width=5,
+            textvariable=self._hud_dist_var,
+            command=self._on_hud_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        tk.Label(hud_r2, text="缩放:", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(
+            hud_r2,
+            from_=0.75,
+            to=1.60,
+            increment=0.05,
+            width=4,
+            textvariable=self._hud_scale_var,
+            command=self._on_hud_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        tk.Label(hud_r2, text="透明度(%):", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        tk.Spinbox(
+            hud_r2,
+            from_=35,
+            to=95,
+            increment=5,
+            width=4,
+            textvariable=self._hud_opacity_var,
+            command=self._on_hud_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        hud_cb_style = {
+            "bg": BG_CARD,
+            "fg": FG_PRIMARY,
+            "selectcolor": BG_MAIN,
+            "activebackground": BG_CARD,
+            "activeforeground": FG_ACCENT,
+            "font": ("Microsoft YaHei UI", 8),
+        }
+        tk.Checkbutton(
+            hud_r2, text="无灯隐藏", variable=self._hud_autohide_var, command=self._on_hud_setting_change, **hud_cb_style
+        ).pack(side=tk.LEFT, padx=(2, 2))
+        tk.Checkbutton(
+            hud_r2, text="鼠标穿透", variable=self._hud_click_var, command=self._on_hud_setting_change, **hud_cb_style
+        ).pack(side=tk.LEFT, padx=2)
+
+        hud_r3 = tk.Frame(hud_box, bg=BG_CARD)
+        hud_r3.pack(fill=tk.X, pady=(3, 0))
+        tk.Checkbutton(
+            hud_r3,
+            text="启动时直接进入极简驾驶模式",
+            variable=self._hud_start_var,
+            command=self._on_hud_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT)
+        tk.Checkbutton(
+            hud_r3,
+            text="绿波优先读取地图信号灯配时（首次经过即可用）",
+            variable=self._gw_map_var,
+            command=self._on_toggle_gw_map_timing,
+            **hud_cb_style,
+        ).pack(side=tk.RIGHT)
+
+        # Footer info line
+        self._footer_lbl = tk.Label(
+            self.root,
+            text=self._audio_status_text(),
+            bg=BG_MAIN,
+            fg=FG_SECONDARY,
+            anchor="w",
+            padx=12,
+            pady=4,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._footer_lbl.pack(fill=tk.X)
+
+        # Collapsible diagnostics panel
+        self._diag_frame = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=6)
+        self._diag_text = tk.Text(
+            self._diag_frame,
+            height=11,
+            bg="#09101B",
+            fg="#B7D7F5",
+            font=("Consolas", 8),
+            relief=tk.FLAT,
+            state=tk.DISABLED,
+        )
+        self._diag_text.pack(fill=tk.BOTH, expand=True)
+
+    def _set_footer(self, msg: str) -> None:
+        self._footer_lbl.config(text=msg)
+
+    def _audio_status_text(self) -> str:
+        pack = self.engine.voice_manager.get_pack()
+        pack_txt = pack.name if pack else "无"
+        map_txt = "地图索引就绪" if self.engine.map_index.is_loaded else "无地图索引(直道降级)"
+        return f"语音包: {pack_txt} | {map_txt} | 采样记录已开启"
+
+    def _open_settings(self) -> None:
+        if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
+            self._settings_dlg.win.lift()
+            return
+        self._settings_dlg = VoiceAndMapSettingsDialog(self.root, self.engine, self.cfg, self._set_footer)
+
+    def _open_setup_wizard(self, *, auto_build_map: bool = False) -> None:
+        if self._wizard_dlg is not None and self._wizard_dlg.win.winfo_exists():
+            self._wizard_dlg.win.lift()
+            return
+
+        def _on_wizard_done(enter_driving: bool) -> None:
+            self._set_footer(self._audio_status_text())
+            if enter_driving:
+                self._enter_driving_mode()
+
+        self._wizard_dlg = FirstRunWizardDialog(
+            self.root,
+            self.engine,
+            self.cfg,
+            auto_build_map=auto_build_map,
+            on_status_msg=self._set_footer,
+            on_complete=_on_wizard_done,
+        )
+
+    def _on_toggle_voice(self) -> None:
+        self.engine.update_settings(voice_enabled=self._voice_var.get())
+        self.cfg.save()
+
+    def _on_toggle_gw_voice(self) -> None:
+        self.engine.update_settings(greenwave_voice_enabled=self._gw_voice_var.get())
+        self.cfg.save()
+
+    def _on_toggle_gw_map_timing(self) -> None:
+        self.engine.update_settings(greenwave_use_map_timing=self._gw_map_var.get())
+        self.cfg.save()
+        self._set_footer("已更新绿波地图配时设置")
+
+    def _enter_driving_mode(self) -> None:
+        self.driving_hud.activate(edit_mode=False)
+        self._hud_toggle_btn.config(text="关闭悬浮窗", bg="#1B6B5A")
+        self._set_footer("已进入极简驾驶模式（点击任务栏图标或按 Ctrl+Alt+S 可回到设置窗口）")
+        self.root.iconify()
+
+    def _restore_settings_window(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+
+    def _toggle_driving_hud(self) -> None:
+        if self.driving_hud.is_active:
+            self.driving_hud.deactivate()
+            self._hud_toggle_btn.config(text="开启悬浮窗", bg="#0077B6")
+            self._hud_edit_btn.config(text="解锁拖动位置", bg="#192D47")
+            self._set_footer("已关闭驾驶悬浮窗")
+        else:
+            self.driving_hud.activate(edit_mode=False)
+            self._hud_toggle_btn.config(text="关闭悬浮窗", bg="#1B6B5A")
+            self._set_footer("已开启极简驾驶悬浮窗（无灯时自动隐藏）")
+
+    def _toggle_hud_edit_mode(self) -> None:
+        if not self.driving_hud.is_active:
+            self.driving_hud.activate(edit_mode=True)
+            self._hud_toggle_btn.config(text="关闭悬浮窗", bg="#1B6B5A")
+        else:
+            self.driving_hud.set_edit_mode(not self.driving_hud.is_edit_mode)
+
+    def _on_hud_edit_mode_changed(self, editing: bool) -> None:
+        if editing:
+            self._hud_edit_btn.config(text="锁定穿透", bg="#1B6B5A")
+            self._set_footer("悬浮窗已解锁：拖动移动位置，滚轮缩放，Shift+滚轮调透明度，右键可锁定")
+        else:
+            self._hud_edit_btn.config(text="解锁拖动位置", bg="#192D47")
+            self._set_footer(
+                f"悬浮窗已锁定穿透 (位置 {self.cfg.hud_x},{self.cfg.hud_y} | 缩放 {self.cfg.hud_scale:.2f} | 透明度 {int(self.cfg.hud_opacity*100)}%)"
+            )
+
+    def _on_hud_reset_pos(self) -> None:
+        self.driving_hud.reset_position()
+        self._sync_hud_vars_from_cfg()
+        self._set_footer("已重置悬浮窗位置与缩放")
+
+    def _sync_hud_vars_from_cfg(self) -> None:
+        self._hud_dist_var.set(int(round(self.cfg.hud_show_distance_m)))
+        self._hud_scale_var.set(round(self.cfg.hud_scale, 2))
+        self._hud_opacity_var.set(int(round(self.cfg.hud_opacity * 100)))
+        self._hud_autohide_var.set(bool(self.cfg.hud_auto_hide))
+        self._hud_click_var.set(bool(self.cfg.hud_click_through))
+        self._hud_start_var.set(bool(self.cfg.start_in_driving_mode))
+
+    def _on_hud_setting_change(self) -> None:
+        try:
+            self.cfg.hud_show_distance_m = max(50.0, min(2000.0, float(self._hud_dist_var.get())))
+            self.cfg.hud_scale = round(max(0.75, min(1.60, float(self._hud_scale_var.get()))), 2)
+            self.cfg.hud_opacity = round(max(0.30, min(0.98, float(self._hud_opacity_var.get()) / 100.0)), 2)
+            self.cfg.hud_auto_hide = bool(self._hud_autohide_var.get())
+            self.cfg.hud_click_through = bool(self._hud_click_var.get())
+            self.cfg.start_in_driving_mode = bool(self._hud_start_var.get())
+            self.cfg.save()
+            self.driving_hud.apply_settings()
+        except (ValueError, tk.TclError):
+            pass
+
+    def _on_toggle_preview(self) -> None:
+        self.engine.update_settings(preview_enabled=self._preview_var.get())
+        self.cfg.save()
+
+    def _on_toggle_topmost(self) -> None:
+        val = bool(self._topmost_var.get())
+        self.cfg.always_on_top = val
+        self.root.attributes("-topmost", val)
+        self.cfg.save()
+
+    def _on_lead_change(self) -> None:
+        try:
+            val = float(self._lead_var.get())
+            self.engine.update_settings(lead_time_sec=val)
+            self.cfg.save()
+        except ValueError:
+            pass
+
+    def _on_test_audio(self) -> None:
+        res = self.engine.test_voice("ready")
+        if res.played:
+            self._set_footer(
+                f"试听完成: {res.clip_label} | 调度延迟 {res.dispatch_latency_ms} ms | 时长 {res.duration_ms} ms"
+            )
+        else:
+            self._set_footer(f"试听失败: {res.reason}")
+
+    def _toggle_diag(self) -> None:
+        self._diag_open = not self._diag_open
+        if self._diag_open:
+            self._diag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+            self.root.geometry("610x640")
+        else:
+            self._diag_frame.pack_forget()
+            self.root.geometry("610x455")
+
+    def _poll_global_hotkeys(self) -> None:
+        # Ctrl+Alt+L: Toggle HUD drag unlock / click-through lock
+        l_now = poll_hotkey_pressed(0x4C)
+        if l_now and not self._hotkey_l_prev:
+            self._toggle_hud_edit_mode()
+        self._hotkey_l_prev = l_now
+
+        # Ctrl+Alt+S: Restore or minimize Settings & Developer window
+        s_now = poll_hotkey_pressed(0x53)
+        if s_now and not self._hotkey_s_prev:
+            if self.root.state() == "iconic":
+                self._restore_settings_window()
+            else:
+                self._enter_driving_mode()
+        self._hotkey_s_prev = s_now
+
+    def _refresh_ui(self) -> None:
+        self._poll_global_hotkeys()
+        fr = self.engine.latest_frame
+        if fr is not None:
+            if self.driving_hud.is_active:
+                self.driving_hud.update_frame(fr, time.monotonic())
+            if self.root.state() != "iconic":
+                self._render_frame(fr)
+        self.root.after(100, self._refresh_ui)
+
+    def _render_frame(self, fr: EngineFrame) -> None:
+        tel = fr.telemetry
+        sems = fr.semaphores
+
+        # Top connection badge
+        if tel.status == ChannelStatus.OFFLINE:
+            badge_txt, badge_bg = ("离线 · 等待游戏", "#243447")
+        elif tel.status == ChannelStatus.STALE:
+            badge_txt, badge_bg = ("连接停滞", "#5C3A21")
+        elif tel.status == ChannelStatus.DATA_INVALID:
+            badge_txt, badge_bg = ("遥测异常", "#6B2424")
+        elif tel.paused:
+            badge_txt, badge_bg = ("已暂停 · 静音", "#4A3F1A")
+        elif sems.status == ChannelStatus.OFFLINE:
+            badge_txt, badge_bg = ("无信号灯插件", "#5C3A21")
+        elif sems.status == ChannelStatus.ONLINE_EMPTY:
+            badge_txt, badge_bg = ("在线 · 附近无灯", "#173A54")
+        else:
+            badge_txt, badge_bg = (f"在线 · {len(sems.items)} 盏灯", "#0D4F6B")
+
+        self._status_badge.config(text=badge_txt, bg=badge_bg)
+        gear_str = "R" if tel.gear < 0 else ("N" if tel.gear == 0 else str(tel.gear))
+        lim_str = f" | 限速 {int(round(tel.speed_limit_mps * 3.6))}" if tel.speed_limit_mps > 0.1 else ""
+        self._speed_lbl.config(text=f"{abs(tel.speed_kmh):5.1f} km/h | {gear_str}{lim_str}")
+
+        # Line 1 (Current Intersection A)
+        slot_a = fr.preview.current
+        dist_a_str = f" · 约 {int(round(slot_a.distance_m))} 米({slot_a.distance_ref})" if slot_a.distance_m is not None else ""
+        self._a_title.config(text=f"当前 · {slot_a.direction_label}{dist_a_str}")
+        self._a_icon.config(text=slot_a.icon, fg=_state_color(slot_a.state))
+        self._a_state.config(text=slot_a.state_text, fg=_state_color(slot_a.state) if slot_a.available else FG_PRIMARY)
+        self._a_time.config(text=slot_a.time_text)
+
+        # Unified calibration / trust badge (reads SAME timing_trusted as Diagnostics!)
+        trusted_now = bool(fr.timing.timing_trusted) if fr.timing is not None else bool(slot_a.timing_trusted)
+        if trusted_now:
+            self._a_trust_badge.config(text="已校准", bg="#144D3A", fg=COLOR_GREEN)
+        else:
+            self._a_trust_badge.config(text="未校准", bg="#26384E", fg=FG_SECONDARY)
+
+        # Decision / lock badge on Line 1
+        dec = fr.decision
+        if fr.match.lane_uncertain:
+            a_badge = "车道不确定·静音"
+        elif dec.state_name == "ANNOUNCED":
+            a_badge = "本轮已播报"
+        elif dec.state_name == "STOPPED_WAITING":
+            a_badge = "停车等待中"
+        elif dec.state_name == "STOPPING_DEBOUNCE":
+            a_badge = "停车确认中"
+        elif dec.state_name == "MUTED":
+            a_badge = f"静音({dec.event_tag or dec.reason})"
+        else:
+            a_badge = "行驶预览"
+        self._a_badge.config(text=a_badge)
+
+        # Line 2 (Next Intersection B)
+        slot_b = fr.preview.next_intersection
+        b_parts = [f"下一路口 · {slot_b.direction_label}"]
+        if slot_b.distance_m is not None:
+            b_parts.append(f"约 {int(round(slot_b.distance_m))} 米")
+        b_parts.append(slot_b.state_text)
+        if slot_b.time_text:
+            b_parts.append(slot_b.time_text)
+        self._b_icon.config(text=slot_b.icon, fg=_state_color(slot_b.state))
+        self._b_text.config(text="  ".join(b_parts))
+        self._b_mode.config(text=slot_b.mode_tag or fr.preview.route_mode)
+
+        # Green Wave strip
+        gw = fr.green_wave
+        if gw.active:
+            self._card_gw.config(highlightbackground=BORDER_GW)
+            self._gw_tag.config(text="绿波建议", fg=COLOR_GREEN)
+            self._gw_text.config(text=gw.display_text, fg=FG_PRIMARY)
+        else:
+            self._card_gw.config(highlightbackground=BORDER_MUTED)
+            self._gw_tag.config(text="绿波待命", fg=FG_SECONDARY)
+            hint = "停车中 · 优先红灯提前播报" if gw.reject_reason == "stopped_or_low_speed" else f"无可用建议 ({gw.reject_reason or '-'})"
+            self._gw_text.config(text=hint, fg=FG_SECONDARY)
+
+        # Diagnostics drawer
+        if self._diag_open:
+            lines = [
+                f"帧 #{fr.frame_seq} | 遥测={tel.status.value}({tel.reason}) | 灯={sems.status.value}({len(sems.items)}) | 路线={fr.route.status.value}({len(fr.route.nodes)}节点)",
+                f"地图索引={fr.preview.map_index_version} | 路线模式={fr.preview.route_mode} | 命中率={fr.preview.route_node_hit_ratio} | 丢弃={fr.preview.discard_reason or '-'}",
+                f"匹配={fr.match.reason} | 目标ID={fr.match.target_lamp_id} | 组={fr.match.target_group_id} | 锁定={fr.match.locked_while_stopped}",
+                f"计时={fr.timing.transition_mode if fr.timing else 'none'} | 信任(统一)={trusted_now} | 周期={fr.timing.cycle_verified_count if fr.timing else 0} | 来源={fr.preview.current.timing_snapshot.timing_source if fr.preview.current.timing_snapshot else '-'}({fr.preview.current.bound_semaphore_profile or '-'}) | ETA={fr.timing.eta_to_green_sec if fr.timing else None}",
+                f"绿波: active={gw.active} | scope={gw.scope} | text={gw.display_text or '-'} | basis={gw.basis_text or '-'} | reject={gw.reject_reason or '-'}",
+                f"状态机: {dec.state_name} | tag={dec.event_tag} | reason={dec.reason}",
+                "--- 最近候选灯 (Top 4) ---",
+            ]
+            for c in fr.match.candidates[:4]:
+                mark = "*" if c.selected else " "
+                lines.append(
+                    f"{mark} id={c.lamp_id:<4} {TrafficLightState.label_zh(c.state):<6} rem={c.time_remaining:5.1f}s "
+                    f"前={c.ahead_m:6.1f}m 侧={c.lateral_m:+5.1f}m 角={c.facing_angle_deg:5.1f}° [{c.reason}]"
+                )
+            self._diag_text.config(state=tk.NORMAL)
+            self._diag_text.delete("1.0", tk.END)
+            self._diag_text.insert("1.0", "\n".join(lines))
+            self._diag_text.config(state=tk.DISABLED)
+
+    def _on_close(self) -> None:
+        self.driving_hud.destroy()
+        self.engine.stop()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.engine.start()
+        self.root.after(100, self._refresh_ui)
+        self.root.mainloop()

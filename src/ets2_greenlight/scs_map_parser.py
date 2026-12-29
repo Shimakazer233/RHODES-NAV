@@ -1,0 +1,768 @@
+"""Pure-Python parser for ETS2 v907 `.base` map sectors, v25 `.ppd` prefab descriptors, and prefab `.sii` defs.
+
+Format structures cross-referenced against MIT-licensed truckermudgeon/maps and sk-zk/TruckLib.
+Extracts only topology needed for route matching and traffic light association:
+- Nodes: UID (uint64), world (x, y, z), quaternion rotation, backward/forward item UIDs
+- Roads: UID, start/end node UIDs, real arc length (m), road look token
+- Prefabs: UID, model token, origin node index, member node UIDs, show_semaphores flag
+- Prefab descriptors (.ppd): control nodes, nav curves (entry->exit + semaphore_id), local semaphores
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import re
+import struct
+from typing import Any
+
+
+_TOKEN_CHARSET = (
+    "\x000123456789abcdefghijklmnopqrstuvwxyz_"
+)
+
+# TrafficSemaphoreType values that represent actual traffic lights (not barriers/gates)
+TRAFFIC_LIGHT_SEMAPHORE_TYPES = frozenset({0, 2, 3, 4, 7, 9})
+
+
+def decode_token64(val: int) -> str:
+    """Decode an SCS 64-bit base-38 token into its lowercase ASCII name."""
+    if val == 0:
+        return ""
+    chars: list[str] = []
+    v = val
+    while v > 0:
+        rem = v % 38
+        v //= 38
+        if rem > 0:
+            chars.append(_TOKEN_CHARSET[rem])
+    return "".join(chars)
+
+
+def encode_token64(text: str) -> int:
+    """Encode an SCS token string (up to 12 chars of 0-9a-z_) into uint64."""
+    val = 0
+    mult = 1
+    for ch in text.lower():
+        idx = _TOKEN_CHARSET.find(ch)
+        if idx <= 0:
+            continue
+        val += idx * mult
+        mult *= 38
+    return val
+
+
+@dataclass(frozen=True)
+class ParsedNode:
+    uid: int
+    x: float
+    y: float
+    z: float
+    qw: float
+    qx: float
+    qy: float
+    qz: float
+    backward_item_uid: int
+    forward_item_uid: int
+    flags: int
+
+
+@dataclass(frozen=True)
+class ParsedRoad:
+    uid: int
+    start_node_uid: int
+    end_node_uid: int
+    length_m: float
+    road_look: str
+    flags: int
+
+
+@dataclass(frozen=True)
+class ParsedPrefab:
+    uid: int
+    model_token: str
+    origin_index: int
+    node_uids: tuple[int, ...]
+    show_semaphores: bool
+    custom_semaphores: bool
+    semaphore_profile: str
+    x: float
+    z: float
+
+
+@dataclass
+class ParsedSector:
+    version: int
+    nodes: list[ParsedNode] = field(default_factory=list)
+    roads: list[ParsedRoad] = field(default_factory=list)
+    prefabs: list[ParsedPrefab] = field(default_factory=list)
+
+
+class _BinReader:
+    __slots__ = ("buf", "pos", "length")
+
+    def __init__(self, buf: bytes) -> None:
+        self.buf = buf
+        self.pos = 0
+        self.length = len(buf)
+
+    def skip(self, n: int) -> None:
+        self.pos += n
+
+    def u8(self) -> int:
+        v = self.buf[self.pos]
+        self.pos += 1
+        return v
+
+    def u16(self) -> int:
+        v = struct.unpack_from("<H", self.buf, self.pos)[0]
+        self.pos += 2
+        return v
+
+    def i32(self) -> int:
+        v = struct.unpack_from("<i", self.buf, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def u32(self) -> int:
+        v = struct.unpack_from("<I", self.buf, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def u64(self) -> int:
+        v = struct.unpack_from("<Q", self.buf, self.pos)[0]
+        self.pos += 8
+        return v
+
+    def f32(self) -> float:
+        v = struct.unpack_from("<f", self.buf, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def u64_str(self) -> str:
+        ln = self.u64()
+        if ln == 0:
+            return ""
+        s = self.buf[self.pos : self.pos + ln].decode("utf-8", errors="replace")
+        self.pos += ln
+        return s
+
+    def skip_u64_array(self) -> None:
+        n = self.u32()
+        self.pos += n * 8
+
+    def read_u64_array(self) -> tuple[int, ...]:
+        n = self.u32()
+        if n == 0:
+            return ()
+        vals = struct.unpack_from(f"<{n}Q", self.buf, self.pos)
+        self.pos += n * 8
+        return vals
+
+    def skip_f32_array(self) -> None:
+        n = self.u32()
+        self.pos += n * 4
+
+    def skip_u32_array(self) -> None:
+        n = self.u32()
+        self.pos += n * 4
+
+    def skip_quad_info(self) -> None:
+        mat_n = self.u16()
+        self.pos += mat_n * 10  # token64 + u16
+        col_n = self.u16()
+        self.pos += col_n * 4
+        self.pos += 4  # sizeX, sizeY
+        stor_n = self.u32()
+        self.pos += stor_n * 4
+        off_n = self.u32()
+        self.pos += off_n * 16  # u16, u16, float3
+        norm_n = self.u32()
+        self.pos += norm_n * 16  # u16, u16, float3
+
+    def skip_veg_spheres(self) -> None:
+        n = self.u32()
+        self.pos += n * 20  # float3 + f32 + u32
+
+
+def _read_sector_node(r: _BinReader) -> ParsedNode:
+    uid, px, py, pz, qw, qx, qy, qz, b_uid, f_uid, flags = struct.unpack_from(
+        "<QiiiffffQQI", r.buf, r.pos
+    )
+    r.pos += 56
+    return ParsedNode(
+        uid=uid,
+        x=px / 256.0,
+        y=py / 256.0,
+        z=pz / 256.0,
+        qw=qw,
+        qx=qx,
+        qy=qy,
+        qz=qz,
+        backward_item_uid=b_uid,
+        forward_item_uid=f_uid,
+        flags=flags,
+    )
+
+
+def _parse_item(
+    r: _BinReader,
+    roads_out: list[ParsedRoad],
+    prefabs_out: list[ParsedPrefab],
+    nodes_out: list[ParsedNode],
+    *,
+    allow_compound: bool,
+) -> None:
+    itype = r.u32()
+    # Common header: uid(8) + pos(12) + posR(12) + rot(12) + pad(4) + flags(4) + viewDistance(1) = 53 bytes
+    uid, px, _py, pz = struct.unpack_from("<Qfff", r.buf, r.pos)
+    flags = struct.unpack_from("<I", r.buf, r.pos + 48)[0]
+    r.pos += 53
+
+    if itype == 1:  # Terrain
+        # start/end uids(16) + 2*float3(24) + 2*f32(8) + u32(4) + 3*(u64+u16)(30) + 2*(u16+u64+f32+u64+f32+3*(u64+u16+u8+u8+u16+u16)+u16+u16)(2*78=156)
+        r.pos += 16 + 24 + 8 + 4 + 30 + 156
+        r.skip_veg_spheres()
+        r.skip_quad_info()
+        r.skip_quad_info()
+        r.pos += 32  # 4 * token64
+    elif itype == 2:  # Building
+        r.pos += 8 + 8 + 8 + 8 + 4 + 4 + 4
+        r.skip_f32_array()
+    elif itype == 3:  # Road
+        # flags1(1) + dlcGuard(1) + flags2(2) + roadLook(8)
+        road_look_raw = struct.unpack_from("<Q", r.buf, r.pos + 4)[0]
+        # Fixed fields before startNodeUid:
+        # 4 + 13*8 (tokens) + 2*4 (profile coefs) + 3*(8+2+8+2=20) + 2*4 (heights) = 4 + 104 + 8 + 60 + 8 = 184
+        # Let's verify exact byte count from sector-parser.ts:
+        # flags1(1)+dlcGuard(1)+flags2(2) = 4
+        # roadLook(8), rightLanesVariant(8), leftLanesVariant(8), rightTemplateVariant(8), leftTemplateVariant(8) = 40
+        # rightEdgeRight(8), rightEdgeLeft(8), leftEdgeRight(8), leftEdgeLeft(8) = 32
+        # rightProfile(8), rightProfileCoef(4), leftProfile(8), leftProfileCoef(4) = 24
+        # rightTemplateLook(8), leftTemplateLook(8), material(8) = 24
+        # railings: 3 * (8+2+8+2) = 60
+        # rightRoadHeight(4), leftRoadHeight(4) = 8
+        # Total before startNodeUid = 4 + 40 + 32 + 24 + 24 + 60 + 8 = 192 bytes!
+        start_uid, end_uid, length_m = struct.unpack_from("<QQf", r.buf, r.pos + 192)
+        r.pos += 192 + 20
+        roads_out.append(
+            ParsedRoad(
+                uid=uid,
+                start_node_uid=start_uid,
+                end_node_uid=end_uid,
+                length_m=float(length_m),
+                road_look=decode_token64(road_look_raw),
+                flags=flags,
+            )
+        )
+    elif itype == 4:  # Prefab
+        model_raw, _variant_raw = struct.unpack_from("<QQ", r.buf, r.pos)
+        r.pos += 16
+        r.skip_u64_array()  # parts
+        node_uids = r.read_u64_array()
+        r.skip_u64_array()  # connectedItemUids
+        r.pos += 8  # ferryLink
+        origin_index = r.u16()
+        r.pos += len(node_uids) * 12  # terrainInfos: (token64 + f32) * len(node_uids)
+        sem_prof_raw = r.u64()
+        sem_prof_name = "" if sem_prof_raw in (0, 0xFFFFFFFFFFFFFFFF) else decode_token64(sem_prof_raw)
+        prefabs_out.append(
+            ParsedPrefab(
+                uid=uid,
+                model_token=decode_token64(model_raw),
+                origin_index=origin_index,
+                node_uids=node_uids,
+                show_semaphores=bool(flags & 0x00080000),
+                custom_semaphores=bool(flags & 0x00000002),
+                semaphore_profile=sem_prof_name,
+                x=float(px),
+                z=float(pz),
+            )
+        )
+    elif itype == 5:  # Model
+        r.pos += 24
+        r.skip_u64_array()
+        r.pos += 8 + 12 + 8 + 4 + 4
+    elif itype == 6:  # Company
+        r.pos += 32
+        n = r.u32()
+        r.pos += n * 12  # u64 + u32
+    elif itype == 7:  # Service
+        r.pos += 16
+        r.skip_u64_array()
+    elif itype == 8:  # CutPlane
+        r.skip_u64_array()
+    elif itype == 9:  # Mover
+        r.skip_u64_array()
+        r.pos += 24 + 12 + 4
+        r.skip_f32_array()
+        r.skip_u64_array()
+    elif itype == 11:  # NoWeather
+        r.pos += 4 + 4 + 4 + 16 + 8
+    elif itype == 12:  # City
+        r.pos += 8 + 4 + 4 + 8
+    elif itype == 13:  # Hinge
+        r.pos += 8 + 8 + 8 + 4 + 4
+    elif itype == 18:  # MapOverlay
+        r.pos += 16
+    elif itype == 19:  # Ferry
+        r.pos += 24 + 12
+    elif itype == 22:  # Garage
+        r.pos += 8 + 4 + 8 + 8
+        r.skip_u64_array()
+    elif itype == 23:  # CameraPoint
+        r.skip_u64_array()
+        r.pos += 8
+    elif itype == 34:  # Trigger
+        r.skip_u64_array()
+        node_uids = r.read_u64_array()
+        act_n = r.u32()
+        for _ in range(act_n):
+            r.pos += 8  # action token
+            has_ov = r.i32()
+            if has_ov > 0:
+                r.pos += has_ov * 4
+            if has_ov >= 0:
+                p_n = r.u32()
+                for _ in range(p_n):
+                    r.u64_str()
+                r.skip_u64_array()
+                r.pos += 8  # range(f32) + type(u32)
+        if len(node_uids) == 1:
+            r.pos += 4
+    elif itype == 35:  # FuelPump
+        r.pos += 16
+        r.skip_u64_array()
+    elif itype == 36:  # Sign
+        r.pos += 32
+        boards_n = r.u8()
+        r.pos += boards_n * 24
+        ov_tmpl = r.u64_str()
+        if ov_tmpl != "":
+            ob_n = r.u32()
+            for _ in range(ob_n):
+                r.pos += 8
+                fl = r.u8()
+                if fl & 0x01:
+                    r.pos += 2
+                if fl & 0x02:
+                    r.pos += 8
+            oi_n = r.u32()
+            for _ in range(oi_n):
+                r.pos += 12  # id(4) + areaName(8)
+                attr_n = r.u32()
+                for _ in range(attr_n):
+                    av = r.u16()
+                    r.pos += 4  # index
+                    if av == 1:
+                        r.pos += 1
+                    elif av in (2, 3, 4):
+                        r.pos += 4
+                    elif av == 5:
+                        r.u64_str()
+                    elif av == 6:
+                        r.pos += 8
+                    else:
+                        raise ValueError(f"Unknown Sign override attr type {av}")
+    elif itype == 37:  # BusStop
+        r.pos += 24
+    elif itype == 38:  # TrafficRule
+        r.skip_u64_array()
+        r.skip_u64_array()
+        r.pos += 12
+    elif itype == 39:  # BezierPatch
+        r.pos += 16 * 12 + 4 + 8 + 4 + 3 * (8 + 2 + 1)
+        r.skip_veg_spheres()
+        r.skip_quad_info()
+    elif itype == 40 and allow_compound:  # Compound
+        r.pos += 8  # nodeUid
+        child_items_n = r.u32()
+        for _ in range(child_items_n):
+            _parse_item(r, roads_out, prefabs_out, nodes_out, allow_compound=False)
+        child_nodes_n = r.u32()
+        for _ in range(child_nodes_n):
+            nodes_out.append(_read_sector_node(r))
+    elif itype == 41:  # TrajectoryItem
+        r.skip_u64_array()
+        r.pos += 8  # flags2
+        rr_n = r.u32()
+        r.pos += rr_n * 28  # u32 + u64 + u32 + float3
+        cp_n = r.u32()
+        r.pos += cp_n * 16
+        r.skip_u64_array()
+    elif itype == 42:  # MapArea
+        r.skip_u64_array()
+        r.pos += 4
+    elif itype == 43:  # FarModel
+        r.pos += 8
+        m_n = r.u32()
+        r.pos += m_n * 20  # u64 + float3
+        r.skip_u64_array()
+        r.skip_u64_array()
+    elif itype == 44:  # Curve
+        r.pos += 36  # 4*u64 + f32
+        mask = r.u32()
+        sub_n = bin(mask).count("1")
+        for _ in range(sub_n):
+            # model(8)+flags(4)+seed(4)+stretch(4)+scale(4)+fixedStep(4)+mat(8)+color(4)+rot(4)+3*token(24)+look(8) = 76
+            r.pos += 76
+            r.skip_f32_array()
+            r.pos += 20  # 5 * f32
+    elif itype == 45:  # CameraPath
+        r.skip_u64_array()
+        r.skip_u64_array()
+        r.skip_u64_array()
+        r.skip_u64_array()
+        kf_n = r.u32()
+        r.pos += kf_n * 40  # 2*i32 + 2*f32 + 2*float3
+        r.pos += 4
+    elif itype == 46:  # Cutscene
+        r.skip_u64_array()
+        r.pos += 8
+        act_n = r.u32()
+        for _ in range(act_n):
+            r.skip_u32_array()
+            sp_n = r.u32()
+            for _ in range(sp_n):
+                r.u64_str()
+            r.skip_u64_array()
+            r.pos += 8
+    elif itype == 47:  # Hookup
+        r.u64_str()
+        r.pos += 8
+    elif itype == 48:  # VisibilityArea
+        r.pos += 16
+        r.skip_u64_array()
+    elif itype == 49:  # Gate
+        r.pos += 8
+        r.skip_u64_array()
+        for _ in range(2):
+            r.u64_str()
+            r.pos += 4
+    else:
+        raise ValueError(f"Unsupported .base item type {itype} at offset {r.pos - 57}")
+
+
+def parse_sector_base(raw: bytes) -> ParsedSector:
+    """Parse an ETS2 v907 `.base` sector binary."""
+    if len(raw) < 20:
+        raise ValueError("Sector .base buffer too short")
+    r = _BinReader(raw)
+    version = r.u32()
+    if version != 907:
+        raise ValueError(f"Unsupported .base sector version {version} (expected 907)")
+    r.pos += 12  # gameId(8) + padding(4)
+
+    roads: list[ParsedRoad] = []
+    prefabs: list[ParsedPrefab] = []
+    nodes: list[ParsedNode] = []
+
+    item_count = r.u32()
+    for _ in range(item_count):
+        _parse_item(r, roads, prefabs, nodes, allow_compound=True)
+
+    node_count = r.u32()
+    for _ in range(node_count):
+        nodes.append(_read_sector_node(r))
+
+    # Trailing visibleAreaChildUids
+    if r.pos + 4 <= r.length:
+        r.skip_u64_array()
+
+    if r.pos != r.length:
+        raise ValueError(f"Sector parse length mismatch: parsed {r.pos} of {r.length} bytes")
+
+    return ParsedSector(version=version, nodes=nodes, roads=roads, prefabs=prefabs)
+
+
+@dataclass(frozen=True)
+class PpdControlNode:
+    pos: tuple[float, float, float]
+    rot: tuple[float, float, float]
+    input_lanes: tuple[int, ...]
+    output_lanes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class PpdNavCurve:
+    index: int
+    start_pos: tuple[float, float, float]
+    end_pos: tuple[float, float, float]
+    length_m: float
+    next_lines: tuple[int, ...]
+    prev_lines: tuple[int, ...]
+    semaphore_id: int  # -1 if none
+
+
+@dataclass(frozen=True)
+class PpdSemaphore:
+    pos: tuple[float, float, float]
+    rot_quat: tuple[float, float, float, float]  # (qw, qx, qy, qz)
+    sem_type: int
+    lamp_id: int
+    intervals: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # (green, orange_to_red, red, orange_to_green)
+    cycle_offset: float = 0.0
+    profile: str = ""
+
+
+@dataclass(frozen=True)
+class ParsedPpd:
+    version: int
+    nodes: tuple[PpdControlNode, ...]
+    nav_curves: tuple[PpdNavCurve, ...]
+    semaphores: tuple[PpdSemaphore, ...]
+
+    @property
+    def has_traffic_lights(self) -> bool:
+        return any(s.sem_type in TRAFFIC_LIGHT_SEMAPHORE_TYPES for s in self.semaphores)
+
+    def entry_exit_info(self) -> dict[str, dict[str, Any]]:
+        """Derive entry_node_idx -> exit_node_idx curve distance and bound semaphore IDs."""
+        # Map curve_idx -> output_node_idx for all curves terminating at an output lane
+        curve_to_exit_node: dict[int, int] = {}
+        for n_idx, node in enumerate(self.nodes):
+            for c_idx in node.output_lanes:
+                if c_idx >= 0:
+                    curve_to_exit_node[c_idx] = n_idx
+
+        result: dict[str, dict[str, Any]] = {}
+        for entry_idx, node in enumerate(self.nodes):
+            for start_c in node.input_lanes:
+                if start_c < 0 or start_c >= len(self.nav_curves):
+                    continue
+                # BFS along next_lines to reach every reachable exit control node
+                queue: list[tuple[int, float, set[int]]] = [(start_c, 0.0, set())]
+                visited_state: set[int] = set()
+                while queue:
+                    cid, acc_len, sems = queue.pop(0)
+                    if cid < 0 or cid >= len(self.nav_curves) or cid in visited_state:
+                        continue
+                    visited_state.add(cid)
+                    c = self.nav_curves[cid]
+                    new_len = acc_len + max(0.0, c.length_m)
+                    new_sems = set(sems)
+                    if c.semaphore_id >= 0:
+                        new_sems.add(c.semaphore_id)
+                    if cid in curve_to_exit_node:
+                        exit_idx = curve_to_exit_node[cid]
+                        key = f"{entry_idx}->{exit_idx}"
+                        prev = result.get(key)
+                        if prev is None:
+                            result[key] = {
+                                "curve_len_m": round(new_len, 2),
+                                "semaphore_ids": sorted(new_sems),
+                            }
+                        else:
+                            merged_sems = sorted(set(prev["semaphore_ids"]) | new_sems)
+                            prev["semaphore_ids"] = merged_sems
+                            prev["curve_len_m"] = round(min(prev["curve_len_m"], new_len), 2)
+                    for nxt in c.next_lines:
+                        if nxt >= 0 and nxt not in visited_state:
+                            queue.append((nxt, new_len, new_sems))
+        return result
+
+
+def parse_ppd(raw: bytes) -> ParsedPpd:
+    """Parse an ETS2 v25 `.ppd` prefab descriptor binary."""
+    if len(raw) < 96:
+        raise ValueError("PPD buffer too short")
+    header = struct.unpack_from("<12I", raw, 0)
+    version = header[0]
+    if version not in (24, 25):
+        raise ValueError(f"Unsupported .ppd version {version}")
+    num_nodes = header[1]
+    num_nav_curves = header[2]
+    num_semaphores = header[4]
+
+    ptrs = struct.unpack_from("<12I", raw, 48)
+    off_nodes = ptrs[0]
+    off_nav_curves = ptrs[1]
+    off_semaphores = ptrs[3]
+
+    # ControlNode: 4*u32(16) + pos(12) + rot(12) + inputLanes(32) + outputLanes(32) = 104 bytes
+    nodes: list[PpdControlNode] = []
+    pos = off_nodes
+    for _ in range(num_nodes):
+        vals = struct.unpack_from("<4I6f16i", raw, pos)
+        pos += 104
+        nodes.append(
+            PpdControlNode(
+                pos=(vals[4], vals[5], vals[6]),
+                rot=(vals[7], vals[8], vals[9]),
+                input_lanes=tuple(v for v in vals[10:18] if v >= 0),
+                output_lanes=tuple(v for v in vals[18:26] if v >= 0),
+            )
+        )
+
+    # NavCurve: token(8)+flags(4)+leadsTo(4)+startPos(12)+endPos(12)+startRot(16)+endRot(16)+len(4)+next(16)+prev(16)+cntN(4)+cntP(4)+semId(4)+rule(8)+navIdx(4) = 132 bytes
+    nav_curves: list[PpdNavCurve] = []
+    pos = off_nav_curves
+    for idx in range(num_nav_curves):
+        # Skip token(8), flags(4), leadsTo(4) = 16
+        sx, sy, sz, ex, ey, ez = struct.unpack_from("<6f", raw, pos + 16)
+        length_m = struct.unpack_from("<f", raw, pos + 72)[0]
+        next_l = struct.unpack_from("<4i", raw, pos + 76)
+        prev_l = struct.unpack_from("<4i", raw, pos + 92)
+        cnt_n, cnt_p, sem_id = struct.unpack_from("<IIi", raw, pos + 108)
+        pos += 132
+        nav_curves.append(
+            PpdNavCurve(
+                index=idx,
+                start_pos=(sx, sy, sz),
+                end_pos=(ex, ey, ez),
+                length_m=float(length_m),
+                next_lines=tuple(next_l[: min(4, cnt_n)]),
+                prev_lines=tuple(prev_l[: min(4, cnt_p)]),
+                semaphore_id=int(sem_id),
+            )
+        )
+
+    # Semaphore: pos(12)+rot(16)+type(4)+id(4)+intervals(16)+cycle(4)+profile(8)+unk1(4)+unk2(16) = 84 bytes
+    semaphores: list[PpdSemaphore] = []
+    pos = off_semaphores
+    for _ in range(num_semaphores):
+        sx, sy, sz, qw, qx, qy, qz, stype, sid, iv0, iv1, iv2, iv3, cyc, prof_raw = struct.unpack_from(
+            "<7fII4ffQ", raw, pos
+        )
+        pos += 84
+        prof_name = "" if prof_raw in (0, 0xFFFFFFFFFFFFFFFF) else decode_token64(prof_raw)
+        semaphores.append(
+            PpdSemaphore(
+                pos=(sx, sy, sz),
+                rot_quat=(qw, qx, qy, qz),
+                sem_type=int(stype),
+                lamp_id=int(sid),
+                intervals=(float(iv0), float(iv1), float(iv2), float(iv3)),
+                cycle_offset=float(cyc),
+                profile=prof_name,
+            )
+        )
+
+    return ParsedPpd(
+        version=version,
+        nodes=tuple(nodes),
+        nav_curves=tuple(nav_curves),
+        semaphores=tuple(semaphores),
+    )
+
+
+_PREFAB_BLOCK_RE = re.compile(
+    r"prefab_model\s*:\s*prefab\.([0-9a-z_]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_PREFAB_DESC_RE = re.compile(r'prefab_desc\s*:\s*"([^"]+)"', re.IGNORECASE)
+_SEM_PROF_BLOCK_RE = re.compile(
+    r"tr_semaphore_profile\s*:\s*tr_sem_prof\.([0-9a-zA-Z_.]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_SEM_INHERITED_RE = re.compile(r"inherited\s*:\s*tr_sem_prof\.([0-9a-zA-Z_.]+)", re.IGNORECASE)
+_SEM_INTERVAL_RE = re.compile(
+    r"interval\[(\d*)\]\s*:\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)",
+    re.IGNORECASE,
+)
+_COUNTRY_ID_RE = re.compile(r"country_id\s*:\s*(\d+)", re.IGNORECASE)
+
+
+def parse_prefab_def_sii(text: str) -> dict[str, str]:
+    """Parse `def/world/prefab*.sii` into `{model_token: ppd_rel_path}`."""
+    out: dict[str, str] = {}
+    for m in _PREFAB_BLOCK_RE.finditer(text):
+        token = m.group(1).lower()
+        body = m.group(2)
+        dm = _PREFAB_DESC_RE.search(body)
+        if dm:
+            path = dm.group(1).strip().lstrip("/")
+            out[token] = path
+    return out
+
+
+def is_sane_traffic_light_intervals(iv: tuple[float, float, float, float] | None) -> bool:
+    """Reject non-timing barrier/bridge activation distances and degenerate intervals."""
+    if iv is None or len(iv) != 4:
+        return False
+    g, otr, r, otg = iv
+    if not all(math.isfinite(x) for x in iv):
+        return False
+    return (4.0 <= g <= 90.0) and (0.0 <= otr <= 8.0) and (4.0 <= r <= 120.0) and (0.0 <= otg <= 6.0)
+
+
+def parse_semaphore_profiles_sii(text: str) -> dict[str, dict[str, Any]]:
+    """Parse `def/world/semaphore_profile*.sii` into `{profile_name: {inherited, default_iv, ivs}}`."""
+    out: dict[str, dict[str, Any]] = {}
+    for m in _SEM_PROF_BLOCK_RE.finditer(text):
+        pname = m.group(1).lower()
+        body = m.group(2)
+        inh_m = _SEM_INHERITED_RE.search(body)
+        inherited = inh_m.group(1).lower() if inh_m else None
+        ivs: dict[int, tuple[float, float, float, float]] = {}
+        default_iv: tuple[float, float, float, float] | None = None
+        for im in _SEM_INTERVAL_RE.finditer(body):
+            tup = (
+                round(float(im.group(2)), 2),
+                round(float(im.group(3)), 2),
+                round(float(im.group(4)), 2),
+                round(float(im.group(5)), 2),
+            )
+            if im.group(1) == "":
+                default_iv = tup
+            else:
+                ivs[int(im.group(1))] = tup
+        out[pname] = {"inherited": inherited, "default_iv": default_iv, "ivs": ivs}
+    return out
+
+
+def resolve_semaphore_profile_timing(
+    profiles: dict[str, dict[str, Any]],
+    base_name: str,
+    country_slug: str = "",
+    lamp_id: int = 0,
+) -> tuple[str, tuple[float, float, float, float]] | None:
+    """Resolve `(resolved_profile_name, (green, orange_to_red, red, orange_to_green))` with country inheritance."""
+    base = (base_name or "").strip().lower()
+    if not base:
+        return None
+    candidates: list[str] = []
+    if country_slug:
+        candidates.append(f"{base}.{country_slug.lower()}")
+    candidates.append(base)
+    for start in candidates:
+        cur: str | None = start
+        seen: set[str] = set()
+        while cur and cur in profiles and cur not in seen:
+            seen.add(cur)
+            entry = profiles[cur]
+            iv = entry["ivs"].get(lamp_id) or entry["default_iv"]
+            if iv is not None and is_sane_traffic_light_intervals(iv):
+                return (cur, iv)
+            cur = entry.get("inherited")
+    return None
+
+
+def parse_country_id_from_sui(text: str) -> int | None:
+    m = _COUNTRY_ID_RE.search(text)
+    return int(m.group(1)) if m else None
+
+
+def transform_ppd_point_to_world(
+    local_x: float,
+    local_z: float,
+    origin_world_x: float,
+    origin_world_z: float,
+    origin_world_qw: float,
+    origin_world_qy: float,
+    origin_ppd_node: PpdControlNode,
+) -> tuple[float, float, float]:
+    """Transform a PPD-local (x, z) point to ETS2 world (x, z), returning (wx, wz, yaw_delta_rad).
+
+    Verified to 0.002 m precision against live ETS2 1.62.4.2s Local\\ETS2LASemaphore positions.
+    """
+    node_rot = math.atan2(-origin_world_qy, origin_world_qw) * 2.0 - math.pi / 2.0
+    ppd_rot = math.atan2(origin_ppd_node.rot[2], origin_ppd_node.rot[0])
+    delta = node_rot - ppd_rot + math.pi
+    dx = local_x - origin_ppd_node.pos[0]
+    dz = local_z - origin_ppd_node.pos[2]
+    cos_d = math.cos(delta)
+    sin_d = math.sin(delta)
+    wx = origin_world_x + dx * cos_d - dz * sin_d
+    wz = origin_world_z + dx * sin_d + dz * cos_d
+    return (wx, wz, delta)

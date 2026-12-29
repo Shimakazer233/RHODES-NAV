@@ -1,0 +1,12 @@
+{
+  "text": "即将绿灯",
+  "kind": "chinese_tts_wav",
+  "generator": "Windows Offline System.Speech (Microsoft Huihui Desktop)",
+  "license_note": "Generated locally on user machine via built-in Windows OS TTS.",
+  "file": "green_soon_zh.wav",
+  "sample_rate": 22050.0,
+  "channels": 1.0,
+  "original_ms": 1542.9,
+  "leading_trimmed_ms": 112.6,
+  "final_duration_ms": 726.3
+}

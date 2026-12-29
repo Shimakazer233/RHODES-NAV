@@ -112,6 +112,7 @@ python scripts\build_portable_release.py
 
 ## 第三方许可、语音来源与版权说明
 
-- **项目自身协议**：本仓库**暂未指定项目自身开源许可证**（保留所有权利，待正式公开发布前由作者决定）。
+- **开源许可证**：RHODES NAV 的自有源代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识为 `GPL-3.0-only`）。分发本程序或修改版时，请保留版权和许可声明，随附许可证全文，并按 GPL 第 3 版提供完整的对应源代码。
+- **第三方内容**：第三方依赖、游戏插件和语音素材各自遵循原许可，详见 [第三方许可说明](docs/THIRD_PARTY_LICENSES.md)。
 - **内置默认语音来源（AI 合成内容标识）**：绿色便携版内置的默认中文提示语音由开源项目 **[HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic)** 的官方预设音色 AI 合成生成，依据其[官方音色使用许可](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md)免费随本工具提供（绿色版已完全移除 Windows 系统自带 TTS 音频）；请勿将内置语音拆出单独售卖或用于收费代配服务。
 - 全部第三方开源组件、插件与参考协议详见 [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)。

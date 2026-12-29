@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-29  
 > 当前版本：`v1.0.0-beta`（功能开发已冻结，进入个人实机测试与发布筹备阶段）  
-> 仓库策略：GitHub **Private** 私有仓库（未经作者明确同意不得转为公开；项目自身开源协议暂未确定）
+> 项目自有源代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。第三方组件和语音素材请参阅[各自的许可](docs/THIRD_PARTY_LICENSES.md)。
 
 ---
 
@@ -95,8 +95,8 @@ python scripts\build_portable_release.py
 2. **共享内存结构检查**：仅当 ETS2LA 上游改动共享内存结构体字段偏移时，才需同步更新 `src/ets2_greenlight/readers/*.py`。
 3. **地图格式版本号检查**：仅当 SCS 升级 `.base`（当前 v907）或 `.ppd`（当前 v25）二进制版本号时，才需更新 `src/ets2_greenlight/scs_map_parser.py` 并递增 `map_builder.py` 中的 `PARSER_VERSION`。
 
-### C. 正式公开仓库前的必做事项
+### C. 公开发布前的检查事项
 1. **默认语音署名与规范复核**：
    - 绿色便携版内置的 19 条默认语音及兜底提示音均统一使用 [HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic) 官方预设音色（AI 合成，依据其 `presets/LICENSE.md` 允许用于游戏及相关作品并发行），已彻底替换移除 Windows 系统 TTS 音频。公开发布时请保持 AI 合成标识与 HachiMic 来源署名。
-2. **确定项目开源协议**：在公开仓库前由作者选定 `LICENSE`（如 MIT / Apache-2.0 / GPL-3.0）。
+2. **核对发行许可**：发行包中应附上根目录的 `LICENSE` 和第三方许可声明。发布二进制文件时，提供该构建对应的完整源代码及构建脚本。
 3. **公开发布红线复核**：确认仓库与安装包中均不包含 `*.sqlite`、个人配置路径、个人录音、`logs/`、`backups/` 与任何凭据。

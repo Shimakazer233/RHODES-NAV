@@ -11,9 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ets2_greenlight.config import AppConfig
 from ets2_greenlight.driving_hud import (
+    HUD_MUTED,
     evaluate_hud_visibility,
     format_minimal_countdown,
     format_minimal_greenwave,
+    format_minimal_multiphase,
+    is_gray_advance_preview_slot,
+    is_multi_phase_preview_slot,
 )
 from ets2_greenlight.green_wave import build_green_windows_from_slot
 from ets2_greenlight.models import (
@@ -286,6 +290,127 @@ class TestMinimalistDrivingHudLogic(unittest.TestCase):
                 # Compact footprint check (< 360px wide, < 180px tall at 1.0x scale)
                 self.assertLess(win.driving_hud.win.winfo_reqwidth(), 360)
                 self.assertLess(win.driving_hud.win.winfo_reqheight(), 180)
+                win.driving_hud.deactivate()
+            finally:
+                win._on_close()
+
+    def test_multiphase_neutral_and_far_gray_advance_preview_and_system_notice(self) -> None:
+        from ets2_greenlight.engine import CoreEngine
+        from ets2_greenlight.map_builder import DetectedEts2Env
+        from ets2_greenlight.ui import GreenLightWindow
+
+        cfg = AppConfig(hud_show_distance_m=700.0, hud_auto_hide=True)
+
+        # 1. Multi-phase neutral slot: visible on HUD within 700m, neutral formatting, NO green wave
+        fr_mp = self._make_frame(dist_m=215.0, gw_active=False)
+        fr_mp.preview.current = PreviewSlot(
+            role="current",
+            intersection_id="PF_MP",
+            direction_label=DirectionHint.UNKNOWN.value,
+            distance_m=215.0,
+            state=None,
+            state_text="多方向分灯",
+            icon="◈",
+            phase_summary=["●红灯(14s)", "●绿灯(9s)"],
+            available=True,
+            lane_uncertain=True,
+            reason="multiple_live_phases",
+        )
+        self.assertTrue(is_multi_phase_preview_slot(fr_mp.preview.current))
+        vis_mp, _ = evaluate_hud_visibility(
+            fr_mp, cfg, edit_mode=False, currently_visible=False, now_mono=10.0, last_relevant_mono=None
+        )
+        self.assertTrue(vis_mp)
+        self.assertIn("多相位分灯", format_minimal_multiphase(fr_mp.preview.current))
+
+        # 2. Far-distance gray advance preview (route_indexed signalized intersection awaiting live SHM)
+        fr_gray_in = self._make_frame(dist_m=580.0, has_light=False, gw_active=False)
+        fr_gray_in.preview = PreviewState(
+            route_mode="route_indexed",
+            current=PreviewSlot(
+                role="current",
+                intersection_id="PF_FAR",
+                direction_label=DirectionHint.LEFT.value,
+                distance_m=580.0,
+                state=None,
+                state_text="暂无实时灯色",
+                icon="○",
+                available=False,
+                reason="no_live_semaphore_for_intersection",
+            ),
+        )
+        self.assertTrue(is_gray_advance_preview_slot(fr_gray_in.preview.current, fr_gray_in.preview.route_mode))
+        vis_gray_in, _ = evaluate_hud_visibility(
+            fr_gray_in, cfg, edit_mode=False, currently_visible=False, now_mono=10.0, last_relevant_mono=None
+        )
+        self.assertTrue(vis_gray_in)
+
+        # Beyond 700m -> hidden!
+        fr_gray_far = self._make_frame(dist_m=760.0, has_light=False, gw_active=False)
+        fr_gray_far.preview = PreviewState(
+            route_mode="route_indexed",
+            current=PreviewSlot(
+                role="current",
+                intersection_id="PF_FAR",
+                direction_label=DirectionHint.LEFT.value,
+                distance_m=760.0,
+                state=None,
+                available=False,
+                reason="no_live_semaphore_for_intersection",
+            ),
+        )
+        vis_gray_far, _ = evaluate_hud_visibility(
+            fr_gray_far, cfg, edit_mode=False, currently_visible=False, now_mono=10.0, last_relevant_mono=None
+        )
+        self.assertFalse(vis_gray_far)
+
+        # 3. System notice keeps HUD visible even when no light is present
+        fr_empty = self._make_frame(has_light=False, gw_active=False)
+        vis_notice, _ = evaluate_hud_visibility(
+            fr_empty,
+            cfg,
+            edit_mode=False,
+            currently_visible=False,
+            now_mono=10.0,
+            last_relevant_mono=None,
+            status_notice="地图索引后台重建 45%",
+        )
+        self.assertTrue(vis_notice)
+
+        # 4. Render smoke for multi-phase neutral + gray advance + auto-rebuild check
+        with tempfile.TemporaryDirectory() as td:
+            tcfg = AppConfig(
+                recording_enabled=False,
+                timing_cache_path=str(Path(td) / "t.json"),
+                map_index_path=str(Path(td) / "missing.sqlite"),
+                hud_show_distance_m=700.0,
+                first_run_completed=True,
+            )
+            orig_save = tcfg.save
+            tcfg.save = lambda path=None: orig_save(Path(td) / "cfg.json")  # type: ignore[method-assign]
+            eng = CoreEngine(tcfg, dry_run_audio=True, enable_recording=False, auto_detect_env=False)
+            # Simulate detected valid ETS2 dir with stale/missing map index -> needs_map_index_rebuild() must be True
+            eng.detected_env = DetectedEts2Env(game_dir=Path(td))
+            needed, reason = eng.needs_map_index_rebuild()
+            self.assertTrue(needed)
+            self.assertIn("missing", reason)
+            # Prevent actual rebuild in smoke test
+            eng.detected_env = None
+
+            win = GreenLightWindow(eng, tcfg, allow_first_run_wizard=False)
+            try:
+                win.driving_hud.activate(edit_mode=False)
+                win.driving_hud.update_frame(fr_gray_in, 10.0)
+                win.root.update()
+                self.assertEqual(win.driving_hud._time_lbl.cget("text"), "预告")
+                self.assertIn("580m", win.driving_hud._dir_dist_lbl.cget("text"))
+                self.assertEqual(win.driving_hud._accent_bar.cget("bg"), HUD_MUTED)
+
+                win.driving_hud.update_frame(fr_mp, 11.0)
+                win.root.update()
+                self.assertEqual(win.driving_hud._time_lbl.cget("text"), "分灯")
+                self.assertIn("多相位分灯", win.driving_hud._gw_lbl.cget("text"))
+                self.assertEqual(win.driving_hud._accent_bar.cget("bg"), HUD_MUTED)
                 win.driving_hud.deactivate()
             finally:
                 win._on_close()

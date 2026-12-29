@@ -176,6 +176,31 @@ def poll_hotkey_pressed(vk_key: int, *, ctrl: bool = True, alt: bool = True) -> 
         return False
 
 
+def is_multi_phase_preview_slot(slot: PreviewSlot) -> bool:
+    """Return True when slot represents a live multi-phase junction awaiting lane confirmation."""
+    return bool(slot.available and slot.lane_uncertain and slot.reason == "multiple_live_phases")
+
+
+def is_gray_advance_preview_slot(slot: PreviewSlot, route_mode: str) -> bool:
+    """Return True when a route-indexed signalized junction is ahead within range, awaiting live SHM state."""
+    return bool(
+        route_mode == "route_indexed"
+        and slot.intersection_id is not None
+        and not slot.available
+        and slot.reason == "no_live_semaphore_for_intersection"
+        and slot.distance_m is not None
+        and slot.distance_m >= 15.0
+    )
+
+
+def format_minimal_multiphase(slot: PreviewSlot) -> str:
+    """Format compact neutral summary for a multi-phase junction (never fabricates a single lane color)."""
+    if slot.phase_summary:
+        compact = " / ".join(slot.phase_summary[:3])
+        return f"多相位分灯 · {compact}"
+    return "多相位分灯 · 方向待确认"
+
+
 def evaluate_hud_visibility(
     frame: EngineFrame | None,
     cfg: AppConfig,
@@ -186,12 +211,21 @@ def evaluate_hud_visibility(
     last_relevant_mono: float | None,
     hide_grace_sec: float = 1.2,
     hysteresis_m: float = 25.0,
+    status_notice: str = "",
 ) -> tuple[bool, float | None]:
     """Pure visibility gate with distance threshold, hysteresis, and anti-flicker grace period.
+
+    Supports:
+    - Live single-phase traffic lights within `hud_show_distance_m`
+    - Live multi-phase junctions (shown neutrally, without Green Wave advice)
+    - Far-distance gray advance previews for route-indexed signalized junctions awaiting live SHM state
+    - Active system notices (e.g. automatic map-index rebuild) so degradation is never silent
 
     Returns `(should_be_visible, updated_last_relevant_mono)`.
     """
     if edit_mode:
+        return (True, now_mono)
+    if status_notice:
         return (True, now_mono)
     if not cfg.hud_auto_hide:
         return (True, now_mono)
@@ -201,14 +235,21 @@ def evaluate_hud_visibility(
     tel = frame.telemetry
     slot_a = frame.preview.current
     max_d = cfg.hud_show_distance_m + (hysteresis_m if currently_visible else 0.0)
+    in_range = slot_a.distance_m is None or slot_a.distance_m <= max_d
+
+    live_single = (
+        slot_a.available
+        and slot_a.state is not None
+        and slot_a.state != TrafficLightState.OFF
+    )
+    live_multi = is_multi_phase_preview_slot(slot_a)
+    gray_advance = is_gray_advance_preview_slot(slot_a, frame.preview.route_mode)
 
     has_relevant_light = (
         tel.status == ChannelStatus.ONLINE
         and not tel.teleport_or_reload
-        and slot_a.available
-        and slot_a.state is not None
-        and slot_a.state != TrafficLightState.OFF
-        and (slot_a.distance_m is None or slot_a.distance_m <= max_d)
+        and in_range
+        and (live_single or live_multi or gray_advance)
     )
 
     if has_relevant_light:
@@ -281,6 +322,8 @@ class DrivingHudOverlay:
         self._fade_job: str | None = None
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._last_frame: EngineFrame | None = None
+        self._notice_text: str = ""
+        self._notice_color: str = HUD_AMBER
 
         # Independent Toplevel (NOT transient of root, so minimizing settings keeps HUD on top of ETS2!)
         self.win = tk.Toplevel(root)
@@ -397,6 +440,16 @@ class DrivingHudOverlay:
         )
         self._next_info_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        # Temporary system notice strip (e.g. map index invalidation / auto-rebuild progress)
+        self._notice_lbl = tk.Label(
+            self._body,
+            text="",
+            bg="#152438",
+            fg=HUD_AMBER,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+        )
+
         # Temporary edit-mode micro hint (completely hidden when locked!)
         self._edit_hint = tk.Label(
             self._body,
@@ -436,6 +489,11 @@ class DrivingHudOverlay:
         )
         self._next_dot_lbl.config(font=("Segoe UI Symbol", max(7, int(round(9 * sc))), "bold"), padx=self._s(4))
         self._next_info_lbl.config(font=("Microsoft YaHei UI", max(7, int(round(8 * sc)))), pady=self._s(1))
+        self._notice_lbl.config(
+            font=("Microsoft YaHei UI", max(7, int(round(8 * sc))), "bold"),
+            padx=self._s(6),
+            pady=self._s(2),
+        )
         self._edit_hint.config(font=("Microsoft YaHei UI", max(7, int(round(7 * sc)))), pady=self._s(2))
 
     def _bind_edit_events(self) -> None:
@@ -453,6 +511,7 @@ class DrivingHudOverlay:
             self._next_row,
             self._next_dot_lbl,
             self._next_info_lbl,
+            self._notice_lbl,
             self._edit_hint,
         )
         for w in widgets:
@@ -626,6 +685,19 @@ class DrivingHudOverlay:
         if abs(self._current_alpha - target) > 0.015:
             self._fade_job = self.root.after(33, self._step_fade)
 
+    def set_system_notice(self, text: str, *, accent_color: str = HUD_AMBER) -> None:
+        """Display or clear a compact non-blocking system status strip (e.g. map index auto-rebuild)."""
+        self._notice_text = text.strip()
+        self._notice_color = accent_color
+        if not self.win.winfo_exists():
+            return
+        if self._notice_text:
+            self._notice_lbl.config(text=self._notice_text, fg=self._notice_color)
+        else:
+            self._notice_lbl.pack_forget()
+        if self._active and self._last_frame is not None:
+            self._render_frame_content(self._last_frame)
+
     def update_frame(self, frame: EngineFrame, now_mono: float) -> None:
         self._last_frame = frame
         if not self._active or not self.win.winfo_exists():
@@ -638,13 +710,18 @@ class DrivingHudOverlay:
             currently_visible=self._target_visible,
             now_mono=now_mono,
             last_relevant_mono=self._last_relevant_mono,
+            status_notice=self._notice_text,
         )
         if should_show:
             self._render_frame_content(frame)
         self._set_target_visible(should_show)
 
     def _render_current(self) -> None:
-        if self._last_frame is not None and self._last_frame.preview.current.available:
+        if self._last_frame is not None and (
+            self._last_frame.preview.current.available
+            or is_gray_advance_preview_slot(self._last_frame.preview.current, self._last_frame.preview.route_mode)
+            or bool(self._notice_text)
+        ):
             self._render_frame_content(self._last_frame)
         else:
             self._render_sample_preview()
@@ -656,65 +733,115 @@ class DrivingHudOverlay:
         self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_RED)
         self._time_lbl.config(text="18s", fg=HUD_RED)
         self._dir_dist_lbl.config(text="↑ 直行 · 180m", fg=HUD_FG_MAIN)
-        self._gw_lbl.config(text="绿波 · 建议 45 km/h")
+        self._gw_row.config(bg=HUD_BG_GW)
+        self._gw_lbl.config(text="绿波 · 建议 45 km/h", bg=HUD_BG_GW, fg=HUD_FG_GW)
         self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
         self._next_dot_lbl.config(fg=HUD_GREEN)
         self._next_info_lbl.config(text="下路口 12s · ↑ 360m")
         self._next_row.pack(fill=tk.X, pady=(self._s(3), 0))
+        self._sync_notice_and_hint_packing()
+
+    def _sync_notice_and_hint_packing(self) -> None:
+        self._notice_lbl.pack_forget()
+        if self._notice_text:
+            self._notice_lbl.config(text=self._notice_text, fg=self._notice_color)
+            self._notice_lbl.pack(fill=tk.X, pady=(self._s(3), 0))
+        if self._edit_mode:
+            self._edit_hint.pack_forget()
+            self._edit_hint.pack(fill=tk.X, pady=(self._s(4), 0))
 
     def _render_frame_content(self, fr: EngineFrame) -> None:
         slot_a = fr.preview.current
-        if not slot_a.available or slot_a.state is None:
-            if self._edit_mode:
+        multi_phase = is_multi_phase_preview_slot(slot_a)
+        gray_advance = is_gray_advance_preview_slot(slot_a, fr.preview.route_mode)
+        live_single = slot_a.available and slot_a.state is not None and slot_a.state != TrafficLightState.OFF
+
+        if not (live_single or multi_phase or gray_advance):
+            if self._edit_mode and not self._notice_text:
                 self._render_sample_preview()
             else:
-                self._accent_bar.config(bg=HUD_CYAN)
+                bar_col = self._notice_color if self._notice_text else HUD_CYAN
+                self._accent_bar.config(bg=bar_col)
                 self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
-                self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_MUTED)
+                self._lamp_canvas.itemconfig(self._lamp_halo, outline=bar_col)
                 self._time_lbl.config(text="--", fg=HUD_FG_SUB)
-                self._dir_dist_lbl.config(text="前方无灯", fg=HUD_FG_SUB)
+                self._dir_dist_lbl.config(text="系统提示" if self._notice_text else "前方无灯", fg=HUD_FG_SUB)
                 self._gw_row.pack_forget()
                 self._next_row.pack_forget()
+                if not self._edit_mode:
+                    self._outer.config(highlightbackground=HUD_BORDER_IDLE)
+                self._sync_notice_and_hint_packing()
             return
-
-        color_a = _hud_state_color(slot_a.state)
-        self._accent_bar.config(bg=color_a)
-        self._lamp_canvas.itemconfig(self._lamp_dot, fill=color_a)
-        self._lamp_canvas.itemconfig(self._lamp_halo, outline=color_a)
-
-        cd_text = format_minimal_countdown(slot_a)
-        self._time_lbl.config(text=cd_text, fg=color_a if slot_a.state != TrafficLightState.OFF else HUD_FG_MAIN)
 
         arrow = _direction_arrow(slot_a.direction_label)
         dshort = _direction_short(slot_a.direction_label)
         dist_txt = f"{int(round(slot_a.distance_m))}m" if slot_a.distance_m is not None else ""
         parts = [p for p in (f"{arrow} {dshort}".strip() if dshort else arrow, dist_txt) if p and p != "·"]
-        self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方路口", fg=HUD_FG_MAIN)
 
-        # Row 2: Green wave recommended speed (ONLY when active)
-        gw_txt = format_minimal_greenwave(fr)
-        if gw_txt:
-            self._gw_lbl.config(text=gw_txt)
-            self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
-            if not self._edit_mode:
-                self._outer.config(highlightbackground=HUD_BORDER_GW)
-        else:
+        if gray_advance:
+            # Far-distance gray advance preview: route-indexed signalized junction awaiting live SHM state
+            self._accent_bar.config(bg=HUD_MUTED)
+            self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
+            self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_MUTED)
+            self._time_lbl.config(text="预告", fg=HUD_FG_SUB)
+            self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方信号灯", fg=HUD_FG_SUB)
             self._gw_row.pack_forget()
             if not self._edit_mode:
                 self._outer.config(highlightbackground=HUD_BORDER_IDLE)
+        elif multi_phase:
+            # Neutral multi-phase display: never claims a single red/green/amber color or Green Wave speed
+            self._accent_bar.config(bg=HUD_MUTED)
+            self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
+            self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_CYAN)
+            self._time_lbl.config(text="分灯", fg=HUD_FG_MAIN)
+            mp_header = " · ".join(parts) if parts else "前方多相位"
+            self._dir_dist_lbl.config(text=mp_header, fg=HUD_FG_SUB)
+            self._gw_row.config(bg=HUD_BG_NEXT)
+            self._gw_lbl.config(text=format_minimal_multiphase(slot_a), bg=HUD_BG_NEXT, fg=HUD_FG_SUB)
+            self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
+            if not self._edit_mode:
+                self._outer.config(highlightbackground=HUD_BORDER_IDLE)
+        else:
+            color_a = _hud_state_color(slot_a.state)
+            self._accent_bar.config(bg=color_a)
+            self._lamp_canvas.itemconfig(self._lamp_dot, fill=color_a)
+            self._lamp_canvas.itemconfig(self._lamp_halo, outline=color_a)
 
-        # Row 3: Next intersection B (compact, ONLY when live & within extended display distance)
+            cd_text = format_minimal_countdown(slot_a)
+            self._time_lbl.config(text=cd_text, fg=color_a if slot_a.state != TrafficLightState.OFF else HUD_FG_MAIN)
+            self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方路口", fg=HUD_FG_MAIN)
+
+            # Row 2: Green wave recommended speed (ONLY when active)
+            gw_txt = format_minimal_greenwave(fr)
+            if gw_txt:
+                self._gw_row.config(bg=HUD_BG_GW)
+                self._gw_lbl.config(text=gw_txt, bg=HUD_BG_GW, fg=HUD_FG_GW)
+                self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
+                if not self._edit_mode:
+                    self._outer.config(highlightbackground=HUD_BORDER_GW)
+            else:
+                self._gw_row.pack_forget()
+                if not self._edit_mode:
+                    self._outer.config(highlightbackground=HUD_BORDER_IDLE)
+
+        # Row 3: Next intersection B (compact, live or gray advance within extended display distance)
         slot_b = fr.preview.next_intersection
         b_limit = max(self.cfg.hud_show_distance_m * 1.6, self.cfg.hud_show_distance_m + 150.0)
-        if (
-            slot_b.available
-            and slot_b.state is not None
-            and slot_b.state != TrafficLightState.OFF
-            and (slot_b.distance_m is None or slot_b.distance_m <= b_limit)
-        ):
-            cb = _hud_state_color(slot_b.state)
+        b_in_range = slot_b.distance_m is None or slot_b.distance_m <= b_limit
+        b_live_single = slot_b.available and slot_b.state is not None and slot_b.state != TrafficLightState.OFF
+        b_multi = is_multi_phase_preview_slot(slot_b)
+        b_gray = is_gray_advance_preview_slot(slot_b, fr.preview.route_mode)
+        if b_in_range and (b_live_single or b_multi or b_gray):
+            if b_live_single:
+                cb = _hud_state_color(slot_b.state)
+                b_cd = format_minimal_countdown(slot_b)
+            elif b_multi:
+                cb = HUD_MUTED
+                b_cd = "分灯"
+            else:
+                cb = HUD_MUTED
+                b_cd = "预告"
             self._next_dot_lbl.config(fg=cb)
-            b_cd = format_minimal_countdown(slot_b)
             b_arrow = _direction_arrow(slot_b.direction_label)
             b_dist = f"{int(round(slot_b.distance_m))}m" if slot_b.distance_m is not None else ""
             b_parts = [f"下路口 {b_cd}"]
@@ -725,10 +852,7 @@ class DrivingHudOverlay:
         else:
             self._next_row.pack_forget()
 
-        # Keep edit hint at very bottom when unlocked
-        if self._edit_mode:
-            self._edit_hint.pack_forget()
-            self._edit_hint.pack(fill=tk.X, pady=(self._s(4), 0))
+        self._sync_notice_and_hint_packing()
 
     def destroy(self) -> None:
         self.deactivate()

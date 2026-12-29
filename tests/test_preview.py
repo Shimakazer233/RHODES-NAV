@@ -170,10 +170,22 @@ class TestPreviewEngine(unittest.TestCase):
         self.assertEqual(p_missing_b.next_intersection.state_text, "暂无实时灯色")
         self.assertAlmostEqual(p_missing_b.next_intersection.distance_m, 280.0, delta=5.0)
 
-    def test_confirmed_no_traffic_light_intersection_b(self) -> None:
+    def test_non_signalized_prefabs_skipped_from_display_while_preserving_route_distance(self) -> None:
         idx = MapIndex(
             game_version="1.62.4.2",
-            nodes={1: (0.0, 0.0), 2: (0.0, -60.0), 3: (0.0, -220.0), 4: (0.0, -400.0)},
+            nodes={
+                1: (0.0, 0.0),
+                2: (0.0, -60.0),
+                3: (0.0, -220.0),
+                4: (0.0, -400.0),
+                5: (0.0, -500.0),
+            },
+            road_lengths={
+                (1, 2): 60.0,
+                (2, 3): 175.0,  # curved segment through non-signalized prefab (longer than 160m chord)
+                (3, 4): 190.0,
+                (4, 5): 100.0,
+            },
             intersections=[
                 MapIntersection("IX_A", (2,), 0.0, -60.0, has_traffic_light=True),
                 MapIntersection("IX_B_NOLIGHT", (3,), 0.0, -220.0, has_traffic_light=False),
@@ -184,7 +196,13 @@ class TestPreviewEngine(unittest.TestCase):
             timestamp_mono=1.0,
             status=ChannelStatus.ONLINE,
             route_hash="r_nolight",
-            nodes=[RouteNode(1, 400.0, 30.0), RouteNode(2, 340.0, 25.0), RouteNode(3, 180.0, 12.0), RouteNode(4, 0.0, 0.0)],
+            nodes=[
+                RouteNode(1, 500.0, 35.0),
+                RouteNode(2, 440.0, 30.0),
+                RouteNode(3, 280.0, 18.0),
+                RouteNode(4, 100.0, 8.0),
+                RouteNode(5, 0.0, 0.0),
+            ],
         )
         matcher = LaneTrafficLightMatcher(self.cfg)
         timing = TimingEstimator(self.cfg)
@@ -195,9 +213,52 @@ class TestPreviewEngine(unittest.TestCase):
 
         m = matcher.match(tel, [lamp_a, lamp_c], is_stopped=False)
         p = preview.update(1.0, tel, [lamp_a, lamp_c], route, m, timing, is_stopped=False)
-        self.assertEqual(p.next_intersection.intersection_id, "IX_B_NOLIGHT")
-        self.assertEqual(p.next_intersection.state_text, "无信号灯")
-        self.assertIsNone(p.next_intersection.state)
+
+        # IX_B_NOLIGHT is skipped from display candidates so IX_C promotes cleanly into Slot B,
+        # while IX_C's along-route distance still sums the full arc through IX_B_NOLIGHT:
+        # 50m (to IX_A) + 175m (A->B_NOLIGHT) + 190m (B_NOLIGHT->C) = 415m!
+        self.assertEqual(p.current.intersection_id, "IX_A")
+        self.assertEqual(p.next_intersection.intersection_id, "IX_C")
+        self.assertEqual(p.next_intersection.state, TrafficLightState.GREEN)
+        self.assertAlmostEqual(p.next_intersection.distance_m or 0.0, 415.0, delta=2.0)
+
+        # Leading non-signalized prefab ahead of truck MUST NOT block Slot A either
+        tel_past_a = make_tel(2.0, 0.0, -120.0, heading=0.0)
+        m2 = matcher.match(tel_past_a, [lamp_c], is_stopped=False)
+        p2 = preview.update(2.0, tel_past_a, [lamp_c], route, m2, timing, is_stopped=False)
+        self.assertEqual(p2.current.intersection_id, "IX_C")
+        self.assertEqual(p2.current.state, TrafficLightState.GREEN)
+        self.assertTrue(p2.current.available)
+
+        # Direct MapIndex query with signalized_only=False still retains non-signalized prefab metadata
+        raw_diag = idx.project_ahead_intersections_detailed(
+            route.nodes, 0.0, -10.0, 0.0, -1.0, max_count=3, signalized_only=False
+        )
+        self.assertEqual([x.intersection_id for x in raw_diag.projections], ["IX_A", "IX_B_NOLIGHT", "IX_C"])
+
+    def test_road_corridor_cautious_curve_widening_rejects_adjacent_parallel_streets(self) -> None:
+        matcher = LaneTrafficLightMatcher(self.cfg)
+        timing = TimingEstimator(self.cfg)
+        preview = IntersectionPreviewEngine(self.cfg)
+        no_route = RouteSnapshot(timestamp_mono=1.0, status=ChannelStatus.ONLINE_EMPTY)
+        tel = make_tel(1.0, x=0.0, z=0.0, heading=0.0, speed_kmh=50.0)
+
+        # 1. Gentle mid/far curve ahead=300m, lateral=25m (bearing 4.8 deg), heading diff 14 deg -> ACCEPTED
+        lamp_curve = make_lamp(1, 25.0, -300.0, heading=-14.0 / 360.0, state=TrafficLightState.RED, remaining=12.0)
+        m1 = matcher.match(tel, [lamp_curve], is_stopped=False)
+        p1 = preview.update(1.0, tel, [lamp_curve], no_route, m1, timing, is_stopped=False)
+        self.assertTrue(p1.current.available)
+        self.assertEqual(p1.current.state, TrafficLightState.RED)
+
+        # 2. Adjacent parallel city street at ahead=120m, lateral=45m, heading 0 deg -> STRICTLY REJECTED
+        lamp_par_near = make_lamp(2, 45.0, -120.0, heading=0.0, state=TrafficLightState.GREEN, remaining=10.0)
+        # 3. Adjacent parallel road at ahead=250m, lateral=35m (bearing 8 deg > 6.8 deg) -> STRICTLY REJECTED
+        lamp_par_mid = make_lamp(3, 35.0, -250.0, heading=0.0, state=TrafficLightState.GREEN, remaining=10.0)
+        # 4. Angled side road at ahead=300m, lateral=26m, heading diff 40 deg (> 35 deg) -> STRICTLY REJECTED
+        lamp_side = make_lamp(4, 26.0, -300.0, heading=-40.0 / 360.0, state=TrafficLightState.GREEN, remaining=10.0)
+        m2 = matcher.match(tel, [lamp_par_near, lamp_par_mid, lamp_side], is_stopped=False)
+        p2 = preview.update(2.0, tel, [lamp_par_near, lamp_par_mid, lamp_side], no_route, m2, timing, is_stopped=False)
+        self.assertFalse(p2.current.available)
 
 
 if __name__ == "__main__":

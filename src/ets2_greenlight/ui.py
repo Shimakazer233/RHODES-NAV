@@ -18,8 +18,15 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from . import __version__
 from .config import PROJECT_ROOT, AppConfig
-from .driving_hud import DrivingHudOverlay, poll_hotkey_pressed
+from .driving_hud import (
+    HUD_AMBER,
+    HUD_CYAN,
+    HUD_RED,
+    DrivingHudOverlay,
+    poll_hotkey_pressed,
+)
 from .engine import CoreEngine
 from .map_builder import MapBuildStatus
 from .models import ChannelStatus, EngineFrame, TrafficLightState
@@ -589,9 +596,12 @@ class GreenLightWindow:
         self._wizard_dlg: FirstRunWizardDialog | None = None
         self._hotkey_l_prev = False
         self._hotkey_s_prev = False
+        self._last_map_build_state: str = "idle"
+        self._map_notice_clear_mono: float | None = None
+        self._pending_after_ids: list[str] = []
 
         self.root = tk.Tk()
-        self.root.title("RHODES NAV v1.0.0 Beta // 设置与开发模式")
+        self.root.title(f"RHODES NAV v{__version__} // 设置与开发模式")
         self.root.configure(bg=BG_MAIN)
         self.root.geometry("630x460")
         self.root.minsize(580, 425)
@@ -623,9 +633,11 @@ class GreenLightWindow:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if allow_first_run_wizard and not self.cfg.first_run_completed:
-            self.root.after(220, lambda: self._open_setup_wizard(auto_build_map=True))
-        elif self.cfg.start_in_driving_mode:
-            self.root.after(150, self._enter_driving_mode)
+            self._pending_after_ids.append(self.root.after(220, lambda: self._open_setup_wizard(auto_build_map=True)))
+        else:
+            if self.cfg.start_in_driving_mode:
+                self._pending_after_ids.append(self.root.after(150, self._enter_driving_mode))
+            self._pending_after_ids.append(self.root.after(260, self._check_and_auto_rebuild_map_index))
 
     def _build_widgets(self) -> None:
         # Top status strip
@@ -1104,8 +1116,67 @@ class GreenLightWindow:
     def _audio_status_text(self) -> str:
         pack = self.engine.voice_manager.get_pack()
         pack_txt = pack.name if pack else "无"
-        map_txt = "地图索引就绪" if self.engine.map_index.is_loaded else "无地图索引(直道降级)"
+        idx = self.engine.map_index
+        if idx.is_loaded:
+            map_txt = "地图索引就绪"
+        elif self.engine.map_builder.status.state == "building":
+            map_txt = f"地图索引后台重建中 ({self.engine.map_builder.status.progress_pct:.0f}%)"
+        else:
+            map_txt = f"地图索引失效({idx.load_error or '未就绪'})·直道降级"
         return f"语音包: {pack_txt} | {map_txt} | 采样记录已开启"
+
+    def _describe_map_invalid_reason(self, reason: str) -> str:
+        if reason.startswith("map_fingerprint_mismatch"):
+            return "DLC/Mod 变更"
+        if reason.startswith("game_version_mismatch"):
+            return "游戏版本更新"
+        if reason.startswith(("schema_mismatch", "parser_mismatch")):
+            return "索引格式升级"
+        if reason in ("sqlite_index_missing", "map_index_file_missing"):
+            return "本地索引缺失"
+        return reason or "索引未就绪"
+
+    def _check_and_auto_rebuild_map_index(self) -> None:
+        needed, reason = self.engine.needs_map_index_rebuild()
+        if not needed:
+            # Even when game_dir wasn't found, warn visibly instead of silently degrading
+            if not self.engine.map_index.is_loaded and self.engine.map_index.load_error:
+                brief = self._describe_map_invalid_reason(self.engine.map_index.load_error)
+                msg = f"⚠ 地图索引未就绪（{brief}），当前使用直道降级模式，请在「语音与地图」重建"
+                self._set_footer(msg)
+                self.driving_hud.set_system_notice(f"地图索引未就绪({brief}) · 直道降级", accent_color=HUD_AMBER)
+                self._map_notice_clear_mono = time.monotonic() + 8.0
+            return
+
+        brief = self._describe_map_invalid_reason(reason)
+        started = self.engine.maybe_auto_rebuild_map_index()
+        if started:
+            self._set_footer(f"⚠ 检测到地图索引失效（{brief}），正在后台自动重建，完成后自动恢复导航预告…")
+            self.driving_hud.set_system_notice(f"地图索引更新中({brief}) · 暂用直道模式", accent_color=HUD_AMBER)
+            self._map_notice_clear_mono = None
+
+    def _sync_map_build_notices(self, now_mono: float) -> None:
+        st = self.engine.map_builder.status
+        if st.state == "building":
+            pct = int(round(st.progress_pct))
+            self._set_footer(f"⚠ 地图索引后台重建中 ({pct}%) · {st.stage}（期间暂用直道降级）")
+            self.driving_hud.set_system_notice(f"地图索引后台重建 {pct}% · 暂用直道模式", accent_color=HUD_AMBER)
+            self._map_notice_clear_mono = None
+        elif st.state == "ready" and self._last_map_build_state == "building":
+            self._set_footer(
+                f"地图索引自动重建完成 ({st.build_sec:.1f}s，信号灯路口 {st.traffic_light_prefab_count} 个)，已恢复导航路线预告"
+            )
+            self.driving_hud.set_system_notice("地图索引已更新 · 已恢复导航路线预告", accent_color=HUD_CYAN)
+            self._map_notice_clear_mono = now_mono + 3.5
+        elif st.state == "failed" and self._last_map_build_state == "building":
+            self._set_footer(f"⚠ 地图索引自动重建失败（{st.error or '未知错误'}），当前使用直道降级")
+            self.driving_hud.set_system_notice("地图索引重建失败 · 当前直道降级", accent_color=HUD_RED)
+            self._map_notice_clear_mono = now_mono + 8.0
+        elif self._map_notice_clear_mono is not None and now_mono >= self._map_notice_clear_mono:
+            self._map_notice_clear_mono = None
+            self.driving_hud.set_system_notice("")
+            self._set_footer(self._audio_status_text())
+        self._last_map_build_state = st.state
 
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
@@ -1262,11 +1333,13 @@ class GreenLightWindow:
         self._hotkey_s_prev = s_now
 
     def _refresh_ui(self) -> None:
+        now_mono = time.monotonic()
         self._poll_global_hotkeys()
+        self._sync_map_build_notices(now_mono)
         fr = self.engine.latest_frame
         if fr is not None:
             if self.driving_hud.is_active:
-                self.driving_hud.update_frame(fr, time.monotonic())
+                self.driving_hud.update_frame(fr, now_mono)
             if self.root.state() != "iconic":
                 self._render_frame(fr)
         self.root.after(100, self._refresh_ui)
@@ -1374,6 +1447,12 @@ class GreenLightWindow:
             self._diag_text.config(state=tk.DISABLED)
 
     def _on_close(self) -> None:
+        for aid in self._pending_after_ids:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._pending_after_ids.clear()
         self.driving_hud.destroy()
         self.engine.stop()
         self.root.destroy()

@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
+from . import __version__
 from .config import AppConfig
 from .engine import CoreEngine
 from .map_builder import DetectedEts2Env, MapBuildStatus, detect_ets2_environment
@@ -55,7 +56,7 @@ class FirstRunWizardDialog:
         self._poll_job: str | None = None
 
         self.win = tk.Toplevel(parent)
-        self.win.title("RHODES NAV v1.0.0 Beta · 初始化向导与插件管理")
+        self.win.title(f"RHODES NAV v{__version__} · 初始化向导与插件管理")
         self.win.configure(bg=BG_MAIN)
         self.win.geometry("670x570")
         self.win.minsize(630, 530)

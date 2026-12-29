@@ -234,38 +234,78 @@ class IntersectionPreviewEngine:
 
         # Pass 1: Prefer verified PPD bound semaphore positions + IDs + entry direction
         if proj.bound_semaphore_positions:
-            pos_matched: list[SemaphoreItem] = []
+            pos_matched: list[tuple[float, SemaphoreItem]] = []
+            all_facing_p1: list[tuple[float, SemaphoreItem]] = []
             for item in semaphores:
-                if proj.bound_semaphore_ids and item.lamp_id not in proj.bound_semaphore_ids:
-                    continue
-                sem_dx, sem_dz = semaphore_direction_xz(
-                    item.qw, item.qx, item.qy, item.qz, axis=self.cfg.semaphore_facing_axis
-                )
-                if angle_between_xz_deg(proj.entry_forward_x, proj.entry_forward_z, sem_dx, sem_dz) > self.cfg.facing_max_angle_deg:
-                    continue
-                if any(
-                    sid == item.lamp_id and math.hypot(item.world_x - sx, item.world_z - sz) <= 6.0
-                    for sid, sx, sz in proj.bound_semaphore_positions
-                ):
-                    pos_matched.append(item)
-            if pos_matched:
-                return (pos_matched, "ppd_pos_and_id_bound")
-
-        # Pass 2: Bound semaphore IDs + entry direction within prefab radius
-        if proj.bound_semaphore_ids:
-            id_matched: list[SemaphoreItem] = []
-            for item in semaphores:
-                if item.lamp_id not in proj.bound_semaphore_ids:
-                    continue
                 if math.hypot(item.world_x - proj.world_x, item.world_z - proj.world_z) > search_r:
                     continue
                 sem_dx, sem_dz = semaphore_direction_xz(
                     item.qw, item.qx, item.qy, item.qz, axis=self.cfg.semaphore_facing_axis
                 )
-                if angle_between_xz_deg(proj.entry_forward_x, proj.entry_forward_z, sem_dx, sem_dz) <= self.cfg.facing_max_angle_deg:
-                    id_matched.append(item)
+                ang = angle_between_xz_deg(proj.entry_forward_x, proj.entry_forward_z, sem_dx, sem_dz)
+                if ang > self.cfg.facing_max_angle_deg:
+                    continue
+                all_facing_p1.append((ang, item))
+                if proj.bound_semaphore_ids and item.lamp_id not in proj.bound_semaphore_ids:
+                    continue
+                if any(
+                    sid == item.lamp_id and math.hypot(item.world_x - sx, item.world_z - sz) <= 6.0
+                    for sid, sx, sz in proj.bound_semaphore_positions
+                ):
+                    pos_matched.append((ang, item))
+            if pos_matched:
+                best_pos_ang = min(a for a, _ in pos_matched)
+                # Conservative guard: for a STRAIGHT route, if even the pos-bound lamp is >30 deg
+                # angled while another conflicting-phase lamp faces dead ahead (<=15 deg), degrade safely!
+                if proj.turn_hint == DirectionHint.STRAIGHT.value and best_pos_ang > 30.0:
+                    better_straight = [
+                        it
+                        for a, it in all_facing_p1
+                        if a <= 15.0
+                        and any(
+                            it.state != p_it.state or abs(it.time_remaining - p_it.time_remaining) > 1.5
+                            for _, p_it in pos_matched
+                        )
+                    ]
+                    if better_straight:
+                        return ([it for _, it in all_facing_p1], "ppd_pos_angle_conflict")
+                return ([it for _, it in pos_matched], "ppd_pos_and_id_bound")
+
+        # Pass 2: Bound semaphore IDs + entry direction within prefab radius
+        # Conservative safety guard: if Pass 1 (exact PPD position match) failed and Pass 2 ONLY
+        # matches a strongly angled lamp (>25 deg) while another live lamp at the same junction is
+        # tightly aligned (<=15 deg) with a conflicting phase, refuse to guess a single direction
+        # and expose all facing lamps so `_build_slot_from_items` degrades safely to multi-phase!
+        if proj.bound_semaphore_ids:
+            id_matched: list[tuple[float, SemaphoreItem]] = []
+            all_facing: list[tuple[float, SemaphoreItem]] = []
+            for item in semaphores:
+                if math.hypot(item.world_x - proj.world_x, item.world_z - proj.world_z) > search_r:
+                    continue
+                sem_dx, sem_dz = semaphore_direction_xz(
+                    item.qw, item.qx, item.qy, item.qz, axis=self.cfg.semaphore_facing_axis
+                )
+                ang = angle_between_xz_deg(proj.entry_forward_x, proj.entry_forward_z, sem_dx, sem_dz)
+                if ang <= self.cfg.facing_max_angle_deg:
+                    all_facing.append((ang, item))
+                    if item.lamp_id in proj.bound_semaphore_ids:
+                        id_matched.append((ang, item))
             if id_matched:
-                return (id_matched, "ppd_id_bound")
+                best_bound_ang = min(a for a, _ in id_matched)
+                if best_bound_ang > 25.0:
+                    better_other = [
+                        it
+                        for a, it in all_facing
+                        if a <= 15.0
+                        and it.lamp_id not in proj.bound_semaphore_ids
+                        and any(
+                            it.state != b_it.state or abs(it.time_remaining - b_it.time_remaining) > 1.5
+                            for _, b_it in id_matched
+                        )
+                    ]
+                    if better_other:
+                        return ([it for _, it in all_facing], "ppd_id_angle_conflict")
+                return ([it for _, it in id_matched], "ppd_id_bound")
 
         # Pass 3: Entry direction + prefab radius (for JSON fixtures or PPDs without navCurve sem bindings)
         matched: list[SemaphoreItem] = []
@@ -304,8 +344,47 @@ class IntersectionPreviewEngine:
             fz,
             max_count=3,
             route_hash=route.route_hash,
+            signalized_only=True,
         )
         if not diag.projections:
+            if (
+                diag.on_route
+                and diag.discard_reason == "no_signalized_intersections_ahead_on_route"
+                and diag.route_node_hit_ratio >= 0.8
+            ):
+                if not is_stopped:
+                    self._pinned_current_id = None
+                    self._pinned_current_pos = None
+                return (
+                    PreviewState(
+                        current=PreviewSlot(
+                            role="current",
+                            direction_label=DirectionHint.UNKNOWN.value,
+                            state_text="前方路线无信号灯",
+                            icon="—",
+                            mode_tag="按导航路线",
+                            available=False,
+                            reason="no_signalized_intersections_ahead_on_route",
+                        ),
+                        next_intersection=PreviewSlot(
+                            role="next",
+                            direction_label=DirectionHint.UNKNOWN.value,
+                            state_text="前方暂无下一路口",
+                            icon="○",
+                            mode_tag="按导航路线",
+                            available=False,
+                            reason="no_signalized_intersections_ahead_on_route",
+                        ),
+                        route_mode="route_indexed",
+                        both_live_visible=False,
+                        map_index_version=self.map_index.index_version_tag,
+                        route_node_hit_ratio=diag.route_node_hit_ratio,
+                        discard_reason="",
+                        reason="no_signalized_intersections_ahead_on_route",
+                    ),
+                    "",
+                    diag.route_node_hit_ratio,
+                )
             return (None, diag.discard_reason or "route_projection_empty", diag.route_node_hit_ratio)
 
         projections = diag.projections
@@ -366,12 +445,46 @@ class IntersectionPreviewEngine:
                 use_map_timing=self.cfg.greenwave_use_map_timing,
                 match_basis=basis_a,
             )
-            # Conflict check: if matcher flagged lane_uncertain on the near intersection, reflect consistently!
-            if match.lane_uncertain and match.target_group_id is not None and proj_a.distance_along_route_m <= self.cfg.search_radius_m:
+            # Conflict check:
+            # 1. If near-field matcher flagged lane_uncertain on an unverified (non-pos-bound) match,
+            #    OR if a non-pos-bound route match disagrees in live state with the near-field matcher,
+            #    degrade strictly to neutral multi-phase (state=None, lane_uncertain=True) so another
+            #    direction's light is NEVER presented as the current lane's color or fed to Green Wave!
+            near_conflict = (
+                match.target_group_id is not None
+                and proj_a.distance_along_route_m <= self.cfg.search_radius_m
+                and (
+                    (match.lane_uncertain and basis_a != "ppd_pos_and_id_bound")
+                    or (
+                        not match.lane_uncertain
+                        and basis_a != "ppd_pos_and_id_bound"
+                        and match.target_state is not None
+                        and slot_a.state is not None
+                        and match.target_state != slot_a.state
+                    )
+                )
+            )
+            if near_conflict:
+                summary = [
+                    f"{TrafficLightState.short_icon(int(p['state']))}{p['state_text']}({int(round(float(p['time_remaining'])))}s)"
+                    for p in match.phase_breakdown
+                ]
+                if not summary and match.target_state is not None and slot_a.state is not None:
+                    summary = [
+                        f"{TrafficLightState.short_icon(slot_a.state)}{TrafficLightState.label_zh(slot_a.state)}",
+                        f"{TrafficLightState.short_icon(match.target_state)}{TrafficLightState.label_zh(match.target_state)}",
+                    ]
                 slot_a.direction_label = DirectionHint.UNKNOWN.value
-                slot_a.state_text = "车道冲突·静音"
+                slot_a.state = None
+                slot_a.state_text = "多方向分灯"
+                slot_a.icon = "◈"
+                slot_a.time_text = " / ".join(summary)
+                slot_a.phase_summary = summary
+                slot_a.eta_to_green_sec = None
+                slot_a.raw_remaining_sec = None
                 slot_a.lane_uncertain = True
                 slot_a.timing_trusted = False
+                slot_a.reason = "multiple_live_phases"
 
         # Build Slot B (strictly independent of A, never copies A's color!)
         if proj_b is None:
@@ -482,9 +595,19 @@ class IntersectionPreviewEngine:
                 ang = angle_between_xz_deg(fx, fz, sem_dx, sem_dz)
                 if ang > self.cfg.facing_max_angle_deg:
                     continue
-                max_lat = self.cfg.lateral_corridor_m + min(12.0, max(0.0, ahead - 40.0) * 0.03)
-                if abs(lateral) > max_lat:
-                    continue
+                base_lat = self.cfg.lateral_corridor_m + min(12.0, max(0.0, ahead - 40.0) * 0.03)
+                if abs(lateral) > base_lat:
+                    # Cautious gentle-curve tolerance ONLY for mid/far approach (>=150m),
+                    # requiring tight lamp heading alignment (<=35 deg) and narrow bearing (<=~6.8 deg)
+                    # so adjacent/parallel city streets never enter the corridor.
+                    curve_lat = self.cfg.lateral_corridor_m + min(22.0, max(0.0, ahead - 40.0) * 0.05)
+                    if not (
+                        ahead >= 150.0
+                        and ang <= 35.0
+                        and abs(lateral) <= curve_lat
+                        and (abs(lateral) / max(ahead, 1.0)) <= 0.12
+                    ):
+                        continue
                 ahead_items.append((ahead, item))
 
             if ahead_items:

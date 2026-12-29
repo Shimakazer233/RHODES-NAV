@@ -1,9 +1,9 @@
-"""Build script for RHODES NAV v1.0.0 Beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.0.1-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.0.0-beta_win64/`, audits cleanliness, and zips to
-`dist/RHODES_NAV_v1.0.0-beta_win64.zip`.
+assets into `dist/RHODES_NAV_v1.0.1-beta_win64/`, audits cleanliness, and zips to
+`dist/RHODES_NAV_v1.0.1-beta_win64.zip`.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_NAME = "RHODES_NAV_v1.0.0-beta_win64"
+RELEASE_NAME = "RHODES_NAV_v1.0.1-beta_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
 RELEASE_DIR = DIST_ROOT / RELEASE_NAME
@@ -26,7 +26,7 @@ SPEC_PATH = ROOT / "scripts" / "rhodes_nav.spec"
 
 
 README_PORTABLE_ZH = """================================================================
-  RHODES NAV v1.0.0 Beta · 欧卡2 信号灯与绿波驾驶助手（绿色便携版）
+  RHODES NAV v1.0.1-beta · 欧卡2 信号灯与绿波驾驶助手（绿色便携版）
 ================================================================
 
 【适用环境】
@@ -43,6 +43,14 @@ README_PORTABLE_ZH = """========================================================
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
 
+【旧版本升级与地图索引自动重建说明】
+- v1.0.1-beta 将本地地图索引解析版本升级至 ets2_v907_ppd25_v3（修复多方向信号灯坐标与
+  进出口绑定映射）。
+- 如从 v1.0.0-beta 覆盖升级或沿用旧版 data\\map_index_v2.sqlite，程序启动时会自动检测
+  旧索引已失效，在主界面状态栏及极简悬浮窗弹出提示，并在后台自动重建新版地图索引（约
+  10～15 秒），全程无需手动操作，也不影响你的个人配置、语音包与已安装的游戏插件。
+- 如需手动触发，也可随时在「语音与地图」中点击「重建地图索引」。
+
 【驾驶模式快捷键】
 - Ctrl + Alt + L ：解锁 / 锁定极简悬浮窗（解锁后可拖动移动、滚轮缩放、Shift+滚轮调透明度）
 - Ctrl + Alt + S ：随时呼出 / 收起完整设置与开发窗口（也可点任务栏图标恢复）
@@ -58,8 +66,9 @@ README_PORTABLE_ZH = """========================================================
   ETS2LA DLL/ZIP（或在 vendor\\ 下放入 ets2la_sdk_1.63\\），再点「一键安装插件」即可。
 - 地图 DLC 自动适配：新购官方地图 DLC 或地图 Mod 只需在界面点「重建地图索引」即可自动识别。
 
-【合规、语音来源与隐私说明】
+【合规、开源许可、语音来源与隐私说明】
 - 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
+- 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
 - 内置默认中文语音由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
   提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
@@ -108,6 +117,7 @@ def _audit_release_dir(release_dir: Path) -> None:
     # Verify required portable assets exist
     required = [
         "RHODES_NAV.exe",
+        "LICENSE",
         "config/default_config.json",
         "assets/audio/green_soon_zh.wav",
         "data/voice_packs/builtin_default/manifest.json",
@@ -197,6 +207,7 @@ def main() -> int:
             shutil.copy2(src_p, RELEASE_DIR / "vendor" / "ets2la_sdk_1.62" / fname)
 
     # Licenses & user quick-start guide
+    shutil.copy2(ROOT / "LICENSE", RELEASE_DIR / "LICENSE")
     (RELEASE_DIR / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "docs" / "THIRD_PARTY_LICENSES.md", RELEASE_DIR / "docs" / "THIRD_PARTY_LICENSES.md")
     (RELEASE_DIR / "README_使用说明.txt").write_text(README_PORTABLE_ZH, encoding="utf-8")

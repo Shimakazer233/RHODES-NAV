@@ -40,7 +40,7 @@ from .scs_map_parser import (
 logger = logging.getLogger(__name__)
 
 INDEX_SCHEMA_VERSION = "2.0"
-PARSER_VERSION = "ets2_v907_ppd25_v2"
+PARSER_VERSION = "ets2_v907_ppd25_v3"
 _DLC_PROBE_CACHE_VERSION = 1
 
 # Fallback prefixes used ONLY when an archive cannot be opened/probed cleanly
@@ -686,13 +686,14 @@ class MapIndexBuilder:
                         if ppd is not None:
                             has_tl = ppd.has_traffic_lights and (pf.show_semaphores or pf.custom_semaphores)
                             entry_exit = ppd_entry_exit_cache.get(pf.model_token, {})
+                            # In ETS2 `.base` prefabs, `pf.node_uids[0]` ALWAYS anchors `ppd.nodes[pf.origin_index]`,
+                            # and `pf.node_uids[bi]` maps cyclically to `ppd.nodes[(bi + pf.origin_index) % N]`.
                             if (
                                 has_tl
-                                and pf.origin_index < len(pf.node_uids)
                                 and pf.origin_index < len(ppd.nodes)
-                                and pf.node_uids[pf.origin_index] in node_coords
+                                and pf.node_uids[0] in node_coords
                             ):
-                                ox, oz, oqw, oqy, origin_cid = node_coords[pf.node_uids[pf.origin_index]]
+                                ox, oz, oqw, oqy, origin_cid = node_coords[pf.node_uids[0]]
                                 country_slug = country_id_map.get(origin_cid, "")
                                 if not country_slug:
                                     for p_pt in pts:
@@ -758,8 +759,18 @@ class MapIndexBuilder:
                                 json.dumps(entry_exit, separators=(",", ":")),
                             )
                         )
+                        ppd_node_count = (
+                            len(ppd.nodes)
+                            if (
+                                ppd is not None
+                                and len(ppd.nodes) == len(pf.node_uids)
+                                and pf.origin_index < len(ppd.nodes)
+                            )
+                            else 0
+                        )
                         for n_idx, n_uid in enumerate(pf.node_uids):
-                            prefab_node_rows.append((u64_to_i64(n_uid), pf_i64, n_idx))
+                            mapped_idx = (n_idx + pf.origin_index) % ppd_node_count if ppd_node_count > 0 else n_idx
+                            prefab_node_rows.append((u64_to_i64(n_uid), pf_i64, mapped_idx))
 
                     cur.executemany(
                         "INSERT OR REPLACE INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",

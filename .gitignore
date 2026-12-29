@@ -44,11 +44,17 @@ vendor/**/*.dll
 assets/audio/*.wav
 assets/audio/*.mp3
 
-# Local personal development specs & machine-specific reports
+# Local personal development specs, video brief & machine-specific reports
 ETS2_绿灯提前播报_Antigravity开发任务书_v1.0.md
+VIDEO_HANDOFF.md
 docs/P0_ENVIRONMENT_AND_SOURCES.md
 docs/HANDOVER.md
 docs/TEST_REPORT.md
+
+# Local agent skills, screen recordings & Remotion promo video studio workspace
+.agents/
+promo_video/
+录屏/
 
 # Secrets, environment variables, keys & OS/IDE clutter
 .env

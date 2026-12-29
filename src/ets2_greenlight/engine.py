@@ -130,6 +130,8 @@ class CoreEngine:
         self._latest_frame: EngineFrame | None = None
         self._last_audio_event: dict[str, Any] | None = None
         self._listeners: list[Callable[[EngineFrame], None]] = []
+        self._auto_rebuild_attempted: bool = False
+        self._map_index_injected: bool = map_index is not None
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -205,6 +207,35 @@ class CoreEngine:
     def refresh_voice_packs(self) -> None:
         with self._lock:
             self._sync_default_ready_clip()
+
+    def needs_map_index_rebuild(self) -> tuple[bool, str]:
+        """Return `(True, reason)` when local map index is missing or stale vs current ETS2 install."""
+        with self._lock:
+            if self._map_index_injected or self.map_index.is_loaded:
+                return (False, "")
+            err = self.map_index.load_error or "map_index_unloaded"
+            if err == "rebuilding_swap":
+                return (False, err)
+            if self.detected_env is None or self.detected_env.game_dir is None:
+                return (False, err)
+            return (True, err)
+
+    def maybe_auto_rebuild_map_index(
+        self,
+        *,
+        on_progress: Callable[[MapBuildStatus], None] | None = None,
+        on_done: Callable[[MapBuildStatus], None] | None = None,
+    ) -> bool:
+        """Automatically kick off a one-shot background rebuild when map index is missing or invalidated."""
+        with self._lock:
+            if self._auto_rebuild_attempted:
+                return False
+            needed, reason = self.needs_map_index_rebuild()
+            if not needed:
+                return False
+            self._auto_rebuild_attempted = True
+        logger.warning("Local map index invalid/missing (%s); starting automatic background rebuild.", reason)
+        return self.rebuild_map_index_async(on_progress=on_progress, on_done=on_done)
 
     def rebuild_map_index_async(
         self,

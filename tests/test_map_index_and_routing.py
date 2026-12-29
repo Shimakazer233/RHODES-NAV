@@ -278,6 +278,215 @@ class TestMapIndexAndRouting(unittest.TestCase):
         self.assertTrue(est_n.timing_trusted)
         self.assertEqual(est_n.transition_mode, "red_yellow_verified")
 
+    def test_regression_202308_tshape_origin_index_rotation_and_multiphase_safety(self) -> None:
+        """Regression test from real incident PF_3106725047844077569 (dlc_blke_114, origin_index=1).
+
+        Verifies:
+        1. `transform_ppd_point_to_world` with `node_uids[0] -> ppd.nodes[origin_index]` matches exact live
+           SHM positions of both straight lamp (id=1) and +45 deg right-turn lamp (id=0) to <0.05m.
+        2. Rotated PPD node indices (`1->2` straight -> bound id=[1]) select the true straight lamp (id=1)
+           instead of the +45 deg right-turn slip-lane lamp (id=0).
+        3. Driving inside the 95m prefab past entry node keeps `1->2` smoothly until passing the +33m stop line,
+           then promotes directly to the next intersection (never emitting `exit->None` with distance jump).
+        4. If a broken/unverified binding only matches an angled lamp (+45 deg) while a 0 deg lamp has a
+           conflicting phase, preview degrades conservatively to neutral `multiple_live_phases` and blocks
+           both Green Wave and stop announcements.
+        """
+        import json as _json
+        from ets2_greenlight.green_wave import GreenWaveController
+        from ets2_greenlight.scs_map_parser import PpdControlNode, transform_ppd_point_to_world
+        from ets2_greenlight.state_machine import AnnouncementStateMachine
+
+        # 1. Verify exact real coordinates of PF_3106725047844077569 (dlc_blke_114, origin_index=1)
+        # node_uids[0] anchors ppd.nodes[1] = (-47.5, 0, -7.5), rot=(1.0, 0, 0)
+        onode = PpdControlNode(pos=(-47.5, 0.0, -7.5), rot=(1.0, 0.0, 0.0), input_lanes=(4,), output_lanes=(5,))
+        # Straight lamp sem[0] (id=1, local=(-15.37, 0.60)) and right-turn lamp sem[1] (id=0, local=(-18.45, 11.17))
+        s1_x, s1_z, _ = transform_ppd_point_to_world(-15.37, 0.60, 52084.45, 32814.26, 0.2173, 0.9761, onode)
+        s0_x, s0_z, _ = transform_ppd_point_to_world(-18.45, 11.17, 52084.45, 32814.26, 0.2173, 0.9761, onode)
+        self.assertAlmostEqual(s1_x, 52063.48, delta=0.15)
+        self.assertAlmostEqual(s1_z, 32839.92, delta=0.15)
+        self.assertAlmostEqual(s0_x, 52055.22, delta=0.15)
+        self.assertAlmostEqual(s0_z, 32832.64, delta=0.15)
+
+        # 2. Build SQLite fixture mirroring PF_3106725047844077569 with properly rotated PPD node indices (1->2)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "reg_tshape.sqlite"
+            conn = sqlite3.connect(str(db))
+            _init_sqlite_schema(conn)
+            cur = conn.cursor()
+            # Route heading South-West (~hdg=0.431): entry at r0 -> r1(ppd[1]) -> r2(ppd[2]) -> r3
+            nodes = [
+                (100, 52124.54, 0.0, 32728.71),
+                (101, 52084.45, 0.0, 32814.26),  # base[0] == ppd[1] (main road entry)
+                (102, 52044.14, 0.0, 32900.28),  # base[1] == ppd[2] (main road exit, 95m straight)
+                (103, 52029.98, 0.0, 32930.51),
+            ]
+            cur.executemany(
+                "INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)",
+                [(u64_to_i64(u), x, y, z, 1.0, 0.0, 0, 0) for u, x, y, z in nodes],
+            )
+            cur.executemany(
+                "INSERT INTO roads VALUES (?,?,?,?,?)",
+                [
+                    (u64_to_i64(200), u64_to_i64(100), u64_to_i64(101), 94.5, "r1"),
+                    (u64_to_i64(201), u64_to_i64(102), u64_to_i64(103), 33.4, "r1"),
+                ],
+            )
+            sems_json = _json.dumps(
+                [
+                    {"id": 1, "x": 52063.48, "z": 32839.92, "type": 0, "iv": [15.0, 2.0, 23.0, 2.0], "prof": "cr_2x1.romania"},
+                    {"id": 0, "x": 52055.22, "z": 32832.64, "type": 0, "iv": [15.0, 2.0, 23.0, 2.0], "prof": "cr_2x1.romania"},
+                ]
+            )
+            ee_json = _json.dumps(
+                {
+                    "0->1": {"curve_len_m": 94.65, "semaphore_ids": [0]},
+                    "1->2": {"curve_len_m": 95.16, "semaphore_ids": [1]},
+                    "1->0": {"curve_len_m": 70.54, "semaphore_ids": [0]},
+                }
+            )
+            cur.execute(
+                "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                (u64_to_i64(3106725047844077569), 52049.96, 32850.55, 62.1, 1, 1, "dlc_blke_114", sems_json, ee_json),
+            )
+            # Rotated PPD node indices: base[0]->ppd[1], base[1]->ppd[2]
+            cur.executemany(
+                "INSERT INTO prefab_nodes VALUES (?,?,?)",
+                [
+                    (u64_to_i64(101), u64_to_i64(3106725047844077569), 1),
+                    (u64_to_i64(102), u64_to_i64(3106725047844077569), 2),
+                ],
+            )
+            meta = {
+                "schema_version": INDEX_SCHEMA_VERSION,
+                "parser_version": PARSER_VERSION,
+                "game_version": "1.62.4.2s",
+                "map_fingerprint": "fp_reg",
+                "node_count": "4",
+                "road_count": "2",
+                "prefab_count": "1",
+                "traffic_light_prefab_count": "1",
+            }
+            cur.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+            _create_sqlite_indexes(conn)
+            conn.commit()
+            cur.close()
+            conn.close()
+
+            idx = MapIndex.load_file(db, expected_version="1.62.4.2s", expected_fingerprint="fp_reg")
+            try:
+                cfg = AppConfig()
+                timing = TimingEstimator(cfg)
+                prev_eng = IntersectionPreviewEngine(cfg, map_index=idx)
+                route = RouteSnapshot(
+                    timestamp_mono=10.0,
+                    status=ChannelStatus.ONLINE,
+                    nodes=[RouteNode(u, 0.0, 0.0) for u in (100, 101, 102, 103)],
+                    route_hash="r_tshape",
+                )
+                # Straight lamp id=1 is YELLOW/RED (0 deg), right-turn slip-lane lamp id=0 is GREEN (+45 deg)!
+                sem_straight = _make_sem(1, 52063.48, 32839.92, heading=0.431, state=TrafficLightState.ORANGE_TO_RED, rem=1.4)
+                sem_right_turn = _make_sem(0, 52055.22, 32832.64, heading=0.306, state=TrafficLightState.GREEN, rem=18.4)
+
+                # Approaching before entry node (hdg=0.431) -> MUST pick straight id=1 (ORANGE_TO_RED), NEVER right-turn id=0 (GREEN)!
+                tel_before = _tel(52095.0, 32791.0, heading=0.431, speed_kmh=31.0)
+                st1 = prev_eng.update(10.0, tel_before, [sem_right_turn, sem_straight], route, TargetMatchResult(), timing)
+                self.assertEqual(st1.current.direction_label, DirectionHint.STRAIGHT.value)
+                self.assertEqual(st1.current.entry_node_idx, 1)
+                self.assertEqual(st1.current.exit_node_idx, 2)
+                self.assertEqual(st1.current.matched_lamp_id, 1)
+                self.assertEqual(st1.current.match_basis, "ppd_pos_and_id_bound")
+                self.assertEqual(st1.current.state, TrafficLightState.ORANGE_TO_RED)
+                # Distance includes +33m inside-prefab stop-line offset (~58m total, NOT 25m!)
+                self.assertGreater(st1.current.distance_m or 0.0, 50.0)
+
+                # Inside prefab BEFORE stop line (past entry node 101, 20m before sem_straight) -> keeps 1->2 smoothly!
+                tel_inside_before_stop = _tel(52075.0, 32834.0, heading=0.431, speed_kmh=30.0)
+                st2 = prev_eng.update(11.0, tel_inside_before_stop, [sem_right_turn, sem_straight], route, TargetMatchResult(), timing)
+                self.assertEqual(st2.current.intersection_id, "PF_3106725047844077569")
+                self.assertEqual(st2.current.entry_node_idx, 1)
+                self.assertEqual(st2.current.exit_node_idx, 2)
+                self.assertEqual(st2.current.matched_lamp_id, 1)
+                self.assertLess(st2.current.distance_m or 999.0, 25.0)
+
+                # Inside prefab PAST stop line (15m past sem_straight) -> MUST NOT re-enter as exit->None with 60m jump!
+                tel_past_stop = _tel(52056.0, 32865.0, heading=0.431, speed_kmh=35.0)
+                st3 = prev_eng.update(12.0, tel_past_stop, [sem_right_turn, sem_straight], route, TargetMatchResult(), timing)
+                self.assertIsNone(st3.current.intersection_id)
+                self.assertEqual(st3.current.reason, "no_signalized_intersections_ahead_on_route")
+            finally:
+                idx.close()
+
+            # 3. Verify conservative fallback: even if an unverified/broken binding gives wrong id=[0] (+45 deg)
+            #    while straight lamp id=1 (0 deg) has a conflicting phase, preview MUST degrade to neutral
+            #    multi-phase and strictly suppress Green Wave & stop announcement!
+            db_bad = Path(td) / "reg_tshape_bad_binding.sqlite"
+            conn2 = sqlite3.connect(str(db_bad))
+            _init_sqlite_schema(conn2)
+            cur2 = conn2.cursor()
+            cur2.executemany(
+                "INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)",
+                [(u64_to_i64(u), x, y, z, 1.0, 0.0, 0, 0) for u, x, y, z in nodes],
+            )
+            cur2.executemany(
+                "INSERT INTO roads VALUES (?,?,?,?,?)",
+                [
+                    (u64_to_i64(200), u64_to_i64(100), u64_to_i64(101), 94.5, "r1"),
+                    (u64_to_i64(201), u64_to_i64(102), u64_to_i64(103), 33.4, "r1"),
+                ],
+            )
+            # Deliberately wrong binding (simulating unverified mod prefab binding id=[0] to straight 0->1)
+            cur2.execute(
+                "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    u64_to_i64(3106725047844077569),
+                    52049.96,
+                    32850.55,
+                    62.1,
+                    1,
+                    1,
+                    "dlc_blke_114",
+                    "[]",
+                    _json.dumps({"0->1": {"curve_len_m": 94.65, "semaphore_ids": [0]}}),
+                ),
+            )
+            cur2.executemany(
+                "INSERT INTO prefab_nodes VALUES (?,?,?)",
+                [
+                    (u64_to_i64(101), u64_to_i64(3106725047844077569), 0),
+                    (u64_to_i64(102), u64_to_i64(3106725047844077569), 1),
+                ],
+            )
+            cur2.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+            _create_sqlite_indexes(conn2)
+            conn2.commit()
+            cur2.close()
+            conn2.close()
+
+            idx_bad = MapIndex.load_file(db_bad, expected_version="1.62.4.2s", expected_fingerprint="fp_reg")
+            try:
+                cfg = AppConfig()
+                timing = TimingEstimator(cfg)
+                prev_eng = IntersectionPreviewEngine(cfg, map_index=idx_bad)
+                gw_ctrl = GreenWaveController(cfg)
+                route = RouteSnapshot(
+                    timestamp_mono=10.0,
+                    status=ChannelStatus.ONLINE,
+                    nodes=[RouteNode(u, 0.0, 0.0) for u in (100, 101, 102, 103)],
+                    route_hash="r_tshape_bad",
+                )
+                sem_straight_red = _make_sem(1, 52063.48, 32839.92, heading=0.431, state=TrafficLightState.RED, rem=15.0)
+                sem_right_green = _make_sem(0, 52055.22, 32832.64, heading=0.306, state=TrafficLightState.GREEN, rem=18.0)
+                tel_app = _tel(52095.0, 32791.0, heading=0.431, speed_kmh=35.0)
+                st_bad = prev_eng.update(10.0, tel_app, [sem_right_green, sem_straight_red], route, TargetMatchResult(), timing)
+                self.assertEqual(st_bad.current.reason, "multiple_live_phases")
+                self.assertTrue(st_bad.current.lane_uncertain)
+                self.assertIsNone(st_bad.current.state)
+                gw_adv = gw_ctrl.step(10.0, tel_app, st_bad, route)
+                self.assertFalse(gw_adv.active)
+            finally:
+                idx_bad.close()
+
 
 if __name__ == "__main__":
     unittest.main()

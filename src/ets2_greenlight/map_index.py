@@ -75,6 +75,8 @@ class RouteProjectionDiagnostics:
     heading_error_deg: float | None = None
     route_node_hit_ratio: float = 0.0
     discard_reason: str = ""
+    on_route: bool = False
+    skipped_non_signalized_count: int = 0
 
 
 class MapIndex:
@@ -440,6 +442,7 @@ class MapIndex:
         max_count: int = 2,
         route_hash: str = "",
         max_lookahead_m: float = 2000.0,
+        signalized_only: bool = False,
     ) -> RouteProjectionDiagnostics:
         """Project truck onto route polyline using heading + progress continuity, returning A/B + diagnostics."""
         if not self.is_loaded:
@@ -529,56 +532,36 @@ class MapIndex:
 
         seen_ix: set[str] = set()
         results: list[RouteIntersectionProjection] = []
+        skipped_non_signalized = 0
 
-        ci = best_seg_i + 1
-        while ci < len(coords):
-            if ci > best_seg_i + 1:
-                _, pu, px, pz, _ = coords[ci - 1]
-                _, cu, cx, cz, _ = coords[ci]
-                arc, exact = self._segment_arc_length(pu, px, pz, cu, cx, cz)
-                cum_dist += arc
-                if not exact:
-                    any_chord_approx = True
-
-            if cum_dist > max_lookahead_m and len(results) >= 1:
-                break
-
-            _, uid, cx, cz, _ = coords[ci]
-            ix_hit = self.get_intersection_for_node(uid)
-            if ix_hit is None:
-                ci += 1
-                continue
-
-            ix, entry_node_idx = ix_hit
-            if ix.intersection_id in seen_ix:
-                ci += 1
-                continue
-
-            # Entry vector into the intersection
-            _, _, prev_x, prev_z, _ = coords[ci - 1]
-            in_dx, in_dz = cx - prev_x, cz - prev_z
+        def _build_projection(
+            ix: MapIntersection,
+            entry_ci: int,
+            entry_node_idx: int,
+            last_same_ci: int,
+            exit_node_idx: int | None,
+            scan_ci: int,
+            dist_to_entry_m: float,
+            chord_approx: bool,
+        ) -> tuple[RouteIntersectionProjection, float]:
+            """Build projection and return `(projection, raw_signed_stop_line_dist_m)`."""
+            _, _, cx, cz, _ = coords[entry_ci]
+            if entry_ci > 0:
+                _, _, prev_x, prev_z, _ = coords[entry_ci - 1]
+                in_dx, in_dz = cx - prev_x, cz - prev_z
+            elif last_same_ci > entry_ci:
+                _, _, nx, nz, _ = coords[entry_ci + 1]
+                in_dx, in_dz = nx - cx, nz - cz
+            else:
+                in_dx, in_dz = forward_x, forward_z
             in_len = math.hypot(in_dx, in_dz)
             if in_len < 1e-3:
                 entry_fx, entry_fz = forward_x, forward_z
             else:
                 entry_fx, entry_fz = in_dx / in_len, in_dz / in_len
 
-            # Advance across all contiguous nodes belonging to the SAME prefab to find exit node!
-            exit_node_idx: int | None = None
-            last_same_ci = ci
-            scan_ci = ci + 1
-            while scan_ci < len(coords):
-                _, suid, _, _, _ = coords[scan_ci]
-                sub_hit = self.get_intersection_for_node(suid)
-                if sub_hit is not None and sub_hit[0].intersection_id == ix.intersection_id:
-                    exit_node_idx = sub_hit[1]
-                    last_same_ci = scan_ci
-                    scan_ci += 1
-                else:
-                    break
-
-            # Determine turn intent from entry vector to exit vector
-            turn_hint = DirectionHint.STRAIGHT.value
+            # Determine turn intent from entry vector to exit vector; UNKNOWN if route ends inside prefab
+            turn_hint = DirectionHint.UNKNOWN.value
             if scan_ci < len(coords):
                 _, _, ex_x, ex_z, _ = coords[scan_ci]
                 _, _, ref_x, ref_z, _ = coords[last_same_ci]
@@ -599,9 +582,9 @@ class MapIndex:
             bound_pos: list[tuple[int, float, float]] = []
             bound_timing: tuple[float, float, float, float] | None = None
             bound_prof = ""
-            stop_line_dist = cum_dist
+            raw_stop_dist = dist_to_entry_m
             dist_ref = "路口入口"
-            dist_err = 12.0 if not any_chord_approx else 18.0
+            dist_err = 12.0 if not chord_approx else 18.0
 
             if ix.entry_exit and exit_node_idx is not None:
                 ee_key = f"{entry_node_idx}->{exit_node_idx}"
@@ -622,51 +605,184 @@ class MapIndex:
                             ((float(iv[0]), float(iv[1]), float(iv[2]), float(iv[3])), str(sm.get("prof", "")))
                         )
                 if iv_candidates:
-                    # Only attach map timing directly when bound semaphores agree on one interval tuple
                     unique_ivs = {c[0] for c in iv_candidates}
                     if len(unique_ivs) == 1:
                         bound_timing, bound_prof = iv_candidates[0]
-                # Estimate stop-line offset relative to entry control node along entry direction
                 if bound_pos:
-                    # Pick semaphore(s) closest to entry node along entry vector
+                    # Estimate stop-line offset along entry vector relative to entry control node
+                    # Large prefabs (e.g. 95m T-junctions) place stop-line semaphores up to ~40m inside entry node
                     offsets = [
                         (sx - cx) * entry_fx + (sz - cz) * entry_fz
                         for _, sx, sz in bound_pos
                     ]
-                    # Typical stop line is near the entry node or slightly inside prefab (0..20m)
-                    near_offsets = [o for o in offsets if -8.0 <= o <= 25.0]
+                    max_inside_offset = max(45.0, ix.radius_m * 0.85)
+                    near_offsets = [o for o in offsets if -8.0 <= o <= max_inside_offset]
                     if near_offsets:
-                        # Stop line sits slightly before the first entry semaphore head
                         est_shift = min(near_offsets)
-                        stop_line_dist = max(0.0, cum_dist + est_shift)
+                        raw_stop_dist = dist_to_entry_m + est_shift
                         dist_ref = "停止线估算"
-                        dist_err = 4.5 if not any_chord_approx else 10.0
+                        dist_err = 4.5 if not chord_approx else 10.0
 
-            seen_ix.add(ix.intersection_id)
-            results.append(
-                RouteIntersectionProjection(
-                    intersection_id=ix.intersection_id,
-                    world_x=ix.world_x,
-                    world_z=ix.world_z,
-                    radius_m=ix.radius_m,
-                    distance_along_route_m=round(max(0.0, stop_line_dist), 2),
-                    entry_forward_x=entry_fx,
-                    entry_forward_z=entry_fz,
-                    turn_hint=turn_hint,
-                    has_traffic_light=ix.has_traffic_light,
-                    name=ix.name,
-                    distance_ref=dist_ref,
-                    distance_error_m=dist_err,
-                    entry_node_idx=entry_node_idx,
-                    exit_node_idx=exit_node_idx,
-                    bound_semaphore_ids=bound_ids,
-                    bound_semaphore_positions=tuple(bound_pos),
-                    bound_semaphore_timing=bound_timing,
-                    bound_semaphore_profile=bound_prof,
-                    route_node_hit_ratio=round(hit_ratio, 3),
-                    match_reason="ppd_bound" if bound_ids else "route_prefab",
-                )
+            proj = RouteIntersectionProjection(
+                intersection_id=ix.intersection_id,
+                world_x=ix.world_x,
+                world_z=ix.world_z,
+                radius_m=ix.radius_m,
+                distance_along_route_m=round(max(0.0, raw_stop_dist), 2),
+                entry_forward_x=entry_fx,
+                entry_forward_z=entry_fz,
+                turn_hint=turn_hint,
+                has_traffic_light=ix.has_traffic_light,
+                name=ix.name,
+                distance_ref=dist_ref,
+                distance_error_m=dist_err,
+                entry_node_idx=entry_node_idx,
+                exit_node_idx=exit_node_idx,
+                bound_semaphore_ids=bound_ids,
+                bound_semaphore_positions=tuple(bound_pos),
+                bound_semaphore_timing=bound_timing,
+                bound_semaphore_profile=bound_prof,
+                route_node_hit_ratio=round(hit_ratio, 3),
+                match_reason="ppd_bound" if bound_ids else "route_prefab",
             )
+            return (proj, raw_stop_dist)
+
+        ci = best_seg_i + 1
+
+        # Handle case where truck is currently traveling INSIDE a prefab's internal segment (entry -> exit):
+        # NEVER treat the exit node as a fresh entry with `exit_node_idx=None`!
+        # Instead, keep the true entry->exit binding while still before the stop line, and cleanly promote
+        # to the next intersection once past the stop line.
+        cur_start_hit = self.get_intersection_for_node(u1)
+        cur_end_hit = self.get_intersection_for_node(u2)
+        if (
+            cur_start_hit is not None
+            and cur_end_hit is not None
+            and cur_start_hit[0].intersection_id == cur_end_hit[0].intersection_id
+        ):
+            cur_ix, cur_entry_idx = cur_start_hit
+            # Walk back to the first contiguous node of cur_ix (in case prefab spans >2 nodes)
+            entry_ci = best_seg_i
+            dist_traveled_in_pf = best_proj_t * seg0_arc
+            while entry_ci > 0:
+                prev_hit = self.get_intersection_for_node(coords[entry_ci - 1][1])
+                if prev_hit is not None and prev_hit[0].intersection_id == cur_ix.intersection_id:
+                    _, pu, px, pz, _ = coords[entry_ci - 1]
+                    _, cu, cx2, cz2, _ = coords[entry_ci]
+                    parc, _ = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                    dist_traveled_in_pf += parc
+                    entry_ci -= 1
+                    cur_entry_idx = prev_hit[1]
+                else:
+                    break
+
+            # Walk forward to the last contiguous node of cur_ix
+            cur_exit_idx: int | None = cur_end_hit[1]
+            last_same_ci = best_seg_i + 1
+            scan_ci = best_seg_i + 2
+            while scan_ci < len(coords):
+                sub_hit = self.get_intersection_for_node(coords[scan_ci][1])
+                if sub_hit is not None and sub_hit[0].intersection_id == cur_ix.intersection_id:
+                    cur_exit_idx = sub_hit[1]
+                    last_same_ci = scan_ci
+                    scan_ci += 1
+                else:
+                    break
+
+            seen_ix.add(cur_ix.intersection_id)
+            if signalized_only and not cur_ix.has_traffic_light:
+                skipped_non_signalized += 1
+            else:
+                proj_in, raw_stop_dist = _build_projection(
+                    cur_ix,
+                    entry_ci,
+                    cur_entry_idx,
+                    last_same_ci,
+                    cur_exit_idx,
+                    scan_ci,
+                    -dist_traveled_in_pf,
+                    any_chord_approx,
+                )
+                # Keep cur_ix only while truck has NOT yet passed its stop line (-3.0m grace)
+                if raw_stop_dist >= -3.0:
+                    results.append(proj_in)
+
+            # Advance ci past all remaining internal nodes of cur_ix while preserving exact cumulative distance
+            while ci < last_same_ci:
+                _, pu, px, pz, _ = coords[ci]
+                _, cu, cx2, cz2, _ = coords[ci + 1]
+                arc, exact = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                cum_dist += arc
+                if not exact:
+                    any_chord_approx = True
+                ci += 1
+            ci += 1
+
+        while ci < len(coords) and len(results) < max_count:
+            if ci > best_seg_i + 1:
+                _, pu, px, pz, _ = coords[ci - 1]
+                _, cu, cx, cz, _ = coords[ci]
+                arc, exact = self._segment_arc_length(pu, px, pz, cu, cx, cz)
+                cum_dist += arc
+                if not exact:
+                    any_chord_approx = True
+
+            if cum_dist > max_lookahead_m:
+                break
+
+            _, uid, cx, cz, _ = coords[ci]
+            ix_hit = self.get_intersection_for_node(uid)
+            if ix_hit is None:
+                ci += 1
+                continue
+
+            ix, entry_node_idx = ix_hit
+            if ix.intersection_id in seen_ix:
+                ci += 1
+                continue
+
+            # Advance across all contiguous nodes belonging to the SAME prefab to find exit node!
+            exit_node_idx: int | None = None
+            last_same_ci = ci
+            scan_ci = ci + 1
+            while scan_ci < len(coords):
+                _, suid, _, _, _ = coords[scan_ci]
+                sub_hit = self.get_intersection_for_node(suid)
+                if sub_hit is not None and sub_hit[0].intersection_id == ix.intersection_id:
+                    exit_node_idx = sub_hit[1]
+                    last_same_ci = scan_ci
+                    scan_ci += 1
+                else:
+                    break
+
+            # When signalized_only=True, skip non-signalized prefabs from display candidates ONLY,
+            # while strictly preserving route traversal and cumulative along-road arc distance!
+            if signalized_only and not ix.has_traffic_light:
+                seen_ix.add(ix.intersection_id)
+                skipped_non_signalized += 1
+                while ci < last_same_ci:
+                    _, pu, px, pz, _ = coords[ci]
+                    _, cu, cx2, cz2, _ = coords[ci + 1]
+                    arc, exact = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                    cum_dist += arc
+                    if not exact:
+                        any_chord_approx = True
+                    ci += 1
+                ci += 1
+                continue
+
+            proj, _ = _build_projection(
+                ix,
+                ci,
+                entry_node_idx,
+                last_same_ci,
+                exit_node_idx,
+                scan_ci,
+                cum_dist,
+                any_chord_approx,
+            )
+            seen_ix.add(ix.intersection_id)
+            results.append(proj)
             if len(results) >= max_count:
                 break
 
@@ -681,13 +797,20 @@ class MapIndex:
                 ci += 1
             ci += 1
 
+        empty_reason = (
+            "no_signalized_intersections_ahead_on_route"
+            if signalized_only
+            else "no_intersections_ahead_on_route"
+        )
         return RouteProjectionDiagnostics(
             projections=results,
             matched_segment_index=best_seg_i,
             lateral_error_m=round(best_lat, 2),
             heading_error_deg=round(best_ang, 1),
             route_node_hit_ratio=round(hit_ratio, 3),
-            discard_reason="" if results else "no_intersections_ahead_on_route",
+            discard_reason="" if results else empty_reason,
+            on_route=True,
+            skipped_non_signalized_count=skipped_non_signalized,
         )
 
     def project_ahead_intersections(

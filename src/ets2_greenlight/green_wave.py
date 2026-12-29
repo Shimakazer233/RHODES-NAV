@@ -162,6 +162,8 @@ def build_green_windows_from_slot(slot: PreviewSlot, cfg: AppConfig) -> tuple[li
         return ([], "no_live_light")
     if slot.lane_uncertain:
         return ([], "lane_uncertain")
+    if slot.direction_label == DirectionHint.UNKNOWN.value or "(多相位)" in slot.direction_label:
+        return ([], "direction_uncertain")
     if slot.state in (TrafficLightState.OFF, TrafficLightState.SLEEP):
         return ([], "lamp_off_or_flashing")
     if slot.distance_m is None or slot.distance_m <= 0.0:

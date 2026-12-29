@@ -1,4 +1,4 @@
-"""PyInstaller entrypoint for RHODES NAV v1.0.0 Beta portable Windows executable."""
+"""PyInstaller entrypoint for RHODES NAV v1.0.1-beta portable Windows executable."""
 
 from __future__ import annotations
 

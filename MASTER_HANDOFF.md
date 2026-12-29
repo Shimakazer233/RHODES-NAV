@@ -1,7 +1,7 @@
 # RHODES NAV · 项目总交接与维护手册（MASTER_HANDOFF）
 
 > 更新日期：2026-12-29  
-> 当前版本：`v1.0.0-beta`（功能开发已冻结，进入个人实机测试与发布筹备阶段）  
+> 当前版本：`v1.0.1-beta`（实车验收通过，修复远距离预告、多方向 PPD 信号灯绑定、路口距离回跳并新增地图索引失效自动重建）  
 > 项目自有源代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。第三方组件和语音素材请参阅[各自的许可](docs/THIRD_PARTY_LICENSES.md)。
 
 ---
@@ -20,7 +20,7 @@
 | 自定义语音包与普通话拼接 | 已完成并实测 | 本机离线 WAV/MP3/文件夹/ZIP 安全导入、1~99 拼接、单条替换即时生效、停车高优先级抢占 |
 | 极简驾驶悬浮窗 + 初始化向导 | 已完成并实测 | 无边框/半透明/置顶/鼠标穿透/不抢焦点/无灯平滑隐藏/自由拖动缩放/位置记忆/中文三步向导 |
 | 插件一键管理与独立更新 | 已完成并实测 | 游戏运行保护、SHA-256 备份清单、多版本 `vendor/ets2la_sdk_*` 自动匹配与界面导入更新 |
-| 绿色便携版打包（PyInstaller） | 已完成并上传 Pre-release | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码与 HachiMic 官方预设 AI 合成语音（已移除 Windows TTS 音频），已上传至 `v1.0.0-beta` Pre-release 并附 SHA-256 校验文件 |
+| 绿色便携版打包（PyInstaller） | 已完成并发布 Release | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码、HachiMic 官方预设 AI 合成语音（已移除 Windows TTS 音频）与 `LICENSE`，并附 SHA-256 校验文件 |
 
 ---
 
@@ -28,7 +28,7 @@
 
 ```text
 src/ets2_greenlight/
-├── __init__.py          # 版本号 (1.0.0-beta)
+├── __init__.py          # 版本号 (1.0.1-beta)
 ├── __main__.py          # python -m ets2_greenlight 入口
 ├── cli.py               # 命令行调度（ui/probe/record/selfcheck/test-audio/replay/build-map）+ 单实例中文提示
 ├── config.py            # 配置加载/校验/持久化 + PyInstaller frozen 根目录自动识别
@@ -59,14 +59,14 @@ src/ets2_greenlight/
 辅助脚本与测试：
 - `scripts/rhodes_nav_entry.py`、`scripts/rhodes_nav.spec`、`scripts/build_portable_release.py`：PyInstaller `onedir` 打包与洁净审计脚本。
 - `tools/plugin_manager.py`、`tools/generate_voice.py`、`tools/generate_synthetic_sample.py`：CLI 辅助工具。
-- `tests/`：9 个测试模块，共 **52 项**自动化单元测试。
+- `tests/`：9 个测试模块，共 **55 项**自动化单元测试。
 
 ---
 
 ## 3. 开发验证与打包命令
 
 ```powershell
-# 1. 运行全量 52 项自动化单元测试（无需手动配置环境变量）
+# 1. 运行全量 55 项自动化单元测试（无需手动配置环境变量）
 python -m unittest discover -s tests -v
 
 # 2. 运行全面自检

@@ -262,6 +262,13 @@ class TestGreenWaveVectors(unittest.TestCase):
         self.assertFalse(adv_unc.active)
         self.assertIn("lane_uncertain", adv_unc.reject_reason)
 
+        # 4b. Unconfirmed direction (or multi-phase label) strictly suppresses Green Wave advice
+        slot_unk_dir = _slot_with_verified_cycles("current", "PF_1", 300.0, TrafficLightState.RED, 23.0)
+        slot_unk_dir.direction_label = "方向待确认"
+        adv_unk = ctrl.step(14.2, _moving_tel(40.0, 50.0), PreviewState(current=slot_unk_dir), route_ok)
+        self.assertFalse(adv_unk.active)
+        self.assertIn("direction_uncertain", adv_unk.reject_reason)
+
         # 5. Stopped yields to stop reminder
         adv_stop = ctrl.step(14.5, _moving_tel(0.0, 50.0), prev, route_ok, is_stopped=True)
         self.assertFalse(adv_stop.active)

@@ -43,7 +43,28 @@ class AppConfig:
     preview_enabled: bool = True
     greenwave_enabled: bool = True
     greenwave_voice_enabled: bool = True
+    highway_exit_enabled: bool = True
+    highway_exit_voice_enabled: bool = True
+    highway_hud_enabled: bool = True
+    highway_straight_hud_enabled: bool = True
+    highway_straight_voice_enabled: bool = True
     always_on_top: bool = True
+
+    # Highway exit & interchange advance notice parameters (1:1 game-world meters)
+    highway_exit_config_version: int = 2
+    highway_exit_lead_mode: str = "dynamic"  # "dynamic" | "fixed"
+    highway_exit_lead_sec: float = 28.0
+    highway_exit_buffer_m: float = 40.0
+    highway_exit_fixed_distance_m: float = 650.0
+    highway_exit_min_distance_m: float = 350.0
+    highway_exit_max_distance_m: float = 900.0
+    highway_exit_late_skip_m: float = 80.0
+    highway_exit_min_speed_kmh: float = 30.0
+    highway_exit_stable_sec: float = 0.4
+    highway_exit_announce_service: bool = False
+    highway_hud_show_distance_m: float = 1000.0
+    highway_exit_diag_log_enabled: bool = True
+    highway_exit_diag_log_dir: str = "logs/highway_exit"
 
     # Green wave parameters (Section 2)
     greenwave_min_verified_cycles: int = 2
@@ -132,6 +153,32 @@ class AppConfig:
             raise ValueError(f"hud_opacity out of range [0.25, 1.0]: {self.hud_opacity}")
         if not (50.0 <= self.hud_show_distance_m <= 2000.0):
             raise ValueError(f"hud_show_distance_m out of range [50, 2000]: {self.hud_show_distance_m}")
+        if self.highway_exit_lead_mode not in ("dynamic", "fixed"):
+            raise ValueError(f"invalid highway_exit_lead_mode: {self.highway_exit_lead_mode!r}")
+        if not (5.0 <= self.highway_exit_lead_sec <= 60.0):
+            raise ValueError(f"highway_exit_lead_sec out of range [5, 60]: {self.highway_exit_lead_sec}")
+        if not (0.0 <= self.highway_exit_buffer_m <= 200.0):
+            raise ValueError(f"highway_exit_buffer_m out of range [0, 200]: {self.highway_exit_buffer_m}")
+        if not (200.0 <= self.highway_exit_fixed_distance_m <= 1000.0):
+            raise ValueError(
+                f"highway_exit_fixed_distance_m out of range [200, 1000]: {self.highway_exit_fixed_distance_m}"
+            )
+        if not (50.0 <= self.highway_exit_min_distance_m <= 600.0):
+            raise ValueError(
+                f"highway_exit_min_distance_m out of range [50, 600]: {self.highway_exit_min_distance_m}"
+            )
+        if not (300.0 <= self.highway_exit_max_distance_m <= 2000.0):
+            raise ValueError(
+                f"highway_exit_max_distance_m out of range [300, 2000]: {self.highway_exit_max_distance_m}"
+            )
+        if not (30.0 <= self.highway_exit_late_skip_m <= 200.0):
+            raise ValueError(
+                f"highway_exit_late_skip_m out of range [30, 200]: {self.highway_exit_late_skip_m}"
+            )
+        if not (300.0 <= self.highway_hud_show_distance_m <= 1800.0):
+            raise ValueError(
+                f"highway_hud_show_distance_m out of range [300, 1800]: {self.highway_hud_show_distance_m}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,6 +187,30 @@ class AppConfig:
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in valid_names}
+
+        # Migrate Phase 2 default highway lead parameters (v1) -> Phase 3 defaults (v2)
+        # ONLY when the saved value matches the exact old default, preserving any user-customized value!
+        hw_cfg_ver = int(filtered.get("highway_exit_config_version", 1) or 1)
+        if hw_cfg_ver < 2:
+            if "highway_exit_lead_sec" in filtered and abs(float(filtered["highway_exit_lead_sec"]) - 18.0) < 1e-6:
+                filtered["highway_exit_lead_sec"] = 28.0
+            if (
+                "highway_exit_min_distance_m" in filtered
+                and abs(float(filtered["highway_exit_min_distance_m"]) - 250.0) < 1e-6
+            ):
+                filtered["highway_exit_min_distance_m"] = 350.0
+            if (
+                "highway_exit_max_distance_m" in filtered
+                and abs(float(filtered["highway_exit_max_distance_m"]) - 600.0) < 1e-6
+            ):
+                filtered["highway_exit_max_distance_m"] = 900.0
+            if (
+                "highway_exit_fixed_distance_m" in filtered
+                and abs(float(filtered["highway_exit_fixed_distance_m"]) - 450.0) < 1e-6
+            ):
+                filtered["highway_exit_fixed_distance_m"] = 650.0
+            filtered["highway_exit_config_version"] = 2
+
         cfg = cls(**filtered)
         cfg.validate()
         return cfg

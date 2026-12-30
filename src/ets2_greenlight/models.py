@@ -67,6 +67,20 @@ class DirectionHint(str, Enum):
     UNKNOWN = "方向待确认"
 
 
+class HighwayExitKind(str, Enum):
+    NONE = "none"
+    HIGHWAY_EXIT = "highway_exit"        # Leaving highway onto ramp / lower-class road
+    HIGHWAY_SPLIT = "highway_split"      # Highway-to-highway interchange bifurcation
+    SERVICE_AREA = "service_area"        # Service / rest / gas station turnout
+    STRAIGHT_PASS = "straight_pass"      # Passing an exit while staying on mainline
+
+
+class HighwayExitSide(str, Enum):
+    UNKNOWN = "unknown"
+    RIGHT = "right"
+    LEFT = "left"
+
+
 @dataclass(frozen=True)
 class SemaphoreItem:
     slot_index: int
@@ -431,6 +445,73 @@ class AnnounceDecision:
 
 
 @dataclass
+class HighwayExitAdvice:
+    active: bool = False
+    kind: str = HighwayExitKind.NONE.value
+    side: str = HighwayExitSide.UNKNOWN.value
+    exit_key: str = ""
+    prefab_id: str = ""
+    model_token: str = ""
+    ppd_path: str = ""
+    world_distance_m: float | None = None
+    gps_distance_m: float | None = None
+    trigger_distance_m: float | None = None
+    eta_sec: float | None = None
+    intermediate_same_side_exits: int = 0
+    intermediate_same_side_services: int = 0
+    deferred_reason: str = ""
+    should_speak: bool = False
+    cancel_pending_audio: bool = False
+    voice_event: str = ""
+    display_text: str = ""
+    reject_reason: str = ""
+    stable_elapsed_sec: float = 0.0
+    country_id: int = 0
+    # Phase 2 diagnostic & lane-correspondence telemetry fields
+    entry_node_idx: int | None = None
+    exit_node_idx: int | None = None
+    upstream_road_class: int = 0
+    raw_in_road_class: int = 0
+    inferred_in_road_class: int = 0
+    road_class_inference_reason: str = ""
+    in_lanes: int = 0
+    chosen_road_class: int = 0
+    chosen_lanes: int = 0
+    sibling_road_class: int = 0
+    sibling_lanes: int = 0
+    lane_lat_chosen: float | None = None
+    lane_lat_sibling: float | None = None
+    in_reach_chosen: int = 0
+    in_reach_sibling: int = 0
+    recommended_lane_count: int = 0
+    classify_reason: str = ""
+    side_basis: str = ""
+    nearby_tl_300m: int = 0
+    matched_route_node_idx: int | None = None
+    fork_route_node_idx: int | None = None
+    current_road_class: int = 0
+    current_road_label: str = ""
+    decision_mono: float | None = None
+    # Phase 3: Mainline straight-pass continuity, vector HUD payload, and consecutive-exit preview
+    mainline_lanes_continuous: bool = True
+    keep_side: str = ""  # "" | "left" | "right"
+    hud_visible: bool = False
+    hud_action: str = "none"  # "none"|"straight"|"keep_left"|"keep_right"|"exit_right"|"exit_left"|"split_right"|"split_left"
+    hud_title: str = ""
+    next_hud_visible: bool = False
+    next_hud_action: str = "none"
+    next_hud_title: str = ""
+    next_world_distance_m: float | None = None
+    next_kind: str = HighwayExitKind.NONE.value
+    next_side: str = HighwayExitSide.UNKNOWN.value
+    next_exit_key: str = ""
+    coupled_consecutive: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class EngineFrame:
     timestamp_mono: float
     session_id: str
@@ -443,6 +524,7 @@ class EngineFrame:
     preview: PreviewState
     decision: AnnounceDecision
     green_wave: GreenWaveAdvice = field(default_factory=GreenWaveAdvice)
+    highway_exit: HighwayExitAdvice = field(default_factory=HighwayExitAdvice)
     audio_event: dict[str, Any] | None = None
 
     def to_dict(self, *, compact: bool = False, include_route_snapshot: bool = False) -> dict[str, Any]:
@@ -458,5 +540,6 @@ class EngineFrame:
             "preview": self.preview.to_dict(),
             "decision": self.decision.to_dict(),
             "green_wave": self.green_wave.to_dict(),
+            "highway_exit": self.highway_exit.to_dict(),
             "audio_event": self.audio_event,
         }

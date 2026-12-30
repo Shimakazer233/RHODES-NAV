@@ -26,12 +26,18 @@ from .scs_archive import LayeredScsFs, ScsArchive
 from .scs_map_parser import (
     TRAFFIC_LIGHT_SEMAPHORE_TYPES,
     ParsedPpd,
+    ParsedRoadLook,
+    RoadAttrFlags,
+    RoadClass,
+    classify_prefab_kind_flags,
     is_sane_traffic_light_intervals,
     parse_country_id_from_sui,
     parse_ppd,
     parse_prefab_def_sii,
+    parse_road_looks_sii,
     parse_sector_base,
     parse_semaphore_profiles_sii,
+    resolve_effective_road_class,
     resolve_semaphore_profile_timing,
     transform_ppd_point_to_world,
 )
@@ -39,8 +45,8 @@ from .scs_map_parser import (
 
 logger = logging.getLogger(__name__)
 
-INDEX_SCHEMA_VERSION = "2.0"
-PARSER_VERSION = "ets2_v907_ppd25_v3"
+INDEX_SCHEMA_VERSION = "2.1"
+PARSER_VERSION = "ets2_v907_ppd25_v4"
 _DLC_PROBE_CACHE_VERSION = 1
 
 # Fallback prefixes used ONLY when an archive cannot be opened/probed cleanly
@@ -407,6 +413,23 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             prefab_uid INTEGER NOT NULL,
             node_idx INTEGER NOT NULL
         );
+
+        CREATE TABLE road_attrs (
+            road_uid INTEGER PRIMARY KEY,
+            right_class INTEGER NOT NULL,
+            left_class INTEGER NOT NULL,
+            right_lanes INTEGER NOT NULL,
+            left_lanes INTEGER NOT NULL,
+            flags INTEGER NOT NULL
+        );
+
+        CREATE TABLE prefab_attrs (
+            prefab_uid INTEGER PRIMARY KEY,
+            kind_flags INTEGER NOT NULL,
+            country_id INTEGER NOT NULL,
+            arms_json TEXT NOT NULL,
+            ppd_path TEXT NOT NULL
+        );
         """
     )
 
@@ -528,16 +551,21 @@ class MapIndexBuilder:
                 if self._cancel_event.is_set():
                     raise InterruptedError("cancelled_by_user")
 
-                # 1. Load prefab_model -> .ppd path mapping, semaphore profiles, and country IDs
-                _emit("解析 Prefab、国家与信号灯配时定义", 5, 100)
+                # 1. Load prefab_model -> .ppd path mapping, road_look defs, semaphore profiles, and country IDs
+                _emit("解析 Prefab、道路等级、国家与信号灯配时定义", 5, 100)
                 _, def_files = fs.list_dir_merged("def/world")
                 prefab_def_map: dict[str, str] = {}
+                road_look_map: dict[str, ParsedRoadLook] = {}
                 semaphore_profiles: dict[str, dict[str, object]] = {}
                 for df in sorted(def_files):
                     if df.startswith("prefab") and df.endswith(".sii"):
                         raw = fs.read_bytes(f"def/world/{df}")
                         if raw:
                             prefab_def_map.update(parse_prefab_def_sii(raw.decode("utf-8", errors="replace")))
+                    elif "road_look" in df and df.endswith(".sii"):
+                        raw = fs.read_bytes(f"def/world/{df}")
+                        if raw:
+                            road_look_map.update(parse_road_looks_sii(raw.decode("utf-8", errors="replace")))
                     elif df.startswith("semaphore_profile") and df.endswith(".sii"):
                         raw = fs.read_bytes(f"def/world/{df}")
                         if raw:
@@ -569,6 +597,7 @@ class MapIndexBuilder:
                 # Cache parsed PPDs by model_token so each prefab template is parsed once
                 ppd_cache: dict[str, ParsedPpd | None] = {}
                 ppd_entry_exit_cache: dict[str, dict[str, dict[str, object]]] = {}
+                ppd_arms_cache: dict[str, dict[str, object]] = {}
 
                 def _get_ppd(token: str) -> ParsedPpd | None:
                     if token in ppd_cache:
@@ -584,7 +613,9 @@ class MapIndexBuilder:
                     try:
                         parsed = parse_ppd(raw_ppd)
                         ppd_cache[token] = parsed
-                        ppd_entry_exit_cache[token] = parsed.entry_exit_info()
+                        ee_info = parsed.entry_exit_info()
+                        ppd_entry_exit_cache[token] = ee_info
+                        ppd_arms_cache[token] = parsed.arm_topology(ee_info)
                         return parsed
                     except Exception:
                         ppd_cache[token] = None
@@ -637,19 +668,49 @@ class MapIndexBuilder:
                             node_rows,
                         )
 
-                        road_rows = [
-                            (
-                                u64_to_i64(rd.uid),
-                                u64_to_i64(rd.start_node_uid),
-                                u64_to_i64(rd.end_node_uid),
-                                round(rd.length_m, 3),
-                                rd.road_look,
+                        road_rows = []
+                        road_attr_rows = []
+                        for rd in sec.roads:
+                            rd_i64 = u64_to_i64(rd.uid)
+                            road_rows.append(
+                                (
+                                    rd_i64,
+                                    u64_to_i64(rd.start_node_uid),
+                                    u64_to_i64(rd.end_node_uid),
+                                    round(rd.length_m, 3),
+                                    rd.road_look,
+                                )
                             )
-                            for rd in sec.roads
-                        ]
+                            rl = road_look_map.get(rd.road_look)
+                            if rl is not None:
+                                r_cls = resolve_effective_road_class(rl.right_class, rd.right_lanes_variant)
+                                l_cls = resolve_effective_road_class(rl.left_class, rd.left_lanes_variant)
+                                r_lanes = rl.lanes_right_count
+                                l_lanes = rl.lanes_left_count
+                                r_flags = int(RoadAttrFlags.NONE)
+                                if rl.right_low_density or (r_lanes == 1 and "exit" in rl.name.lower()):
+                                    r_flags |= int(RoadAttrFlags.RIGHT_LOW_DENSITY)
+                                if rl.left_low_density or (l_lanes == 1 and "exit" in rl.name.lower()):
+                                    r_flags |= int(RoadAttrFlags.LEFT_LOW_DENSITY)
+                                if (r_lanes > 0) ^ (l_lanes > 0):
+                                    r_flags |= int(RoadAttrFlags.ONE_WAY)
+                                if "exit" in rd.right_template_variant or "exit" in rd.left_template_variant:
+                                    r_flags |= int(RoadAttrFlags.EXIT_TEMPLATE_HINT)
+                            else:
+                                r_cls = resolve_effective_road_class(int(RoadClass.LOCAL), rd.right_lanes_variant)
+                                l_cls = resolve_effective_road_class(int(RoadClass.LOCAL), rd.left_lanes_variant)
+                                r_lanes = 1
+                                l_lanes = 1
+                                r_flags = int(RoadAttrFlags.NONE)
+                            road_attr_rows.append((rd_i64, r_cls, l_cls, r_lanes, l_lanes, r_flags))
+
                         cur.executemany(
                             "INSERT OR REPLACE INTO roads VALUES (?,?,?,?,?)",
                             road_rows,
+                        )
+                        cur.executemany(
+                            "INSERT OR REPLACE INTO road_attrs VALUES (?,?,?,?,?,?)",
+                            road_attr_rows,
                         )
 
                         raw_prefabs.extend(sec.prefabs)
@@ -659,6 +720,7 @@ class MapIndexBuilder:
                     # 3. Resolve prefabs & PPD semaphore coordinates using assembled node_coords
                     _emit("关联路口 Prefab 与信号灯拓扑", len(base_files) + 12, total_steps)
                     prefab_rows = []
+                    prefab_attr_rows = []
                     prefab_node_rows = []
                     seen_prefab_uids: set[int] = set()
 
@@ -759,6 +821,26 @@ class MapIndexBuilder:
                                 json.dumps(entry_exit, separators=(",", ":")),
                             )
                         )
+                        pf_ppd_path = prefab_def_map.get(pf.model_token, "")
+                        pf_kind_flags = classify_prefab_kind_flags(pf_ppd_path)
+                        pf_cid = 0
+                        if pf.node_uids[0] in node_coords:
+                            pf_cid = node_coords[pf.node_uids[0]][4]
+                        if pf_cid == 0:
+                            for p_pt in pts:
+                                if p_pt[4] > 0:
+                                    pf_cid = p_pt[4]
+                                    break
+                        pf_arms = ppd_arms_cache.get(pf.model_token, {})
+                        prefab_attr_rows.append(
+                            (
+                                pf_i64,
+                                pf_kind_flags,
+                                pf_cid,
+                                json.dumps(pf_arms, separators=(",", ":")),
+                                pf_ppd_path,
+                            )
+                        )
                         ppd_node_count = (
                             len(ppd.nodes)
                             if (
@@ -775,6 +857,10 @@ class MapIndexBuilder:
                     cur.executemany(
                         "INSERT OR REPLACE INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
                         prefab_rows,
+                    )
+                    cur.executemany(
+                        "INSERT OR REPLACE INTO prefab_attrs VALUES (?,?,?,?,?)",
+                        prefab_attr_rows,
                     )
                     cur.executemany(
                         "INSERT OR REPLACE INTO prefab_nodes VALUES (?,?,?)",

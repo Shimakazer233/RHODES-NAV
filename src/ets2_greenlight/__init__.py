@@ -1,3 +1,3 @@
-"""RHODES NAV · ETS2 Green-Light Early Voice Assistant, Preview & Green Wave."""
+"""RHODES NAV · ETS2 Green-Light, Green Wave & Highway Navigation Assistant."""
 
-__version__ = "1.0.1-beta"
+__version__ = "1.1.0-beta"

@@ -57,6 +57,21 @@ CLIP_SCRIPTS_ZH: dict[str, str] = {
     "greenwave_40": "绿波建议时速四十公里",
     "greenwave_45": "绿波建议时速四十五公里",
     "greenwave_50": "绿波建议时速五十公里",
+    "highway_exit_right": "前方即将驶离高速，请提前向右侧车道靠拢",
+    "highway_exit_left": "前方即将驶离高速，请提前向左侧车道靠拢",
+    "highway_exit_second_right": "前方第二个出口驶离高速，请提前向右侧车道靠拢",
+    "highway_exit_second_left": "前方第二个出口驶离高速，请提前向左侧车道靠拢",
+    "highway_split_right": "前方高速分流，请靠右侧车道行驶",
+    "highway_split_left": "前方高速分流，请靠左侧车道行驶",
+    "highway_split_second_right": "前方第二个路口高速分流，请靠右侧车道行驶",
+    "highway_split_second_left": "前方第二个路口高速分流，请靠左侧车道行驶",
+    "highway_straight": "请沿主路继续直行",
+    "highway_keep_left": "前方靠左，沿主路继续行驶",
+    "highway_keep_right": "前方靠右，沿主路继续行驶",
+    "highway_straight_then_exit_right": "前方沿主路直行，随后从右侧出口驶离高速",
+    "highway_straight_then_exit_left": "前方沿主路直行，随后从左侧出口驶离高速",
+    "highway_straight_then_split_right": "前方沿主路直行，随后右侧高速分流",
+    "highway_straight_then_split_left": "前方沿主路直行，随后左侧高速分流",
     "parts/prefix": "绿波建议时速",
     "parts/0": "零",
     "parts/1": "一",
@@ -71,6 +86,24 @@ CLIP_SCRIPTS_ZH: dict[str, str] = {
     "parts/10": "十",
     "parts/suffix": "公里",
 }
+
+HIGHWAY_CLIP_KEYS = (
+    "highway_exit_right",
+    "highway_exit_left",
+    "highway_exit_second_right",
+    "highway_exit_second_left",
+    "highway_split_right",
+    "highway_split_left",
+    "highway_split_second_right",
+    "highway_split_second_left",
+    "highway_straight",
+    "highway_keep_left",
+    "highway_keep_right",
+    "highway_straight_then_exit_right",
+    "highway_straight_then_exit_left",
+    "highway_straight_then_split_right",
+    "highway_straight_then_split_left",
+)
 
 CORE_REQUIRED_KEYS = ("ready", "greenwave_hold")
 STITCH_PART_KEYS = (
@@ -89,7 +122,13 @@ STITCH_PART_KEYS = (
     "parts/suffix",
 )
 
-_CLIP_KEY_RE = re.compile(r"^(ready|greenwave_hold|greenwave_\d{1,3}|parts/(prefix|suffix|10|[0-9]))$")
+_CLIP_KEY_RE = re.compile(
+    r"^(ready|greenwave_hold|greenwave_\d{1,3}"
+    r"|highway_(?:exit|split)_(?:second_)?(?:right|left)"
+    r"|highway_straight(?:_then_(?:exit|split)_(?:right|left))?"
+    r"|highway_keep_(?:left|right)"
+    r"|parts/(prefix|suffix|10|[0-9]))$"
+)
 
 
 @dataclass(frozen=True)
@@ -977,6 +1016,23 @@ class VoicePackManager:
             "    greenwave_45.wav         -> 绿波建议时速四十五公里",
             "    greenwave_50.wav         -> 绿波建议时速五十公里",
             "",
+            "  [高速出口与高速分流提前提示（左右独立镜像，支持连续第二个出口与主路直行确认）]",
+            "    highway_exit_right.wav               -> 前方即将驶离高速，请提前向右侧车道靠拢",
+            "    highway_exit_left.wav                -> 前方即将驶离高速，请提前向左侧车道靠拢",
+            "    highway_exit_second_right.wav        -> 前方第二个出口驶离高速，请提前向右侧车道靠拢",
+            "    highway_exit_second_left.wav         -> 前方第二个出口驶离高速，请提前向左侧车道靠拢",
+            "    highway_split_right.wav              -> 前方高速分流，请靠右侧车道行驶",
+            "    highway_split_left.wav               -> 前方高速分流，请靠左侧车道行驶",
+            "    highway_split_second_right.wav       -> 前方第二个路口高速分流，请靠右侧车道行驶",
+            "    highway_split_second_left.wav        -> 前方第二个路口高速分流，请靠左侧车道行驶",
+            "    highway_straight.wav                 -> 请沿主路继续直行",
+            "    highway_keep_left.wav                -> 前方靠左，沿主路继续行驶",
+            "    highway_keep_right.wav               -> 前方靠右，沿主路继续行驶",
+            "    highway_straight_then_exit_right.wav -> 前方沿主路直行，随后从右侧出口驶离高速",
+            "    highway_straight_then_exit_left.wav  -> 前方沿主路直行，随后从左侧出口驶离高速",
+            "    highway_straight_then_split_right.wav-> 前方沿主路直行，随后右侧高速分流",
+            "    highway_straight_then_split_left.wav -> 前方沿主路直行，随后左侧高速分流",
+            "",
             "  [数字片段拼接（支持 1~99 自动普通话拼接，如 45=四十五、15=十五、20=二十）]",
             "    parts/prefix.wav         -> 绿波建议时速",
             "    parts/0.wav ~ parts/9.wav -> 零、一、二、三、四、五、六、七、八、九",
@@ -1143,4 +1199,34 @@ class VoicePackManager:
                 return None
             return None
 
+        if event in HIGHWAY_CLIP_KEYS:
+            clip = self._load_clip_from_pack(pid, event)
+            if clip is not None:
+                return clip
+            if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
+                fb = self._load_clip_from_pack(BUILTIN_PACK_ID, event)
+                if fb is not None:
+                    return PcmClip(**{**fb.__dict__, "source_kind": "fallback"})
+            elif self.missing_fallback == "same_pack_generic":
+                # Safe same-pack fallback ONLY when direction cannot be inverted!
+                # NEVER substitute right for left or left for right!
+                if event in ("highway_keep_left", "highway_keep_right"):
+                    gen = self._load_clip_from_pack(pid, "highway_straight")
+                    if gen is not None:
+                        return PcmClip(**{**gen.__dict__, "source_kind": "fallback"})
+                elif event.startswith("highway_straight_then_"):
+                    suffix = event[len("highway_straight_then_") :]
+                    # e.g. exit_right -> highway_exit_second_right (same side only!)
+                    parts = suffix.split("_", 1)
+                    if len(parts) == 2:
+                        alt = f"highway_{parts[0]}_second_{parts[1]}"
+                        gen = self._load_clip_from_pack(pid, alt)
+                        if gen is not None:
+                            return PcmClip(**{**gen.__dict__, "source_kind": "fallback"})
+            return None
+
         return None
+
+    def has_event_clip(self, event: str, *, pack_id: str | None = None) -> bool:
+        """Return True if `event` resolves to a playable clip under the active pack and fallback policy."""
+        return self.resolve_event(event, pack_id=pack_id) is not None

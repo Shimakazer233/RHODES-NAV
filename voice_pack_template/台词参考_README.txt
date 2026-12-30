@@ -17,6 +17,23 @@ RHODES NAV · 欧卡 2 信号灯助手 —— 自定义语音包模板
     greenwave_45.wav         -> 绿波建议时速四十五公里
     greenwave_50.wav         -> 绿波建议时速五十公里
 
+  [高速出口与高速分流提前提示（左右独立镜像，支持连续第二个出口与主路直行确认）]
+    highway_exit_right.wav               -> 前方即将驶离高速，请提前向右侧车道靠拢
+    highway_exit_left.wav                -> 前方即将驶离高速，请提前向左侧车道靠拢
+    highway_exit_second_right.wav        -> 前方第二个出口驶离高速，请提前向右侧车道靠拢
+    highway_exit_second_left.wav         -> 前方第二个出口驶离高速，请提前向左侧车道靠拢
+    highway_split_right.wav              -> 前方高速分流，请靠右侧车道行驶
+    highway_split_left.wav               -> 前方高速分流，请靠左侧车道行驶
+    highway_split_second_right.wav       -> 前方第二个路口高速分流，请靠右侧车道行驶
+    highway_split_second_left.wav        -> 前方第二个路口高速分流，请靠左侧车道行驶
+    highway_straight.wav                 -> 请沿主路继续直行
+    highway_keep_left.wav                -> 前方靠左，沿主路继续行驶
+    highway_keep_right.wav               -> 前方靠右，沿主路继续行驶
+    highway_straight_then_exit_right.wav -> 前方沿主路直行，随后从右侧出口驶离高速
+    highway_straight_then_exit_left.wav  -> 前方沿主路直行，随后从左侧出口驶离高速
+    highway_straight_then_split_right.wav-> 前方沿主路直行，随后右侧高速分流
+    highway_straight_then_split_left.wav -> 前方沿主路直行，随后左侧高速分流
+
   [数字片段拼接（支持 1~99 自动普通话拼接，如 45=四十五、15=十五、20=二十）]
     parts/prefix.wav         -> 绿波建议时速
     parts/0.wav ~ parts/9.wav -> 零、一、二、三、四、五、六、七、八、九

@@ -7,14 +7,17 @@ other sounds (unlike synchronous or shared PlaySound).
 Supports:
 - Preloaded file-backed WAV (backward compatible with v0.1 tests)
 - In-memory PcmClip buffers (full clips and stitched Mandarin phrases from VoicePackManager)
-- Priority preemption: stop reminder (`PRIORITY_STOP = 10`) immediately cancels any queued
-  or active green-wave advisory (`PRIORITY_GREENWAVE = 5`), while green-wave never interrupts stop!
+- Race-free per-request active preemption:
+    STOP (10) > NAV_EXIT (7) > GREENWAVE (5)
+  Higher-priority events immediately abort lower-priority active playback via per-playback
+  cancellation events + `waveOutReset`, without risking cancelling the newly queued higher-
+  priority clip!
 """
 
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import queue
@@ -30,6 +33,7 @@ from .voice_pack import PcmClip
 logger = logging.getLogger(__name__)
 
 PRIORITY_GREENWAVE = 5
+PRIORITY_NAV_EXIT = 7
 PRIORITY_STOP = 10
 
 
@@ -43,6 +47,7 @@ class AudioPlaybackResult:
     duration_ms: float | None = None
     clip_label: str = ""
     priority: int = PRIORITY_STOP
+    preempted: bool = False
 
 
 @dataclass
@@ -62,6 +67,8 @@ class _PlayRequest:
     priority: int
     recheck_fn: Callable[[], bool] | None
     on_done: Callable[[AudioPlaybackResult], None] | None
+    on_start: Callable[[float, str], None] | None = None
+    cancel_evt: threading.Event = field(default_factory=threading.Event)
 
 
 if sys.platform == "win32":
@@ -137,18 +144,25 @@ def _wav_from_pcm_clip(clip: PcmClip) -> _LoadedWav:
 
 
 class VoiceAnnouncer:
-    """Asynchronous, preloaded, priority-aware, cancellable voice announcer."""
+    """Asynchronous, preloaded, priority-aware, race-free preemptable voice announcer."""
 
-    def __init__(self, wav_path: Path | str, *, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        wav_path: Path | str,
+        *,
+        dry_run: bool = False,
+        simulate_dry_run_duration: bool = False,
+    ) -> None:
         self._wav_path = Path(wav_path)
         self._dry_run = dry_run
+        self._simulate_dry_run_duration = simulate_dry_run_duration
         self._wav: _LoadedWav | None = None
         self._load_error: str = ""
-        self._queue: queue.Queue[_PlayRequest] = queue.Queue(maxsize=2)
+        self._queue: queue.Queue[_PlayRequest] = queue.Queue(maxsize=4)
         self._stop_event = threading.Event()
-        self._cancel_event = threading.Event()
         self._active_hwo: ctypes.c_void_p | None = None
         self._active_priority: int = 0
+        self._active_cancel_evt: threading.Event | None = None
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
         self.last_result: AudioPlaybackResult | None = None
@@ -225,30 +239,51 @@ class VoiceAnnouncer:
             self._worker.join(timeout=1.5)
         self._worker = None
 
-    def cancel_pending(self, *, max_priority: int = 999) -> None:
-        """Clear queued audio with priority <= max_priority and interrupt active playback if <= max_priority."""
-        kept: list[_PlayRequest] = []
-        while True:
-            try:
-                req = self._queue.get_nowait()
-                if req.priority > max_priority:
-                    kept.append(req)
-            except queue.Empty:
-                break
-        for req in kept:
-            try:
-                self._queue.put_nowait(req)
-            except queue.Full:
-                break
-
+    def cancel_pending(self, *, max_priority: int = 999, reason: str = "cancelled_before_play") -> None:
+        """Clear queued audio with priority <= max_priority and abort active playback if <= max_priority."""
+        dropped: list[_PlayRequest] = []
         with self._lock:
-            if self._active_priority <= max_priority:
-                self._cancel_event.set()
+            kept: list[_PlayRequest] = []
+            while True:
+                try:
+                    req = self._queue.get_nowait()
+                    if req.priority > max_priority:
+                        kept.append(req)
+                    else:
+                        req.cancel_evt.set()
+                        dropped.append(req)
+                except queue.Empty:
+                    break
+            for req in kept:
+                try:
+                    self._queue.put_nowait(req)
+                except queue.Full:
+                    break
+
+            if self._active_priority > 0 and self._active_priority <= max_priority:
+                if self._active_cancel_evt is not None:
+                    self._active_cancel_evt.set()
                 if _winmm is not None and self._active_hwo is not None:
                     try:
                         _winmm.waveOutReset(self._active_hwo)
                     except Exception:
                         pass
+
+        for req in dropped:
+            res = AudioPlaybackResult(
+                played=False,
+                reason=reason,
+                request_mono=req.request_mono,
+                clip_label=req.wav.label,
+                priority=req.priority,
+                preempted=(reason == "preempted_by_higher_priority"),
+            )
+            self.last_result = res
+            if req.on_done:
+                try:
+                    req.on_done(res)
+                except Exception:
+                    pass
 
     def trigger_async(
         self,
@@ -256,6 +291,7 @@ class VoiceAnnouncer:
         request_mono: float | None = None,
         recheck_fn: Callable[[], bool] | None = None,
         on_done: Callable[[AudioPlaybackResult], None] | None = None,
+        on_start: Callable[[float, str], None] | None = None,
         clip: PcmClip | None = None,
         priority: int = PRIORITY_STOP,
     ) -> bool:
@@ -273,7 +309,7 @@ class VoiceAnnouncer:
                 on_done(res)
             return False
 
-        # Lower-priority request must NEVER preempt higher-priority active or queued stop audio!
+        # Lower-priority request must NEVER preempt higher-priority active audio!
         with self._lock:
             if self._active_priority > priority:
                 res = AudioPlaybackResult(
@@ -291,26 +327,49 @@ class VoiceAnnouncer:
         if self._worker is None or not self._worker.is_alive():
             self.start()
 
-        # Preempt any queued/active lower-or-equal priority audio when a high-priority request arrives
+        # Preempt any queued/active lower-priority audio:
+        # - STOP (10) preempts all queued & active audio (<= 10)
+        # - NAV_EXIT (7) preempts active/queued GREENWAVE (< 7), drops equal queued NAV_EXIT, preserves STOP
+        # - GREENWAVE (5) drops equal queued GREENWAVE, never preempts NAV_EXIT or STOP
         if priority >= PRIORITY_STOP:
-            self.cancel_pending(max_priority=priority)
+            self.cancel_pending(max_priority=priority, reason="preempted_by_higher_priority")
         else:
-            # Drop only queued equal/lower greenwave requests
+            if priority > PRIORITY_GREENWAVE:
+                self.cancel_pending(max_priority=priority - 1, reason="preempted_by_higher_priority")
+            # Drop only queued equal/lower priority requests while preserving higher-priority queued items
             kept: list[_PlayRequest] = []
-            while True:
-                try:
-                    existing = self._queue.get_nowait()
-                    if existing.priority > priority:
-                        kept.append(existing)
-                except queue.Empty:
-                    break
-            for k in kept:
-                try:
-                    self._queue.put_nowait(k)
-                except queue.Full:
-                    pass
+            dropped_eq: list[_PlayRequest] = []
+            with self._lock:
+                while True:
+                    try:
+                        existing = self._queue.get_nowait()
+                        if existing.priority > priority:
+                            kept.append(existing)
+                        else:
+                            existing.cancel_evt.set()
+                            dropped_eq.append(existing)
+                    except queue.Empty:
+                        break
+                for k in kept:
+                    try:
+                        self._queue.put_nowait(k)
+                    except queue.Full:
+                        pass
+            for dreq in dropped_eq:
+                if dreq.on_done:
+                    try:
+                        dreq.on_done(
+                            AudioPlaybackResult(
+                                played=False,
+                                reason="replaced_by_newer_same_priority",
+                                request_mono=dreq.request_mono,
+                                clip_label=dreq.wav.label,
+                                priority=dreq.priority,
+                            )
+                        )
+                    except Exception:
+                        pass
             if kept:
-                # Higher priority already waiting in queue
                 res = AudioPlaybackResult(
                     played=False,
                     reason="suppressed_by_queued_higher_priority",
@@ -323,17 +382,16 @@ class VoiceAnnouncer:
                     on_done(res)
                 return False
 
-        self._cancel_event.clear()
+        new_req = _PlayRequest(
+            request_mono=req_ts,
+            wav=wav_obj,
+            priority=priority,
+            recheck_fn=recheck_fn,
+            on_done=on_done,
+            on_start=on_start,
+        )
         try:
-            self._queue.put_nowait(
-                _PlayRequest(
-                    request_mono=req_ts,
-                    wav=wav_obj,
-                    priority=priority,
-                    recheck_fn=recheck_fn,
-                    on_done=on_done,
-                )
-            )
+            self._queue.put_nowait(new_req)
             return True
         except queue.Full:
             return False
@@ -348,19 +406,24 @@ class VoiceAnnouncer:
                 reason=self._load_error or "audio_not_ready",
                 request_mono=req_ts,
             )
-        self._cancel_event.clear()
-        res = self._play_pcm_now(req_ts, wav_obj, priority=PRIORITY_STOP)
+        res = self._play_pcm_now(
+            req_ts,
+            wav_obj,
+            priority=PRIORITY_STOP,
+            cancel_evt=threading.Event(),
+            on_start=None,
+        )
         self.last_result = res
         return res
 
     def _run_worker(self) -> None:
         while not self._stop_event.is_set():
             try:
-                req = self._queue.get(timeout=0.1)
+                req = self._queue.get(timeout=0.05)
             except queue.Empty:
                 continue
 
-            if self._cancel_event.is_set() or self._stop_event.is_set():
+            if req.cancel_evt.is_set() or self._stop_event.is_set():
                 res = AudioPlaybackResult(
                     played=False,
                     reason="cancelled_before_play",
@@ -386,24 +449,61 @@ class VoiceAnnouncer:
                     req.on_done(res)
                 continue
 
-            res = self._play_pcm_now(req.request_mono, req.wav, priority=req.priority)
+            res = self._play_pcm_now(
+                req.request_mono,
+                req.wav,
+                priority=req.priority,
+                cancel_evt=req.cancel_evt,
+                on_start=req.on_start,
+            )
             self.last_result = res
             if req.on_done:
                 req.on_done(res)
 
-    def _play_pcm_now(self, request_mono: float, wav: _LoadedWav, *, priority: int) -> AudioPlaybackResult:
+    def _play_pcm_now(
+        self,
+        request_mono: float,
+        wav: _LoadedWav,
+        *,
+        priority: int,
+        cancel_evt: threading.Event,
+        on_start: Callable[[float, str], None] | None,
+    ) -> AudioPlaybackResult:
         if self._dry_run or _winmm is None:
-            start_mono = time.monotonic()
-            return AudioPlaybackResult(
-                played=True,
-                reason="dry_run_ok" if self._dry_run else "non_windows_noop",
-                request_mono=request_mono,
-                audio_start_mono=start_mono,
-                dispatch_latency_ms=round((start_mono - request_mono) * 1000.0, 2),
-                duration_ms=round(wav.duration_sec * 1000.0, 1),
-                clip_label=wav.label,
-                priority=priority,
-            )
+            with self._lock:
+                self._active_priority = priority
+                self._active_cancel_evt = cancel_evt
+            try:
+                start_mono = time.monotonic()
+                if on_start is not None:
+                    try:
+                        on_start(start_mono, wav.label)
+                    except Exception:
+                        pass
+                was_preempted = False
+                if self._simulate_dry_run_duration and wav.duration_sec > 0.0:
+                    deadline = start_mono + wav.duration_sec
+                    while time.monotonic() < deadline:
+                        if cancel_evt.is_set() or self._stop_event.is_set():
+                            was_preempted = True
+                            break
+                        time.sleep(0.005)
+                return AudioPlaybackResult(
+                    played=True,
+                    reason="preempted" if was_preempted else ("dry_run_ok" if self._dry_run else "non_windows_noop"),
+                    request_mono=request_mono,
+                    audio_start_mono=start_mono,
+                    dispatch_latency_ms=round((start_mono - request_mono) * 1000.0, 2),
+                    duration_ms=round(wav.duration_sec * 1000.0, 1),
+                    clip_label=wav.label,
+                    priority=priority,
+                    preempted=was_preempted,
+                )
+            finally:
+                with self._lock:
+                    if self._active_cancel_evt is cancel_evt:
+                        self._active_priority = 0
+                        self._active_cancel_evt = None
 
         wfx = _WAVEFORMATEX()
         wfx.wFormatTag = _WAVE_FORMAT_PCM
@@ -433,6 +533,7 @@ class VoiceAnnouncer:
         with self._lock:
             self._active_hwo = hwo
             self._active_priority = priority
+            self._active_cancel_evt = cancel_evt
 
         try:
             rc = _winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
@@ -445,7 +546,23 @@ class VoiceAnnouncer:
                     priority=priority,
                 )
 
+            if cancel_evt.is_set() or self._stop_event.is_set():
+                _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                return AudioPlaybackResult(
+                    played=False,
+                    reason="cancelled_before_write",
+                    request_mono=request_mono,
+                    clip_label=wav.label,
+                    priority=priority,
+                    preempted=True,
+                )
+
             start_mono = time.monotonic()
+            if on_start is not None:
+                try:
+                    on_start(start_mono, wav.label)
+                except Exception:
+                    pass
             rc = _winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
             if rc != 0:
                 _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
@@ -457,29 +574,34 @@ class VoiceAnnouncer:
                     priority=priority,
                 )
 
+            was_preempted = False
             deadline = start_mono + wav.duration_sec + 1.0
             while not (hdr.dwFlags & _WHDR_DONE):
-                if self._cancel_event.is_set() or self._stop_event.is_set():
+                if cancel_evt.is_set() or self._stop_event.is_set():
+                    was_preempted = True
                     _winmm.waveOutReset(hwo)
                     break
                 if time.monotonic() > deadline:
                     _winmm.waveOutReset(hwo)
                     break
-                time.sleep(0.015)
+                time.sleep(0.010)
 
             _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
             return AudioPlaybackResult(
                 played=True,
-                reason="ok",
+                reason="preempted" if was_preempted else "ok",
                 request_mono=request_mono,
                 audio_start_mono=start_mono,
                 dispatch_latency_ms=round((start_mono - request_mono) * 1000.0, 2),
                 duration_ms=round(wav.duration_sec * 1000.0, 1),
                 clip_label=wav.label,
                 priority=priority,
+                preempted=was_preempted,
             )
         finally:
             with self._lock:
-                self._active_hwo = None
-                self._active_priority = 0
+                if self._active_cancel_evt is cancel_evt:
+                    self._active_hwo = None
+                    self._active_priority = 0
+                    self._active_cancel_evt = None
             _winmm.waveOutClose(hwo)

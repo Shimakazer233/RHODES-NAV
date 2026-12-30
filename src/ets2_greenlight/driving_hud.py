@@ -3,9 +3,13 @@
 Design goals:
 - Borderless, translucent, always-on-top, click-through (WS_EX_TRANSPARENT)
 - Never steals keyboard/mouse focus from Euro Truck Simulator 2 (WS_EX_NOACTIVATE + SW_SHOWNOACTIVATE)
-- Minimal footprint: strictly shows signal light, remaining time, distance, direction, and green-wave speed
-- Hides title bar, buttons, diagnostics, and technical metadata during normal driving
-- Auto-hides smoothly when no relevant traffic light is within user-configured display distance
+- Unified Rhodes Island Blue glass visual language for:
+    * Traffic-light countdown, direction, distance, and Green Wave advisory
+    * Highway exit, interchange split, mainline straight-pass, and consecutive-exit preview
+      rendered with crisp programmatic vector arrows on tk.Canvas (zero Emoji font dependency)
+- Zero wasted footprint: hides traffic-light section when only highway nav is active, hides highway
+  section when no highway event is active, and stacks both cleanly without overlap when co-occurring
+- Auto-hides smoothly when neither traffic lights nor highway events are within display range
 - Unlockable layout mode (drag to move, wheel to scale, Shift+wheel for opacity, right-click to lock)
   with automatic position/scale/opacity persistence in config
 """
@@ -18,25 +22,38 @@ import tkinter as tk
 from typing import Callable
 
 from .config import AppConfig
-from .models import ChannelStatus, DirectionHint, EngineFrame, PreviewSlot, TrafficLightState
+from .models import (
+    ChannelStatus,
+    DirectionHint,
+    EngineFrame,
+    HighwayExitAdvice,
+    PreviewSlot,
+    TrafficLightState,
+)
 
 
 # Rhodes Island Blue minimalist glass palette
 HUD_BG = "#09131F"
 HUD_BG_GW = "#0D2434"
 HUD_BG_NEXT = "#0D1A2B"
+HUD_BG_HW_NEAR = "#18232F"
 HUD_BORDER_IDLE = "#156A94"
 HUD_BORDER_EDIT = "#29C5F6"
 HUD_BORDER_GW = "#1FB58F"
+HUD_BORDER_HW_NEAR = "#FFB703"
+HUD_DIVIDER = "#163550"
 HUD_FG_MAIN = "#EDF6FF"
 HUD_FG_SUB = "#92B6D6"
 HUD_FG_GW = "#3CE6A6"
 
 HUD_RED = "#FF5A5F"
 HUD_AMBER = "#FFB703"
+HUD_AMBER_HI = "#FFD166"
 HUD_GREEN = "#2ECC71"
 HUD_CYAN = "#29C5F6"
+HUD_STRAIGHT = "#4CE0B3"
 HUD_MUTED = "#6D8BA8"
+HUD_GHOST_BRANCH = "#3A5774"
 
 # Win32 constants
 _GWL_EXSTYLE = -20
@@ -82,6 +99,137 @@ def _direction_short(label: str) -> str:
     if DirectionHint.STRAIGHT.value in label:
         return "直行"
     return ""
+
+
+def format_highway_distance_m(dist_m: float | None) -> str:
+    """Format 1:1 game-world along-route distance with progressive anti-jitter rounding.
+
+    - >= 500 m : rounded to nearest 20 m (e.g. 680 m, 520 m)
+    - 150..499 m : rounded to nearest 10 m (e.g. 300 m, 180 m)
+    - 50..149 m : rounded to nearest 5 m (e.g. 125 m, 80 m)
+    - < 50 m : 1 m precision (e.g. 38 m, 12 m)
+    """
+    if dist_m is None:
+        return ""
+    d = max(0.0, float(dist_m))
+    if d >= 500.0:
+        val = int(round(d / 20.0) * 20)
+    elif d >= 150.0:
+        val = int(round(d / 10.0) * 10)
+    elif d >= 50.0:
+        val = int(round(d / 5.0) * 5)
+    else:
+        val = int(round(d))
+    return f"{val} m"
+
+
+def draw_highway_vector_arrow(
+    canvas: tk.Canvas,
+    action: str,
+    size_px: int,
+    primary_color: str,
+    *,
+    secondary_color: str = HUD_GHOST_BRANCH,
+    stroke_scale: float = 1.0,
+) -> None:
+    """Draw a crisp programmatic vector navigation arrow on `canvas` (zero system Emoji dependency).
+
+    Supported actions:
+    - `straight` / `keep_left` / `keep_right`: bold vertical upward arrow
+    - `exit_right` / `exit_left`: dimmed straight mainline stem + bold 45-degree exit branch with arrowhead
+    - `split_right` / `split_left`: balanced Y-bifurcation with dimmed alternate fork & bold active fork
+    """
+    canvas.delete("all")
+    s = max(12.0, float(size_px))
+    w_main = max(2.0, round(s * 0.135 * stroke_scale, 1))
+    w_sub = max(1.5, round(s * 0.095 * stroke_scale, 1))
+
+    def _p(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * s, ny * s)
+
+    def _draw_arrowhead(tip_x: float, tip_y: float, ux: float, uy: float, head_len: float, half_w: float, col: str) -> None:
+        # (ux, uy) is unit direction vector pointing toward tip
+        bx = tip_x - ux * head_len
+        by = tip_y - uy * head_len
+        px, py = -uy, ux
+        pts = [
+            tip_x, tip_y,
+            bx + px * half_w, by + py * half_w,
+            bx + ux * (head_len * 0.18), by + uy * (head_len * 0.18),
+            bx - px * half_w, by - py * half_w,
+        ]
+        canvas.create_polygon(*pts, fill=col, outline="")
+
+    if action in ("straight", "keep_left", "keep_right"):
+        # Vertical upward shaft + sharp aerodynamic arrowhead
+        x0, y_bot = _p(0.50, 0.88)
+        _, y_top = _p(0.50, 0.14)
+        _, y_shaft_end = _p(0.50, 0.32)
+        canvas.create_line(x0, y_bot, x0, y_shaft_end, fill=primary_color, width=w_main, capstyle=tk.ROUND)
+        _draw_arrowhead(x0, y_top, 0.0, -1.0, s * 0.34, s * 0.24, primary_color)
+        return
+
+    if action in ("exit_right", "exit_left"):
+        sign = 1.0 if action == "exit_right" else -1.0
+        # Mainline vertical stem positioned slightly opposite to exit side
+        mx = 0.50 - sign * 0.16
+        # Dimmed continuation straight ahead
+        canvas.create_line(
+            *_p(mx, 0.88), *_p(mx, 0.18),
+            fill=secondary_color,
+            width=w_sub,
+            capstyle=tk.ROUND,
+        )
+        # Active exit path: bottom stem -> fork bend -> 45 deg diagonal branch
+        fx, fy = _p(mx, 0.56)
+        bx, by = _p(mx, 0.88)
+        tx, ty = _p(0.50 + sign * 0.34, 0.18)
+        # Unit vector from fork to tip
+        dx, dy = tx - fx, ty - fy
+        ln = max(1e-3, (dx * dx + dy * dy) ** 0.5)
+        ux, uy = dx / ln, dy / ln
+        # Shorten shaft slightly before arrowhead tip
+        sx_end = tx - ux * (s * 0.18)
+        sy_end = ty - uy * (s * 0.18)
+        canvas.create_line(
+            bx, by, fx, fy, sx_end, sy_end,
+            fill=primary_color,
+            width=w_main,
+            capstyle=tk.ROUND,
+            joinstyle=tk.ROUND,
+        )
+        _draw_arrowhead(tx, ty, ux, uy, s * 0.33, s * 0.23, primary_color)
+        return
+
+    if action in ("split_right", "split_left"):
+        sign = 1.0 if action == "split_right" else -1.0
+        # Y-bifurcation from bottom center
+        bx, by = _p(0.50, 0.88)
+        fx, fy = _p(0.50, 0.56)
+        # Dimmed alternate branch
+        alt_x, alt_y = _p(0.50 - sign * 0.28, 0.22)
+        canvas.create_line(
+            fx, fy, alt_x, alt_y,
+            fill=secondary_color,
+            width=w_sub,
+            capstyle=tk.ROUND,
+        )
+        # Active branch
+        tx, ty = _p(0.50 + sign * 0.30, 0.18)
+        dx, dy = tx - fx, ty - fy
+        ln = max(1e-3, (dx * dx + dy * dy) ** 0.5)
+        ux, uy = dx / ln, dy / ln
+        sx_end = tx - ux * (s * 0.18)
+        sy_end = ty - uy * (s * 0.18)
+        canvas.create_line(
+            bx, by, fx, fy, sx_end, sy_end,
+            fill=primary_color,
+            width=w_main,
+            capstyle=tk.ROUND,
+            joinstyle=tk.ROUND,
+        )
+        _draw_arrowhead(tx, ty, ux, uy, s * 0.33, s * 0.23, primary_color)
+        return
 
 
 def _resolve_win32_hwnd(win: tk.Toplevel) -> int:
@@ -201,6 +349,29 @@ def format_minimal_multiphase(slot: PreviewSlot) -> str:
     return "多相位分灯 · 方向待确认"
 
 
+def has_relevant_highway_hud(
+    frame: EngineFrame | None,
+    cfg: AppConfig,
+    *,
+    currently_visible: bool = False,
+    hysteresis_m: float = 25.0,
+) -> bool:
+    """Return True when a highway exit/split/straight-pass visual cue should be rendered in HUD.
+
+    Completely decoupled from voice toggles (`highway_exit_voice_enabled`, `highway_straight_voice_enabled`).
+    """
+    if frame is None or not cfg.highway_exit_enabled or not cfg.highway_hud_enabled:
+        return False
+    tel = frame.telemetry
+    if tel.status != ChannelStatus.ONLINE or tel.teleport_or_reload or tel.paused or tel.is_reversing:
+        return False
+    hw: HighwayExitAdvice = frame.highway_exit
+    if not hw.hud_visible or hw.hud_action == "none" or hw.world_distance_m is None:
+        return False
+    max_d = cfg.highway_hud_show_distance_m + (hysteresis_m if currently_visible else 0.0)
+    return hw.world_distance_m <= max_d
+
+
 def evaluate_hud_visibility(
     frame: EngineFrame | None,
     cfg: AppConfig,
@@ -219,6 +390,7 @@ def evaluate_hud_visibility(
     - Live single-phase traffic lights within `hud_show_distance_m`
     - Live multi-phase junctions (shown neutrally, without Green Wave advice)
     - Far-distance gray advance previews for route-indexed signalized junctions awaiting live SHM state
+    - Highway exit, interchange split, and mainline straight-pass navigation within `highway_hud_show_distance_m`
     - Active system notices (e.g. automatic map-index rebuild) so degradation is never silent
 
     Returns `(should_be_visible, updated_last_relevant_mono)`.
@@ -251,9 +423,19 @@ def evaluate_hud_visibility(
         and in_range
         and (live_single or live_multi or gray_advance)
     )
+    has_hw = has_relevant_highway_hud(
+        frame,
+        cfg,
+        currently_visible=currently_visible,
+        hysteresis_m=hysteresis_m,
+    )
 
-    if has_relevant_light:
+    if has_relevant_light or has_hw:
         return (True, now_mono)
+
+    # Immediate clear on teleport / reload / pause / reversing when no light is active
+    if tel.teleport_or_reload or tel.paused or tel.is_reversing:
+        return (False, last_relevant_mono)
 
     if currently_visible and last_relevant_mono is not None and (now_mono - last_relevant_mono) < hide_grace_sec:
         return (True, last_relevant_mono)
@@ -324,6 +506,8 @@ class DrivingHudOverlay:
         self._last_frame: EngineFrame | None = None
         self._notice_text: str = ""
         self._notice_color: str = HUD_AMBER
+        self._last_hw_arrow_sig: tuple[str, int, str] | None = None
+        self._last_hw_next_arrow_sig: tuple[str, int, str] | None = None
 
         # Independent Toplevel (NOT transient of root, so minimizing settings keeps HUD on top of ETS2!)
         self.win = tk.Toplevel(root)
@@ -366,15 +550,17 @@ class DrivingHudOverlay:
         )
         self._outer.pack(fill=tk.BOTH, expand=True)
 
-        # Left 3px Rhodes tactical accent bar colored by signal state
+        # Left 3px Rhodes tactical accent bar colored by active primary state
         self._accent_bar = tk.Frame(self._outer, bg=HUD_CYAN, width=3)
         self._accent_bar.pack(side=tk.LEFT, fill=tk.Y)
 
         self._body = tk.Frame(self._outer, bg=HUD_BG)
         self._body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Row 1: Signal light dot + remaining seconds + direction & distance
-        self._row1 = tk.Frame(self._body, bg=HUD_BG)
+        # --- Traffic Light Section Container (hidden when ONLY highway nav is active) ---
+        self._tl_section = tk.Frame(self._body, bg=HUD_BG)
+
+        self._row1 = tk.Frame(self._tl_section, bg=HUD_BG)
         self._row1.pack(fill=tk.X)
 
         self._lamp_canvas = tk.Canvas(
@@ -409,7 +595,7 @@ class DrivingHudOverlay:
         self._dir_dist_lbl.pack(side=tk.RIGHT)
 
         # Row 2: Green wave advisory pill (packed ONLY when active or edit preview)
-        self._gw_row = tk.Frame(self._body, bg=HUD_BG_GW)
+        self._gw_row = tk.Frame(self._tl_section, bg=HUD_BG_GW)
         self._gw_lbl = tk.Label(
             self._gw_row,
             text="",
@@ -421,7 +607,7 @@ class DrivingHudOverlay:
         self._gw_lbl.pack(fill=tk.X)
 
         # Row 3: Compact next intersection B strip (packed ONLY when live & relevant)
-        self._next_row = tk.Frame(self._body, bg=HUD_BG_NEXT)
+        self._next_row = tk.Frame(self._tl_section, bg=HUD_BG_NEXT)
         self._next_dot_lbl = tk.Label(
             self._next_row,
             text="●",
@@ -439,6 +625,84 @@ class DrivingHudOverlay:
             anchor="w",
         )
         self._next_info_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Subtle divider shown ONLY when BOTH traffic light and highway nav are visible simultaneously
+        self._section_divider = tk.Frame(self._body, bg=HUD_DIVIDER, height=1)
+
+        # --- Highway Navigation Section Container (packed ONLY when highway event active; 0 footprint otherwise) ---
+        self._hw_section = tk.Frame(self._body, bg=HUD_BG)
+
+        self._hw_main_row = tk.Frame(self._hw_section, bg=HUD_BG)
+        self._hw_main_row.pack(fill=tk.X)
+
+        self._hw_arrow_canvas = tk.Canvas(
+            self._hw_main_row,
+            width=30,
+            height=30,
+            bg=HUD_BG,
+            highlightthickness=0,
+        )
+        self._hw_arrow_canvas.pack(side=tk.LEFT)
+
+        self._hw_title_lbl = tk.Label(
+            self._hw_main_row,
+            text="驶离高速",
+            bg=HUD_BG,
+            fg=HUD_FG_MAIN,
+            font=("Microsoft YaHei UI", 12, "bold"),
+            anchor="w",
+        )
+        self._hw_title_lbl.pack(side=tk.LEFT)
+
+        self._hw_dist_lbl = tk.Label(
+            self._hw_main_row,
+            text="680 m",
+            bg=HUD_BG,
+            fg=HUD_CYAN,
+            font=("Consolas", 15, "bold"),
+            anchor="e",
+        )
+        self._hw_dist_lbl.pack(side=tk.RIGHT)
+
+        # Secondary consecutive-exit preview strip (packed ONLY when consecutive next exit/split exists)
+        self._hw_next_row = tk.Frame(self._hw_section, bg=HUD_BG_NEXT)
+        self._hw_next_prefix_lbl = tk.Label(
+            self._hw_next_row,
+            text="随后",
+            bg=HUD_BG_NEXT,
+            fg=HUD_FG_SUB,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._hw_next_prefix_lbl.pack(side=tk.LEFT)
+
+        self._hw_next_arrow_canvas = tk.Canvas(
+            self._hw_next_row,
+            width=16,
+            height=16,
+            bg=HUD_BG_NEXT,
+            highlightthickness=0,
+        )
+        self._hw_next_arrow_canvas.pack(side=tk.LEFT)
+
+        self._hw_next_title_lbl = tk.Label(
+            self._hw_next_row,
+            text="驶离高速",
+            bg=HUD_BG_NEXT,
+            fg=HUD_FG_MAIN,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+        )
+        self._hw_next_title_lbl.pack(side=tk.LEFT)
+
+        self._hw_next_dist_lbl = tk.Label(
+            self._hw_next_row,
+            text="700 m",
+            bg=HUD_BG_NEXT,
+            fg=HUD_CYAN,
+            font=("Consolas", 9, "bold"),
+            anchor="e",
+        )
+        self._hw_next_dist_lbl.pack(side=tk.RIGHT)
 
         # Temporary system notice strip (e.g. map index invalidation / auto-rebuild progress)
         self._notice_lbl = tk.Label(
@@ -470,7 +734,7 @@ class DrivingHudOverlay:
     def _apply_scale(self) -> None:
         sc = self.cfg.hud_scale
         self._accent_bar.config(width=max(2, int(round(3 * sc))))
-        self._body.pack_configure(padx=self._s(9), pady=self._s(6))
+        self._body.pack_configure(padx=self._s(10), pady=self._s(6))
 
         c_sz = self._s(26)
         self._lamp_canvas.config(width=c_sz, height=c_sz)
@@ -489,6 +753,35 @@ class DrivingHudOverlay:
         )
         self._next_dot_lbl.config(font=("Segoe UI Symbol", max(7, int(round(9 * sc))), "bold"), padx=self._s(4))
         self._next_info_lbl.config(font=("Microsoft YaHei UI", max(7, int(round(8 * sc)))), pady=self._s(1))
+
+        # Highway vector navigation scaling
+        hw_sz = self._s(30)
+        self._hw_arrow_canvas.config(width=hw_sz, height=hw_sz)
+        self._hw_arrow_canvas.pack_configure(padx=(0, self._s(8)))
+        self._hw_title_lbl.config(font=("Microsoft YaHei UI", max(9, int(round(12 * sc))), "bold"))
+        self._hw_dist_lbl.config(font=("Consolas", max(11, int(round(15 * sc))), "bold"))
+        self._hw_dist_lbl.pack_configure(padx=(self._s(16), 0))
+
+        hn_sz = self._s(16)
+        self._hw_next_prefix_lbl.config(
+            font=("Microsoft YaHei UI", max(7, int(round(8 * sc))), "bold"),
+            padx=self._s(5),
+            pady=self._s(2),
+        )
+        self._hw_next_arrow_canvas.config(width=hn_sz, height=hn_sz)
+        self._hw_next_arrow_canvas.pack_configure(padx=(0, self._s(4)))
+        self._hw_next_title_lbl.config(
+            font=("Microsoft YaHei UI", max(7, int(round(8 * sc))), "bold"),
+            pady=self._s(2),
+        )
+        self._hw_next_dist_lbl.config(
+            font=("Consolas", max(8, int(round(9 * sc))), "bold"),
+            padx=self._s(6),
+            pady=self._s(2),
+        )
+        self._last_hw_arrow_sig = None
+        self._last_hw_next_arrow_sig = None
+
         self._notice_lbl.config(
             font=("Microsoft YaHei UI", max(7, int(round(8 * sc))), "bold"),
             padx=self._s(6),
@@ -502,6 +795,7 @@ class DrivingHudOverlay:
             self._outer,
             self._accent_bar,
             self._body,
+            self._tl_section,
             self._row1,
             self._lamp_canvas,
             self._time_lbl,
@@ -511,6 +805,17 @@ class DrivingHudOverlay:
             self._next_row,
             self._next_dot_lbl,
             self._next_info_lbl,
+            self._section_divider,
+            self._hw_section,
+            self._hw_main_row,
+            self._hw_arrow_canvas,
+            self._hw_title_lbl,
+            self._hw_dist_lbl,
+            self._hw_next_row,
+            self._hw_next_prefix_lbl,
+            self._hw_next_arrow_canvas,
+            self._hw_next_title_lbl,
+            self._hw_next_dist_lbl,
             self._notice_lbl,
             self._edit_hint,
         )
@@ -558,6 +863,10 @@ class DrivingHudOverlay:
             new_sc = round(max(0.75, min(1.60, self.cfg.hud_scale + delta * 0.05)), 2)
             self.cfg.hud_scale = new_sc
             self._apply_scale()
+            if self._last_frame is not None:
+                self._render_frame_content(self._last_frame)
+            elif self._edit_mode:
+                self._render_sample_preview()
         self.cfg.save()
         if self.on_config_changed:
             self.on_config_changed()
@@ -667,11 +976,9 @@ class DrivingHudOverlay:
             return
         target = float(self.cfg.hud_opacity) if (self._active and self._target_visible) else 0.0
         if target > self._current_alpha:
-            # Smooth ~220ms fade-in
             step = max(0.08, target / 7.0)
             self._current_alpha = min(target, self._current_alpha + step)
         else:
-            # Gentle ~320ms fade-out
             step = max(0.06, float(self.cfg.hud_opacity) / 10.0)
             self._current_alpha = max(0.0, self._current_alpha - step)
 
@@ -716,18 +1023,108 @@ class DrivingHudOverlay:
             self._render_frame_content(frame)
         self._set_target_visible(should_show)
 
+    def render_frame_for_preview(self, frame: EngineFrame) -> None:
+        """Render a frame synchronously (used for automated verification & HUD rendering captures)."""
+        self._last_frame = frame
+        self._render_frame_content(frame)
+        self.win.update_idletasks()
+
     def _render_current(self) -> None:
         if self._last_frame is not None and (
             self._last_frame.preview.current.available
             or is_gray_advance_preview_slot(self._last_frame.preview.current, self._last_frame.preview.route_mode)
+            or has_relevant_highway_hud(self._last_frame, self.cfg, currently_visible=True)
             or bool(self._notice_text)
         ):
             self._render_frame_content(self._last_frame)
         else:
             self._render_sample_preview()
 
+    def _render_highway_block(
+        self,
+        *,
+        action: str,
+        title: str,
+        dist_m: float,
+        next_visible: bool = False,
+        next_action: str = "none",
+        next_title: str = "",
+        next_dist_m: float | None = None,
+    ) -> tuple[str, str]:
+        """Configure highway navigation widgets & vector arrows; returns `(accent_color, border_color)`."""
+        is_straight = action in ("straight", "keep_left", "keep_right")
+        near_thresh = 200.0 if is_straight else 300.0
+        very_near = (not is_straight) and dist_m <= 150.0
+        approaching = dist_m <= near_thresh
+
+        if is_straight:
+            arrow_col = HUD_FG_GW if approaching else HUD_STRAIGHT
+            dist_col = "#FFFFFF" if approaching else HUD_FG_MAIN
+            title_col = HUD_FG_MAIN
+            row_bg = HUD_BG
+            accent_col = arrow_col
+            border_col = HUD_BORDER_GW if approaching else HUD_BORDER_IDLE
+        else:
+            if very_near:
+                arrow_col = HUD_AMBER_HI
+                dist_col = HUD_AMBER_HI
+                title_col = "#FFFFFF"
+                row_bg = HUD_BG_HW_NEAR
+                accent_col = HUD_AMBER
+                border_col = HUD_BORDER_HW_NEAR
+            elif approaching:
+                arrow_col = HUD_AMBER
+                dist_col = HUD_AMBER_HI
+                title_col = HUD_FG_MAIN
+                row_bg = HUD_BG_HW_NEAR
+                accent_col = HUD_AMBER
+                border_col = HUD_BORDER_HW_NEAR
+            else:
+                arrow_col = HUD_CYAN
+                dist_col = HUD_FG_MAIN
+                title_col = HUD_FG_MAIN
+                row_bg = HUD_BG
+                accent_col = HUD_CYAN
+                border_col = HUD_BORDER_IDLE
+
+        self._hw_main_row.config(bg=row_bg)
+        self._hw_arrow_canvas.config(bg=row_bg)
+        self._hw_title_lbl.config(text=title, bg=row_bg, fg=title_col)
+        self._hw_dist_lbl.config(text=format_highway_distance_m(dist_m), bg=row_bg, fg=dist_col)
+
+        hw_sz = self._s(30)
+        sig = (action, hw_sz, arrow_col)
+        if sig != self._last_hw_arrow_sig:
+            draw_highway_vector_arrow(
+                self._hw_arrow_canvas,
+                action,
+                hw_sz,
+                arrow_col,
+                stroke_scale=1.12 if approaching else 1.0,
+            )
+            self._last_hw_arrow_sig = sig
+
+        if next_visible and next_action != "none" and next_dist_m is not None:
+            next_col = HUD_AMBER if next_dist_m <= 350.0 else HUD_CYAN
+            self._hw_next_title_lbl.config(text=next_title)
+            self._hw_next_dist_lbl.config(text=format_highway_distance_m(next_dist_m), fg=next_col)
+            hn_sz = self._s(16)
+            nsig = (next_action, hn_sz, next_col)
+            if nsig != self._last_hw_next_arrow_sig:
+                draw_highway_vector_arrow(self._hw_next_arrow_canvas, next_action, hn_sz, next_col)
+                self._last_hw_next_arrow_sig = nsig
+            self._hw_next_row.pack(fill=tk.X, pady=(self._s(4), 0))
+        else:
+            self._hw_next_row.pack_forget()
+
+        return (accent_col, border_col)
+
     def _render_sample_preview(self) -> None:
-        """Clean preview layout shown ONLY when user unlocks HUD position while offline/no light."""
+        """Clean preview layout shown ONLY when user unlocks HUD position while offline/no event."""
+        self._tl_section.pack_forget()
+        self._section_divider.pack_forget()
+        self._hw_section.pack_forget()
+
         self._accent_bar.config(bg=HUD_RED)
         self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_RED)
         self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_RED)
@@ -739,6 +1136,17 @@ class DrivingHudOverlay:
         self._next_dot_lbl.config(fg=HUD_GREEN)
         self._next_info_lbl.config(text="下路口 12s · ↑ 360m")
         self._next_row.pack(fill=tk.X, pady=(self._s(3), 0))
+        self._tl_section.pack(fill=tk.X)
+
+        if self.cfg.highway_exit_enabled and self.cfg.highway_hud_enabled:
+            self._section_divider.pack(fill=tk.X, pady=self._s(4))
+            self._render_highway_block(
+                action="exit_right",
+                title="驶离高速",
+                dist_m=680.0,
+            )
+            self._hw_section.pack(fill=tk.X)
+
         self._sync_notice_and_hint_packing()
 
     def _sync_notice_and_hint_packing(self) -> None:
@@ -752,11 +1160,24 @@ class DrivingHudOverlay:
 
     def _render_frame_content(self, fr: EngineFrame) -> None:
         slot_a = fr.preview.current
+        max_tl_d = self.cfg.hud_show_distance_m + 25.0
+        tl_in_range = slot_a.distance_m is None or slot_a.distance_m <= max_tl_d
         multi_phase = is_multi_phase_preview_slot(slot_a)
         gray_advance = is_gray_advance_preview_slot(slot_a, fr.preview.route_mode)
         live_single = slot_a.available and slot_a.state is not None and slot_a.state != TrafficLightState.OFF
+        show_tl = bool(
+            fr.telemetry.status == ChannelStatus.ONLINE
+            and not fr.telemetry.teleport_or_reload
+            and tl_in_range
+            and (live_single or multi_phase or gray_advance)
+        )
+        show_hw = has_relevant_highway_hud(fr, self.cfg, currently_visible=self._target_visible)
 
-        if not (live_single or multi_phase or gray_advance):
+        self._tl_section.pack_forget()
+        self._section_divider.pack_forget()
+        self._hw_section.pack_forget()
+
+        if not show_tl and not show_hw:
             if self._edit_mode and not self._notice_text:
                 self._render_sample_preview()
             else:
@@ -768,89 +1189,111 @@ class DrivingHudOverlay:
                 self._dir_dist_lbl.config(text="系统提示" if self._notice_text else "前方无灯", fg=HUD_FG_SUB)
                 self._gw_row.pack_forget()
                 self._next_row.pack_forget()
+                self._tl_section.pack(fill=tk.X)
                 if not self._edit_mode:
                     self._outer.config(highlightbackground=HUD_BORDER_IDLE)
                 self._sync_notice_and_hint_packing()
             return
 
-        arrow = _direction_arrow(slot_a.direction_label)
-        dshort = _direction_short(slot_a.direction_label)
-        dist_txt = f"{int(round(slot_a.distance_m))}m" if slot_a.distance_m is not None else ""
-        parts = [p for p in (f"{arrow} {dshort}".strip() if dshort else arrow, dist_txt) if p and p != "·"]
+        accent_col = HUD_CYAN
+        border_col = HUD_BORDER_IDLE
 
-        if gray_advance:
-            # Far-distance gray advance preview: route-indexed signalized junction awaiting live SHM state
-            self._accent_bar.config(bg=HUD_MUTED)
-            self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
-            self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_MUTED)
-            self._time_lbl.config(text="预告", fg=HUD_FG_SUB)
-            self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方信号灯", fg=HUD_FG_SUB)
-            self._gw_row.pack_forget()
-            if not self._edit_mode:
-                self._outer.config(highlightbackground=HUD_BORDER_IDLE)
-        elif multi_phase:
-            # Neutral multi-phase display: never claims a single red/green/amber color or Green Wave speed
-            self._accent_bar.config(bg=HUD_MUTED)
-            self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
-            self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_CYAN)
-            self._time_lbl.config(text="分灯", fg=HUD_FG_MAIN)
-            mp_header = " · ".join(parts) if parts else "前方多相位"
-            self._dir_dist_lbl.config(text=mp_header, fg=HUD_FG_SUB)
-            self._gw_row.config(bg=HUD_BG_NEXT)
-            self._gw_lbl.config(text=format_minimal_multiphase(slot_a), bg=HUD_BG_NEXT, fg=HUD_FG_SUB)
-            self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
-            if not self._edit_mode:
-                self._outer.config(highlightbackground=HUD_BORDER_IDLE)
-        else:
-            color_a = _hud_state_color(slot_a.state)
-            self._accent_bar.config(bg=color_a)
-            self._lamp_canvas.itemconfig(self._lamp_dot, fill=color_a)
-            self._lamp_canvas.itemconfig(self._lamp_halo, outline=color_a)
+        # 1. Traffic-light section (packed ONLY when relevant)
+        if show_tl:
+            arrow = _direction_arrow(slot_a.direction_label)
+            dshort = _direction_short(slot_a.direction_label)
+            dist_txt = f"{int(round(slot_a.distance_m))}m" if slot_a.distance_m is not None else ""
+            parts = [p for p in (f"{arrow} {dshort}".strip() if dshort else arrow, dist_txt) if p and p != "·"]
 
-            cd_text = format_minimal_countdown(slot_a)
-            self._time_lbl.config(text=cd_text, fg=color_a if slot_a.state != TrafficLightState.OFF else HUD_FG_MAIN)
-            self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方路口", fg=HUD_FG_MAIN)
-
-            # Row 2: Green wave recommended speed (ONLY when active)
-            gw_txt = format_minimal_greenwave(fr)
-            if gw_txt:
-                self._gw_row.config(bg=HUD_BG_GW)
-                self._gw_lbl.config(text=gw_txt, bg=HUD_BG_GW, fg=HUD_FG_GW)
-                self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
-                if not self._edit_mode:
-                    self._outer.config(highlightbackground=HUD_BORDER_GW)
-            else:
+            if gray_advance:
+                accent_col = HUD_MUTED
+                self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
+                self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_MUTED)
+                self._time_lbl.config(text="预告", fg=HUD_FG_SUB)
+                self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方信号灯", fg=HUD_FG_SUB)
                 self._gw_row.pack_forget()
-                if not self._edit_mode:
-                    self._outer.config(highlightbackground=HUD_BORDER_IDLE)
-
-        # Row 3: Next intersection B (compact, live or gray advance within extended display distance)
-        slot_b = fr.preview.next_intersection
-        b_limit = max(self.cfg.hud_show_distance_m * 1.6, self.cfg.hud_show_distance_m + 150.0)
-        b_in_range = slot_b.distance_m is None or slot_b.distance_m <= b_limit
-        b_live_single = slot_b.available and slot_b.state is not None and slot_b.state != TrafficLightState.OFF
-        b_multi = is_multi_phase_preview_slot(slot_b)
-        b_gray = is_gray_advance_preview_slot(slot_b, fr.preview.route_mode)
-        if b_in_range and (b_live_single or b_multi or b_gray):
-            if b_live_single:
-                cb = _hud_state_color(slot_b.state)
-                b_cd = format_minimal_countdown(slot_b)
-            elif b_multi:
-                cb = HUD_MUTED
-                b_cd = "分灯"
+            elif multi_phase:
+                accent_col = HUD_MUTED
+                self._lamp_canvas.itemconfig(self._lamp_dot, fill=HUD_MUTED)
+                self._lamp_canvas.itemconfig(self._lamp_halo, outline=HUD_CYAN)
+                self._time_lbl.config(text="分灯", fg=HUD_FG_MAIN)
+                mp_header = " · ".join(parts) if parts else "前方多相位"
+                self._dir_dist_lbl.config(text=mp_header, fg=HUD_FG_SUB)
+                self._gw_row.config(bg=HUD_BG_NEXT)
+                self._gw_lbl.config(text=format_minimal_multiphase(slot_a), bg=HUD_BG_NEXT, fg=HUD_FG_SUB)
+                self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
             else:
-                cb = HUD_MUTED
-                b_cd = "预告"
-            self._next_dot_lbl.config(fg=cb)
-            b_arrow = _direction_arrow(slot_b.direction_label)
-            b_dist = f"{int(round(slot_b.distance_m))}m" if slot_b.distance_m is not None else ""
-            b_parts = [f"下路口 {b_cd}"]
-            if b_dist:
-                b_parts.append(f"{b_arrow} {b_dist}".strip())
-            self._next_info_lbl.config(text=" · ".join(b_parts))
-            self._next_row.pack(fill=tk.X, pady=(self._s(3), 0))
-        else:
-            self._next_row.pack_forget()
+                color_a = _hud_state_color(slot_a.state)
+                accent_col = color_a
+                self._lamp_canvas.itemconfig(self._lamp_dot, fill=color_a)
+                self._lamp_canvas.itemconfig(self._lamp_halo, outline=color_a)
+
+                cd_text = format_minimal_countdown(slot_a)
+                self._time_lbl.config(text=cd_text, fg=color_a if slot_a.state != TrafficLightState.OFF else HUD_FG_MAIN)
+                self._dir_dist_lbl.config(text=" · ".join(parts) if parts else "前方路口", fg=HUD_FG_MAIN)
+
+                gw_txt = format_minimal_greenwave(fr)
+                if gw_txt:
+                    self._gw_row.config(bg=HUD_BG_GW)
+                    self._gw_lbl.config(text=gw_txt, bg=HUD_BG_GW, fg=HUD_FG_GW)
+                    self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
+                    border_col = HUD_BORDER_GW
+                else:
+                    self._gw_row.pack_forget()
+
+            slot_b = fr.preview.next_intersection
+            b_limit = max(self.cfg.hud_show_distance_m * 1.6, self.cfg.hud_show_distance_m + 150.0)
+            b_in_range = slot_b.distance_m is None or slot_b.distance_m <= b_limit
+            b_live_single = slot_b.available and slot_b.state is not None and slot_b.state != TrafficLightState.OFF
+            b_multi = is_multi_phase_preview_slot(slot_b)
+            b_gray = is_gray_advance_preview_slot(slot_b, fr.preview.route_mode)
+            if b_in_range and (b_live_single or b_multi or b_gray):
+                if b_live_single:
+                    cb = _hud_state_color(slot_b.state)
+                    b_cd = format_minimal_countdown(slot_b)
+                elif b_multi:
+                    cb = HUD_MUTED
+                    b_cd = "分灯"
+                else:
+                    cb = HUD_MUTED
+                    b_cd = "预告"
+                self._next_dot_lbl.config(fg=cb)
+                b_arrow = _direction_arrow(slot_b.direction_label)
+                b_dist = f"{int(round(slot_b.distance_m))}m" if slot_b.distance_m is not None else ""
+                b_parts = [f"下路口 {b_cd}"]
+                if b_dist:
+                    b_parts.append(f"{b_arrow} {b_dist}".strip())
+                self._next_info_lbl.config(text=" · ".join(b_parts))
+                self._next_row.pack(fill=tk.X, pady=(self._s(3), 0))
+            else:
+                self._next_row.pack_forget()
+
+            self._tl_section.pack(fill=tk.X)
+
+        # 2. Divider ONLY when BOTH traffic light and highway nav are visible simultaneously
+        if show_tl and show_hw:
+            self._section_divider.pack(fill=tk.X, pady=self._s(4))
+
+        # 3. Highway Navigation section (packed ONLY when relevant; zero footprint otherwise!)
+        if show_hw:
+            hw = fr.highway_exit
+            hw_accent, hw_border = self._render_highway_block(
+                action=hw.hud_action,
+                title=hw.hud_title,
+                dist_m=float(hw.world_distance_m or 0.0),
+                next_visible=hw.next_hud_visible,
+                next_action=hw.next_hud_action,
+                next_title=hw.next_hud_title,
+                next_dist_m=hw.next_world_distance_m,
+            )
+            self._hw_section.pack(fill=tk.X)
+            if not show_tl:
+                accent_col = hw_accent
+                border_col = hw_border
+
+        self._accent_bar.config(bg=accent_col)
+        if not self._edit_mode:
+            self._outer.config(highlightbackground=border_col)
 
         self._sync_notice_and_hint_packing()
 

@@ -27,7 +27,8 @@ from .map_builder import (
     i64_to_u64,
     u64_to_i64,
 )
-from .models import DirectionHint, RouteNode
+from .models import DirectionHint, HighwayExitKind, HighwayExitSide, RouteNode
+from .scs_map_parser import PrefabKindFlags, RoadAttrFlags, RoadClass
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,71 @@ class RouteProjectionDiagnostics:
     skipped_non_signalized_count: int = 0
 
 
+@dataclass(frozen=True)
+class HighwayForkProjection:
+    prefab_id: str
+    model_token: str
+    ppd_path: str
+    world_x: float
+    world_z: float
+    world_distance_m: float
+    gps_distance_m: float | None
+    kind: str  # HighwayExitKind value
+    side: str  # HighwayExitSide value
+    entry_node_idx: int
+    exit_node_idx: int
+    in_road_class: int
+    in_lanes: int
+    chosen_road_class: int
+    chosen_lanes: int
+    chosen_local_ang: float
+    sibling_road_class: int
+    sibling_lanes: int
+    sibling_local_ang: float
+    country_id: int = 0
+    intermediate_same_side_exits: int = 0
+    intermediate_same_side_services: int = 0
+    ambiguous_intermediate_count: int = 0
+    reason: str = ""
+    # Phase 2 extended provenance & lane-correspondence diagnostics
+    raw_in_road_class: int = 0
+    road_class_inference_reason: str = ""
+    upstream_road_class: int = 0
+    upstream_hw_len_m: float = 0.0
+    lane_lat_chosen: float | None = None
+    lane_lat_sibling: float | None = None
+    in_reach_chosen: int = 0
+    in_reach_sibling: int = 0
+    recommended_lane_count: int = 0
+    side_basis: str = ""
+    nearby_tl_300m: int = 0
+    chosen_hits_tl_near: bool = False
+    fork_route_node_idx: int | None = None
+    # Phase 3 mainline lane-continuity & straight-pass guidance metadata
+    mainline_lanes_continuous: bool = True
+    keep_side: str = ""  # "" | "left" | "right"
+    upstream_mainline_lanes: int = 0
+    widened_approach_len_m: float = 0.0
+
+    @property
+    def exit_key(self) -> str:
+        return f"{self.prefab_id}:{self.entry_node_idx}->{self.exit_node_idx}"
+
+
+@dataclass
+class HighwayExitProjectionDiagnostics:
+    forks: list[HighwayForkProjection]
+    matched_segment_index: int | None = None
+    lateral_error_m: float | None = None
+    heading_error_deg: float | None = None
+    route_node_hit_ratio: float = 0.0
+    discard_reason: str = ""
+    on_route: bool = False
+    current_road_class: int = 0
+    current_road_lanes: int = 0
+    current_one_way: bool = False
+
+
 class MapIndex:
     """Fast read-only map topology index backed by SQLite or in-memory fixtures."""
 
@@ -126,9 +192,28 @@ class MapIndex:
         self._node_cache: dict[int, tuple[float, float] | None] = {}
         self._prefab_by_node_cache: dict[int, tuple[MapIntersection, int] | None] = {}
         self._road_len_cache: dict[tuple[int, int], float | None] = {}
+        self._road_dir_cache: dict[tuple[int, int], tuple[int, int, int, float, int] | None] = {}
+        self._prefab_attrs_cache: dict[int, tuple[int, int, dict[str, Any], str] | None] = {}
+        self._prefab_members_cache: dict[int, dict[int, int]] = {}
         self._sem_timing_cache: dict[tuple[int, int, int], tuple[tuple[float, float, float, float], str] | None] = {}
+        self._nearby_tl_cache: dict[tuple[int, int, int], int] = {}
+        self._upstream_ctx_cache: dict[int, tuple[int, float, int]] = {}
+        self._has_v21_tables: bool = False
+        if self._conn is not None:
+            try:
+                tbls = {
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('road_attrs','prefab_attrs')"
+                    ).fetchall()
+                }
+                self._has_v21_tables = ("road_attrs" in tbls) and ("prefab_attrs" in tbls)
+            except Exception:
+                self._has_v21_tables = False
 
-        # Previous-frame route continuity tracking (for parallel roads / ramps / overpasses / switchbacks)
+        # Per-consumer route continuity tracking (for parallel roads / ramps / overpasses / switchbacks)
+        # Maps track_key -> (last_route_hash, last_abs_route_idx)
+        self._route_tracks: dict[str, tuple[str, int | None]] = {}
         self._last_route_hash: str = ""
         self._last_seg_idx: int | None = None
 
@@ -154,9 +239,16 @@ class MapIndex:
         fp = (self.map_fingerprint or "nofp")[:8]
         return f"{self.schema_version}:{gv}:{fp}"
 
-    def reset_tracking(self) -> None:
-        self._last_route_hash = ""
-        self._last_seg_idx = None
+    def reset_tracking(self, track_key: str | None = None) -> None:
+        if track_key is None:
+            self._route_tracks.clear()
+            self._last_route_hash = ""
+            self._last_seg_idx = None
+        else:
+            self._route_tracks.pop(track_key, None)
+            if track_key == "preview":
+                self._last_route_hash = ""
+                self._last_seg_idx = None
 
     def close(self) -> None:
         with self._db_lock:
@@ -299,7 +391,7 @@ class MapIndex:
                 "SELECT x, z FROM nodes WHERE uid = ?", (u64_to_i64(uid),)
             ).fetchone()
         res = (float(row[0]), float(row[1])) if row else None
-        if len(self._node_cache) > 16000:
+        if len(self._node_cache) > 24000:
             self._node_cache.clear()
         self._node_cache[uid] = res
         return res
@@ -431,6 +523,224 @@ class MapIndex:
             return (rd_len, True)
         return (chord, False)
 
+    def _resolve_route_slice(
+        self,
+        route_nodes: list[RouteNode],
+        start_idx: int,
+        end_idx: int,
+    ) -> tuple[list[tuple[int, int, float, float, float]], int]:
+        """Resolve `(route_idx, uid, x, z, dist_to_end)` for `route_nodes[start_idx:end_idx]`, deduplicating adjacent UIDs."""
+        s = max(0, start_idx)
+        e = min(len(route_nodes), end_idx)
+        coords: list[tuple[int, int, float, float, float]] = []
+        checked = 0
+        prev_uid: int | None = None
+        for idx in range(s, e):
+            rn = route_nodes[idx]
+            if rn.node_uid == prev_uid:
+                continue
+            prev_uid = rn.node_uid
+            checked += 1
+            xy = self.get_node_xy(rn.node_uid)
+            if xy is not None:
+                coords.append((idx, rn.node_uid, xy[0], xy[1], rn.distance_to_end_m))
+        return (coords, checked)
+
+    @staticmethod
+    def _match_truck_in_coords(
+        coords: list[tuple[int, int, float, float, float]],
+        truck_x: float,
+        truck_z: float,
+        forward_x: float,
+        forward_z: float,
+        last_abs_idx: int | None,
+    ) -> tuple[int, int, float, float, float, float]:
+        """Return `(local_seg_i, abs_route_idx, proj_t, lateral_m, heading_err_deg, score)`."""
+        best_local_i = 0
+        best_abs_idx = coords[0][0] if coords else 0
+        best_score = float("inf")
+        best_proj_t = 0.0
+        best_lat = float("inf")
+        best_ang = 180.0
+
+        for i in range(len(coords) - 1):
+            abs_i, _, x1, z1, _ = coords[i]
+            _, _, x2, z2, _ = coords[i + 1]
+            sx, sz = x2 - x1, z2 - z1
+            seg_len = math.hypot(sx, sz)
+            if seg_len < 1e-3:
+                continue
+            t = max(0.0, min(1.0, ((truck_x - x1) * sx + (truck_z - z1) * sz) / (seg_len * seg_len)))
+            px, pz = x1 + t * sx, z1 + t * sz
+            lateral_dist = math.hypot(truck_x - px, truck_z - pz)
+            ang = angle_between_xz_deg(forward_x, forward_z, sx / seg_len, sz / seg_len)
+
+            # Penalize opposing direction heavily (protects divided highways / opposite carriageways)
+            dir_penalty = 0.0 if ang <= 75.0 else (500.0 + ang * 2.0)
+
+            # Continuity preference: favor segments near previous progress index (prevents overpass/switchback jump)
+            cont_penalty = 0.0
+            if last_abs_idx is not None:
+                delta_i = abs_i - last_abs_idx
+                if delta_i < -2:
+                    cont_penalty = min(80.0, abs(delta_i) * 8.0)
+                elif delta_i > 8:
+                    cont_penalty = min(60.0, (delta_i - 8) * 3.0)
+
+            score = lateral_dist + dir_penalty + cont_penalty
+            if score < best_score:
+                best_score = score
+                best_local_i = i
+                best_abs_idx = abs_i
+                best_proj_t = t
+                best_lat = lateral_dist
+                best_ang = ang
+
+        return (best_local_i, best_abs_idx, best_proj_t, best_lat, best_ang, best_score)
+
+    def _project_truck_route_window(
+        self,
+        route_nodes: list[RouteNode],
+        truck_x: float,
+        truck_z: float,
+        forward_x: float,
+        forward_z: float,
+        *,
+        route_hash: str = "",
+        track_key: str = "preview",
+        lookahead_nodes: int = 240,
+    ) -> tuple[
+        list[tuple[int, int, float, float, float]],
+        int,
+        int,
+        float,
+        float,
+        float,
+        float,
+        str,
+    ]:
+        """Match truck onto an arbitrarily long route (up to 6000 nodes) via sliding window + coarse global search.
+
+        Returns `(coords, best_local_i, best_abs_idx, proj_t, best_lat, best_ang, hit_ratio, error_reason)`.
+        """
+        n_total = len(route_nodes)
+        prev_hash, last_abs_idx = self._route_tracks.get(track_key, ("", None))
+        if route_hash and route_hash != prev_hash:
+            last_abs_idx = None
+            prev_hash = route_hash
+            self._route_tracks[track_key] = (route_hash, None)
+            if track_key == "preview":
+                self._last_route_hash = route_hash
+                self._last_seg_idx = None
+
+        # Fast path for short/medium routes (<= 400 nodes): resolve entire route directly
+        if n_total <= 400:
+            coords, checked = self._resolve_route_slice(route_nodes, 0, n_total)
+            hit_ratio = len(coords) / float(max(1, checked))
+            if len(coords) < 2:
+                return ([], 0, 0, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index")
+            loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
+                coords, truck_x, truck_z, forward_x, forward_z, last_abs_idx
+            )
+            if lat > 65.0 or ang > 95.0:
+                return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading")
+            self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
+            if track_key == "preview":
+                self._last_seg_idx = abs_i
+            return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+
+        # Long-haul route (> 400 nodes):
+        # 1. If we have a warm tracking anchor, try local sliding window first (O(1), preserves overpass continuity)
+        if last_abs_idx is not None:
+            win_start = max(0, last_abs_idx - 25)
+            win_end = min(n_total, last_abs_idx + max(lookahead_nodes, 200))
+            coords, checked = self._resolve_route_slice(route_nodes, win_start, win_end)
+            hit_ratio = len(coords) / float(max(1, checked))
+            if len(coords) >= 2:
+                loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
+                    coords, truck_x, truck_z, forward_x, forward_z, last_abs_idx
+                )
+                if lat <= 65.0 and ang <= 95.0:
+                    # Ensure full lookahead buffer beyond matched index
+                    tail_needed_end = min(n_total, abs_i + lookahead_nodes)
+                    if tail_needed_end > win_end:
+                        extra_coords, extra_checked = self._resolve_route_slice(route_nodes, win_end, tail_needed_end)
+                        if extra_coords and coords and extra_coords[0][1] == coords[-1][1]:
+                            extra_coords = extra_coords[1:]
+                        coords.extend(extra_coords)
+                        checked += extra_checked
+                        hit_ratio = len(coords) / float(max(1, checked))
+                    self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
+                    if track_key == "preview":
+                        self._last_seg_idx = abs_i
+                    return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+
+        # 2. Cold start (mid-route load) or jump/re-acquire: coarse global stride scan + multi-candidate refinement
+        stride = 8
+        coarse_samples: list[tuple[float, int]] = []
+        coarse_checked = 0
+        coarse_hits = 0
+        probe_indices = list(range(0, n_total, stride))
+        if probe_indices[-1] != n_total - 1:
+            probe_indices.append(n_total - 1)
+        for idx in probe_indices:
+            coarse_checked += 1
+            xy = self.get_node_xy(route_nodes[idx].node_uid)
+            if xy is not None:
+                coarse_hits += 1
+                coarse_samples.append((math.hypot(truck_x - xy[0], truck_z - xy[1]), idx))
+
+        coarse_hit_ratio = coarse_hits / float(max(1, coarse_checked))
+        if len(coarse_samples) < 2:
+            return ([], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index")
+
+        # Select up to 6 well-separated closest coarse anchors so overlapping interchanges/loops are all evaluated
+        coarse_samples.sort(key=lambda item: item[0])
+        anchors: list[int] = []
+        for _d, c_idx in coarse_samples:
+            if all(abs(c_idx - a) >= stride * 3 for a in anchors):
+                anchors.append(c_idx)
+                if len(anchors) >= 6:
+                    break
+
+        best_global: tuple[float, int, float, float, float] | None = None  # (score, abs_i, proj_t, lat, ang)
+        for anc in anchors:
+            sub_coords, _ = self._resolve_route_slice(route_nodes, max(0, anc - 20), min(n_total, anc + 21))
+            if len(sub_coords) < 2:
+                continue
+            _, abs_i, proj_t, lat, ang, score = self._match_truck_in_coords(
+                sub_coords, truck_x, truck_z, forward_x, forward_z, None
+            )
+            if best_global is None or score < best_global[0]:
+                best_global = (score, abs_i, proj_t, lat, ang)
+
+        if best_global is None:
+            return ([], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index")
+
+        _, best_abs_i, best_proj_t, best_lat, best_ang = best_global
+        if best_lat > 65.0 or best_ang > 95.0:
+            return ([], 0, best_abs_i, best_proj_t, best_lat, best_ang, coarse_hit_ratio, "off_route_or_opposite_heading")
+
+        # Build clean dense forward window starting right behind best_abs_i for downstream traversal
+        fin_start = max(0, best_abs_i - 5)
+        fin_end = min(n_total, best_abs_i + lookahead_nodes)
+        coords, checked = self._resolve_route_slice(route_nodes, fin_start, fin_end)
+        hit_ratio = len(coords) / float(max(1, checked))
+        if len(coords) < 2:
+            return ([], 0, best_abs_i, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index")
+
+        # Locate exact local index matching best_abs_i (with continuity anchored to best_abs_i)
+        loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
+            coords, truck_x, truck_z, forward_x, forward_z, best_abs_i
+        )
+        if lat > 65.0 or ang > 95.0:
+            return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading")
+
+        self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
+        if track_key == "preview":
+            self._last_seg_idx = abs_i
+        return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+
     def project_ahead_intersections_detailed(
         self,
         route_nodes: list[RouteNode],
@@ -450,78 +760,27 @@ class MapIndex:
         if len(route_nodes) < 2:
             return RouteProjectionDiagnostics(projections=[], discard_reason="route_too_short")
 
-        if route_hash and route_hash != self._last_route_hash:
-            self._last_seg_idx = None
-            self._last_route_hash = route_hash
-
-        # Resolve route node coordinates (bounded scan of prefix up to reasonable limit for speed)
-        scan_limit = min(len(route_nodes), 400)
-        coords: list[tuple[int, int, float, float, float]] = []  # (route_idx, uid, x, z, dist_to_end)
-        for idx in range(scan_limit):
-            rn = route_nodes[idx]
-            xy = self.get_node_xy(rn.node_uid)
-            if xy is not None:
-                coords.append((idx, rn.node_uid, xy[0], xy[1], rn.distance_to_end_m))
-
-        hit_ratio = len(coords) / float(scan_limit)
-        if len(coords) < 2:
+        coords, best_seg_i, best_abs_idx, best_proj_t, best_lat, best_ang, hit_ratio, err_reason = (
+            self._project_truck_route_window(
+                route_nodes,
+                truck_x,
+                truck_z,
+                forward_x,
+                forward_z,
+                route_hash=route_hash,
+                track_key="preview",
+                lookahead_nodes=240,
+            )
+        )
+        if err_reason:
             return RouteProjectionDiagnostics(
                 projections=[],
+                matched_segment_index=best_abs_idx if err_reason == "off_route_or_opposite_heading" else None,
+                lateral_error_m=round(best_lat, 2) if math.isfinite(best_lat) else None,
+                heading_error_deg=round(best_ang, 1) if best_ang < 180.0 else None,
                 route_node_hit_ratio=round(hit_ratio, 3),
-                discard_reason="route_nodes_not_in_map_index",
+                discard_reason=err_reason,
             )
-
-        # Match truck onto best segment with direction alignment + continuity bonus (prevents ramp/parallel jumps)
-        best_seg_i = 0
-        best_score = float("inf")
-        best_proj_t = 0.0
-        best_lat = float("inf")
-        best_ang = 180.0
-
-        for i in range(len(coords) - 1):
-            _, _, x1, z1, _ = coords[i]
-            _, _, x2, z2, _ = coords[i + 1]
-            sx, sz = x2 - x1, z2 - z1
-            seg_len = math.hypot(sx, sz)
-            if seg_len < 1e-3:
-                continue
-            t = max(0.0, min(1.0, ((truck_x - x1) * sx + (truck_z - z1) * sz) / (seg_len * seg_len)))
-            px, pz = x1 + t * sx, z1 + t * sz
-            lateral_dist = math.hypot(truck_x - px, truck_z - pz)
-            ang = angle_between_xz_deg(forward_x, forward_z, sx / seg_len, sz / seg_len)
-
-            # Penalize opposing direction heavily (protects divided highways / opposite carriageways)
-            dir_penalty = 0.0 if ang <= 75.0 else (500.0 + ang * 2.0)
-
-            # Continuity preference: favor segments near previous progress index (prevents overpass/switchback jump)
-            cont_penalty = 0.0
-            if self._last_seg_idx is not None:
-                delta_i = i - self._last_seg_idx
-                if delta_i < -2:
-                    cont_penalty = min(80.0, abs(delta_i) * 8.0)
-                elif delta_i > 8:
-                    cont_penalty = min(60.0, (delta_i - 8) * 3.0)
-
-            score = lateral_dist + dir_penalty + cont_penalty
-            if score < best_score:
-                best_score = score
-                best_seg_i = i
-                best_proj_t = t
-                best_lat = lateral_dist
-                best_ang = ang
-
-        # Off-route / wrong-way guard
-        if best_lat > 65.0 or best_ang > 95.0:
-            return RouteProjectionDiagnostics(
-                projections=[],
-                matched_segment_index=best_seg_i,
-                lateral_error_m=round(best_lat, 2),
-                heading_error_deg=round(best_ang, 1),
-                route_node_hit_ratio=round(hit_ratio, 3),
-                discard_reason="off_route_or_opposite_heading",
-            )
-
-        self._last_seg_idx = best_seg_i
 
         # Compute cumulative along-road arc distance from truck's projection point
         _, u1, sx1, sz1, _ = coords[best_seg_i]
@@ -804,7 +1063,7 @@ class MapIndex:
         )
         return RouteProjectionDiagnostics(
             projections=results,
-            matched_segment_index=best_seg_i,
+            matched_segment_index=best_abs_idx,
             lateral_error_m=round(best_lat, 2),
             heading_error_deg=round(best_ang, 1),
             route_node_hit_ratio=round(hit_ratio, 3),
@@ -835,3 +1094,1061 @@ class MapIndex:
             route_hash=route_hash,
         )
         return diag.projections
+
+    # ------------------------------------------------------------------
+    # Schema v2.1 Highway Exit & Interchange Topology Queries (Read-only)
+    # ------------------------------------------------------------------
+
+    @property
+    def has_highway_topology(self) -> bool:
+        return self._has_v21_tables
+
+    def get_directional_road_attrs(
+        self, uid_from: int, uid_to: int
+    ) -> tuple[int, int, int, float, int] | None:
+        """Return `(travel_class, travel_lanes, is_low_density, length_m, flags)` from `uid_from` -> `uid_to`."""
+        if self._conn is None or not self._has_v21_tables:
+            return None
+        key = (uid_from, uid_to)
+        if key in self._road_dir_cache:
+            return self._road_dir_cache[key]
+        ia, ib = u64_to_i64(uid_from), u64_to_i64(uid_to)
+        with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT r.start_uid, r.length_m, a.right_class, a.left_class,
+                       a.right_lanes, a.left_lanes, a.flags
+                FROM roads r
+                JOIN road_attrs a ON a.road_uid = r.uid
+                WHERE (r.start_uid = ? AND r.end_uid = ?) OR (r.start_uid = ? AND r.end_uid = ?)
+                LIMIT 1
+                """,
+                (ia, ib, ib, ia),
+            ).fetchone()
+        if row is None:
+            res = None
+        else:
+            forward = int(row[0]) == ia
+            r_cls, l_cls = int(row[2]), int(row[3])
+            r_lanes, l_lanes = int(row[4]), int(row[5])
+            flags = int(row[6])
+            t_cls = r_cls if forward else l_cls
+            t_lanes = r_lanes if forward else l_lanes
+            low_d = 1 if (flags & (RoadAttrFlags.RIGHT_LOW_DENSITY if forward else RoadAttrFlags.LEFT_LOW_DENSITY)) else 0
+            res = (t_cls, t_lanes, low_d, float(row[1]), flags)
+        if len(self._road_dir_cache) > 16000:
+            self._road_dir_cache.clear()
+        self._road_dir_cache[key] = res
+        return res
+
+    def get_outgoing_road_from_node(
+        self, node_uid: int, *, exclude_other_uid: int | None = None
+    ) -> tuple[int, int, int, float, int, int] | None:
+        """Return outgoing road `(travel_class, travel_lanes, is_low_density, length_m, flags, other_uid)` at `node_uid`."""
+        if self._conn is None or not self._has_v21_tables:
+            return None
+        iu = u64_to_i64(node_uid)
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT r.start_uid, r.end_uid, r.length_m, a.right_class, a.left_class,
+                       a.right_lanes, a.left_lanes, a.flags
+                FROM roads r
+                JOIN road_attrs a ON a.road_uid = r.uid
+                WHERE r.start_uid = ? OR r.end_uid = ?
+                """,
+                (iu, iu),
+            ).fetchall()
+        if not rows:
+            return None
+        best: tuple[int, int, int, float, int, int] | None = None
+        for row in rows:
+            su, eu = int(row[0]), int(row[1])
+            forward = su == iu
+            other_u64 = i64_to_u64(eu if forward else su)
+            if exclude_other_uid is not None and other_u64 == exclude_other_uid:
+                continue
+            t_cls = int(row[3]) if forward else int(row[4])
+            t_lanes = int(row[5]) if forward else int(row[6])
+            flags = int(row[7])
+            low_d = 1 if (flags & (RoadAttrFlags.RIGHT_LOW_DENSITY if forward else RoadAttrFlags.LEFT_LOW_DENSITY)) else 0
+            cand = (t_cls, t_lanes, low_d, float(row[2]), flags, other_u64)
+            if best is None or (cand[1] > 0 and best[1] == 0) or (cand[0] > best[0]):
+                best = cand
+        return best
+
+    def get_prefab_attrs(self, prefab_uid_u64: int) -> tuple[int, int, dict[str, Any], str] | None:
+        """Return `(kind_flags, country_id, arms_dict, ppd_path)` for `prefab_uid_u64`."""
+        if self._conn is None or not self._has_v21_tables:
+            return None
+        if prefab_uid_u64 in self._prefab_attrs_cache:
+            return self._prefab_attrs_cache[prefab_uid_u64]
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT kind_flags, country_id, arms_json, ppd_path FROM prefab_attrs WHERE prefab_uid = ?",
+                (u64_to_i64(prefab_uid_u64),),
+            ).fetchone()
+        if row is None:
+            res = None
+        else:
+            arms = json.loads(row[2]) if row[2] else {}
+            res = (int(row[0]), int(row[1]), arms, str(row[3]))
+        if len(self._prefab_attrs_cache) > 8000:
+            self._prefab_attrs_cache.clear()
+        self._prefab_attrs_cache[prefab_uid_u64] = res
+        return res
+
+    def get_prefab_members(self, prefab_uid_u64: int) -> dict[int, int]:
+        """Return `{node_idx: node_uid_u64}` for a prefab."""
+        if self._conn is None:
+            return {}
+        if prefab_uid_u64 in self._prefab_members_cache:
+            return self._prefab_members_cache[prefab_uid_u64]
+        with self._db_lock:
+            rows = self._conn.execute(
+                "SELECT node_idx, node_uid FROM prefab_nodes WHERE prefab_uid = ?",
+                (u64_to_i64(prefab_uid_u64),),
+            ).fetchall()
+        res = {int(r[0]): i64_to_u64(int(r[1])) for r in rows}
+        if len(self._prefab_members_cache) > 8000:
+            self._prefab_members_cache.clear()
+        self._prefab_members_cache[prefab_uid_u64] = res
+        return res
+
+    def _is_service_loop_branch(
+        self,
+        exit_node_uid: int,
+        origin_prefab_uid: int,
+        entry_fx: float,
+        entry_fz: float,
+        *,
+        max_hops: int = 6,
+        max_dist_m: float = 550.0,
+    ) -> bool:
+        """Bounded downstream trace detecting highway rest/service turnouts without crossing local junctions."""
+        if self._conn is None or not self._has_v21_tables:
+            return False
+        visited: set[int] = {exit_node_uid}
+        prev_uid: int | None = None
+        cur_uid = exit_node_uid
+        acc_dist = 0.0
+        for _ in range(max_hops):
+            rd = self.get_outgoing_road_from_node(cur_uid, exclude_other_uid=prev_uid)
+            if rd is None:
+                return False
+            t_cls, _t_lanes, _low_d, ln, _flags, nxt_uid = rd
+            if t_cls == RoadClass.SLOW_OR_INVIS:
+                return True
+            if t_cls == RoadClass.NON_DRIVABLE:
+                return False
+            acc_dist += ln
+            if acc_dist > max_dist_m or nxt_uid in visited:
+                return False
+            visited.add(nxt_uid)
+
+            # Check if next node enters a prefab
+            pf_hit = self.get_intersection_for_node(nxt_uid)
+            if pf_hit is not None:
+                pf_ix, _pf_in_idx = pf_hit
+                try:
+                    pf_u64 = int(pf_ix.intersection_id.split("_", 1)[1])
+                except Exception:
+                    return False
+                if pf_u64 == origin_prefab_uid:
+                    return False
+                pattrs = self.get_prefab_attrs(pf_u64)
+                if pattrs is not None:
+                    kf = pattrs[0]
+                    if kf & PrefabKindFlags.SERVICE_OR_GAS:
+                        return True
+                    # If we hit a regular crossroad or roundabout, this is a genuine highway off-ramp!
+                    if kf & (PrefabKindFlags.CROSS_OR_JUNCTION | PrefabKindFlags.ROUNDABOUT):
+                        return False
+                return False
+            prev_uid = cur_uid
+            cur_uid = nxt_uid
+        return False
+
+    def count_nearby_signalized_prefabs(
+        self, world_x: float, world_z: float, *, radius_m: float = 300.0
+    ) -> int:
+        """Count signalized prefabs within `radius_m` using the indexed `(has_traffic_light, x, z)` table."""
+        if self._conn is None:
+            return 0
+        key = (int(round(world_x / 20.0)), int(round(world_z / 20.0)), int(round(radius_m)))
+        if key in self._nearby_tl_cache:
+            return self._nearby_tl_cache[key]
+        with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM prefabs
+                WHERE has_traffic_light = 1
+                  AND x BETWEEN ? AND ?
+                  AND z BETWEEN ? AND ?
+                """,
+                (world_x - radius_m, world_x + radius_m, world_z - radius_m, world_z + radius_m),
+            ).fetchone()
+        cnt = int(row[0]) if row else 0
+        if len(self._nearby_tl_cache) > 8000:
+            self._nearby_tl_cache.clear()
+        self._nearby_tl_cache[key] = cnt
+        return cnt
+
+    def _trace_upstream_highway_context(
+        self,
+        entry_node_uid: int,
+        *,
+        max_hops: int = 2,
+        max_dist_m: float = 250.0,
+    ) -> tuple[int, float, int]:
+        """Strictly bounded upstream walk returning `(max_upstream_class, continuous_hw_len_m, hops_checked)`.
+
+        Stops immediately at signalized prefabs, crossroads, roundabouts, or two-way local roads
+        so motorway/expressway attributes can NEVER bleed into urban street networks.
+        """
+        if self._conn is None or not self._has_v21_tables:
+            return (0, 0.0, 0)
+        if entry_node_uid in self._upstream_ctx_cache:
+            return self._upstream_ctx_cache[entry_node_uid]
+
+        max_cls = 0
+        hw_len = 0.0
+        acc_dist = 0.0
+        hops = 0
+        cur_u = entry_node_uid
+        visited = {cur_u}
+
+        for _ in range(max_hops):
+            iu = u64_to_i64(cur_u)
+            with self._db_lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT r.start_uid, r.end_uid, r.length_m,
+                           a.right_class, a.left_class, a.right_lanes, a.left_lanes, a.flags
+                    FROM roads r
+                    JOIN road_attrs a ON a.road_uid = r.uid
+                    WHERE r.start_uid = ? OR r.end_uid = ?
+                    """,
+                    (iu, iu),
+                ).fetchall()
+            chosen_in: tuple[int, int, int, bool, float] | None = None
+            for su, eu, ln, rc, lc, rl, ll, fl in rows:
+                us, ue = i64_to_u64(int(su)), i64_to_u64(int(eu))
+                ow = bool(int(fl) & RoadAttrFlags.ONE_WAY)
+                if cur_u == ue and int(rl) > 0 and us not in visited:
+                    cand = (us, int(rc), int(rl), ow, float(ln))
+                elif cur_u == us and int(ll) > 0 and ue not in visited:
+                    cand = (ue, int(lc), int(ll), ow, float(ln))
+                else:
+                    continue
+                if chosen_in is None or cand[1] > chosen_in[1] or (cand[1] == chosen_in[1] and cand[2] > chosen_in[2]):
+                    chosen_in = cand
+            if chosen_in is None:
+                break
+            prev_u, r_cls, r_lanes, r_ow, r_len = chosen_in
+            hops += 1
+            acc_dist += r_len
+            if r_cls > max_cls:
+                max_cls = r_cls
+            if r_cls >= RoadClass.EXPRESSWAY and r_ow and r_lanes >= 2:
+                hw_len += r_len
+            if acc_dist > max_dist_m or not r_ow:
+                break
+            visited.add(prev_u)
+            # Stop if upstream hits a signalized prefab, crossroad, or roundabout
+            pf_hit = self.get_intersection_for_node(prev_u)
+            if pf_hit is not None:
+                pf_ix, _ = pf_hit
+                if pf_ix.has_traffic_light:
+                    break
+                try:
+                    pf_u = int(pf_ix.intersection_id.split("_", 1)[1])
+                    pat = self.get_prefab_attrs(pf_u)
+                    if pat is not None and (pat[0] & (PrefabKindFlags.CROSS_OR_JUNCTION | PrefabKindFlags.ROUNDABOUT)):
+                        break
+                except Exception:
+                    break
+                break
+            cur_u = prev_u
+
+        res = (max_cls, round(hw_len, 1), hops)
+        if len(self._upstream_ctx_cache) > 12000:
+            self._upstream_ctx_cache.clear()
+        self._upstream_ctx_cache[entry_node_uid] = res
+        return res
+
+    def _branch_hits_signalized_near(
+        self,
+        exit_node_uid: int,
+        origin_prefab_uid: int,
+        *,
+        max_hops: int = 2,
+        max_dist_m: float = 65.0,
+    ) -> bool:
+        """Return True if outgoing branch immediately enters a signalized intersection within `max_dist_m`."""
+        if self._conn is None or not self._has_v21_tables:
+            return False
+        cur_u = exit_node_uid
+        prev_u: int | None = None
+        acc = 0.0
+        for _ in range(max_hops):
+            rd = self.get_outgoing_road_from_node(cur_u, exclude_other_uid=prev_u)
+            if rd is None:
+                return False
+            t_cls, _tl, _ld, ln, _fl, nxt = rd
+            if t_cls <= RoadClass.SLOW_OR_INVIS:
+                return False
+            acc += ln
+            if acc > max_dist_m:
+                return False
+            pf = self.get_intersection_for_node(nxt)
+            if pf is not None:
+                try:
+                    pf_u = int(pf[0].intersection_id.split("_", 1)[1])
+                except Exception:
+                    return False
+                if pf_u == origin_prefab_uid:
+                    return False
+                return bool(pf[0].has_traffic_light)
+            prev_u = cur_u
+            cur_u = nxt
+        return False
+
+    def classify_highway_fork(
+        self,
+        prefab_ix: MapIntersection,
+        entry_node_idx: int,
+        exit_node_idx: int,
+        entry_node_uid: int,
+        exit_node_uid: int,
+        in_road_class: int,
+        in_lanes: int,
+        in_one_way: bool,
+        entry_fx: float,
+        entry_fz: float,
+        *,
+        world_distance_m: float = 0.0,
+        gps_distance_m: float | None = None,
+        fork_route_node_idx: int | None = None,
+    ) -> HighwayForkProjection | None:
+        """Classify a branching prefab (`out_degree >= 2` from `entry_node_idx`) into exit/split/service/pass.
+
+        Strictly derives left/right side from PPD-local fork geometry (NEVER from country driving rules).
+        Applies:
+        - Bounded local motorway context compensation for missing `.base` lanesVariant (e.g. `un03` Case #138),
+          preserving raw_in_road_class, inferred in_road_class, and inference reason.
+        - Multi-factor urban EXPRESSWAY vs highway-grade EXPRESSWAY discrimination (Case #94).
+        - Multi-factor equal-lane degraded-branch split evaluation (Case #90).
+        - Conservative silence when modular fork geometry conflicts on left/right side.
+        - Reliable input-lane reachability count (`recommended_lane_count`, never inferred solely from out_lanes).
+        """
+        if prefab_ix.has_traffic_light:
+            return None
+        try:
+            pf_u64 = int(prefab_ix.intersection_id.split("_", 1)[1])
+        except Exception:
+            return None
+        pattrs = self.get_prefab_attrs(pf_u64)
+        if pattrs is None:
+            return None
+        kind_flags, country_id, arms_all, ppd_path = pattrs
+
+        # Exclude roundabouts and toll-plaza internal fan-outs
+        if kind_flags & (PrefabKindFlags.ROUNDABOUT | PrefabKindFlags.TOLL):
+            return None
+
+        entry_arm_data = arms_all.get(str(entry_node_idx))
+        if not entry_arm_data:
+            return None
+        exits_meta: dict[str, Any] = entry_arm_data.get("exits", {})
+        if len(exits_meta) < 2 or str(exit_node_idx) not in exits_meta:
+            return None
+
+        in_ppd_lanes = int(entry_arm_data.get("in_lanes", 0))
+        eff_in_lanes = max(in_lanes, in_ppd_lanes)
+
+        # Must have >= 2 approach lanes so lane positioning is physically meaningful
+        # (filters single-lane ramp-to-ramp internal forks where truck already has only 1 lane)
+        if eff_in_lanes < 2:
+            return None
+
+        is_monolithic_cross = bool(kind_flags & PrefabKindFlags.CROSS_OR_JUNCTION)
+        is_modular_fork = bool(kind_flags & PrefabKindFlags.FORK_OR_EXIT) and not is_monolithic_cross
+
+        # Gather per-arm topology + connected outgoing road metadata first so bounded context compensation
+        # and urban-vs-highway discrimination can inspect actual downstream arms cleanly.
+        members = self.get_prefab_members(pf_u64)
+
+        def _arm_info(o_idx: int, fallback_in_cls: int) -> dict[str, Any]:
+            em = exits_meta[str(o_idx)]
+            out_ppd = int(em.get("out_lanes", 0))
+            in_reach = int(em.get("in_reach", 0))
+            lane_lat = em.get("lane_lat")
+            chord_ang = float(em.get("chord_ang", 0.0))
+            tan_ang = float(em.get("tan_ang", chord_ang))
+            o_uid = members.get(o_idx)
+            rd = self.get_outgoing_road_from_node(o_uid) if o_uid is not None else None
+            if rd is not None:
+                r_cls, r_lanes, low_d, _ln, r_flags, _other = rd
+                eff_lanes = out_ppd if out_ppd > 0 else r_lanes
+                if r_lanes > 0 and out_ppd > 0:
+                    eff_lanes = min(out_ppd, r_lanes)
+            else:
+                # Direct prefab-to-prefab weld: rely on PPD output_lanes and inherit incoming class
+                r_cls = fallback_in_cls
+                r_lanes = out_ppd
+                low_d = 0
+                r_flags = 0
+                eff_lanes = out_ppd
+            return {
+                "idx": o_idx,
+                "uid": o_uid,
+                "is_uturn": (o_idx == entry_node_idx) or (abs(tan_ang) >= 155.0),
+                "out_ppd": out_ppd,
+                "in_reach": in_reach,
+                "lane_lat": float(lane_lat) if lane_lat is not None else None,
+                "road_class": r_cls,
+                "road_lanes": r_lanes,
+                "eff_lanes": eff_lanes,
+                "low_density": bool(low_d),
+                "flags": r_flags,
+                "chord_ang": chord_ang,
+                "tan_ang": tan_ang,
+                "dev": 0.5 * (abs(tan_ang) + abs(chord_ang)),
+            }
+
+        raw_in_class = int(in_road_class)
+        eff_in_class = raw_in_class
+        inference_reason = ""
+        upstream_max_cls, upstream_hw_len, _upstream_hops = self._trace_upstream_highway_context(entry_node_uid)
+        nearby_tl_300 = 0
+
+        # Evaluate initial highway eligibility + strictly bounded local motorway context compensation (Case #138):
+        # Only eligible when a one-way multi-lane modular fork is marked LOCAL due to a missing `.base` variant,
+        # has ZERO nearby traffic lights within 250 m, and a straight competing sibling continues as multi-lane MOTORWAY.
+        if eff_in_class == RoadClass.LOCAL and is_modular_fork and in_one_way and eff_in_lanes >= 2:
+            raw_chosen = _arm_info(exit_node_idx, raw_in_class)
+            raw_sibs = [_arm_info(int(k), raw_in_class) for k in exits_meta if int(k) != exit_node_idx]
+            straight_mw_sib = any(
+                (not s["is_uturn"])
+                and s["road_class"] == RoadClass.MOTORWAY
+                and s["eff_lanes"] >= 2
+                and s["eff_lanes"] >= eff_in_lanes - 1
+                and abs(s["tan_ang"]) <= 15.0
+                for s in raw_sibs
+            )
+            if straight_mw_sib and not raw_chosen["is_uturn"] and abs(raw_chosen["tan_ang"]) <= 35.0:
+                nearby_tl_250 = self.count_nearby_signalized_prefabs(
+                    prefab_ix.world_x, prefab_ix.world_z, radius_m=250.0
+                )
+                if nearby_tl_250 == 0:
+                    eff_in_class = int(RoadClass.MOTORWAY)
+                    if upstream_max_cls == RoadClass.MOTORWAY:
+                        inference_reason = "upstream_and_sibling_motorway_context"
+                    else:
+                        inference_reason = "straight_sibling_motorway_context"
+
+        is_highway_in = False
+        if eff_in_class == RoadClass.MOTORWAY:
+            is_highway_in = True
+        elif eff_in_class == RoadClass.EXPRESSWAY and is_modular_fork and in_one_way:
+            is_highway_in = True
+
+        if not is_highway_in:
+            return None
+
+        chosen = _arm_info(exit_node_idx, eff_in_class)
+        all_siblings = [_arm_info(int(k), eff_in_class) for k in exits_meta if int(k) != exit_node_idx]
+
+        # Separate drivable siblings vs slow/invisible service-turnout siblings (so passing a C1 service bay
+        # on a motorway is cleanly classified as STRAIGHT_PASS passed_service_turnout rather than ignored!).
+        drivable_siblings = [
+            s
+            for s in all_siblings
+            if s["road_class"] >= RoadClass.LOCAL and s["eff_lanes"] >= 1 and not s["is_uturn"]
+        ]
+        slow_service_siblings = [
+            s
+            for s in all_siblings
+            if s["road_class"] == RoadClass.SLOW_OR_INVIS and not s["is_uturn"]
+        ]
+        if not drivable_siblings:
+            if slow_service_siblings and chosen["road_class"] >= RoadClass.EXPRESSWAY and not chosen["is_uturn"]:
+                sv = slow_service_siblings[0]
+                c_lat = chosen["lane_lat"]
+                s_lat = sv["lane_lat"]
+                lat_d = (s_lat - c_lat) if (c_lat is not None and s_lat is not None) else 0.0
+                t_d = sv["tan_ang"] - chosen["tan_ang"]
+                if abs(lat_d) >= 0.8:
+                    svc_side = HighwayExitSide.RIGHT.value if lat_d > 0.0 else HighwayExitSide.LEFT.value
+                    sb = "lane_lat"
+                elif abs(t_d) >= 2.0:
+                    svc_side = HighwayExitSide.RIGHT.value if t_d > 0.0 else HighwayExitSide.LEFT.value
+                    sb = "tan_ang"
+                else:
+                    svc_side = HighwayExitSide.UNKNOWN.value
+                    sb = "unknown"
+                return HighwayForkProjection(
+                    prefab_id=prefab_ix.intersection_id,
+                    model_token=prefab_ix.name,
+                    ppd_path=ppd_path,
+                    world_x=prefab_ix.world_x,
+                    world_z=prefab_ix.world_z,
+                    world_distance_m=round(max(0.0, world_distance_m), 2),
+                    gps_distance_m=round(max(0.0, gps_distance_m), 1) if gps_distance_m is not None else None,
+                    kind=HighwayExitKind.STRAIGHT_PASS.value,
+                    side=svc_side,
+                    entry_node_idx=entry_node_idx,
+                    exit_node_idx=exit_node_idx,
+                    in_road_class=eff_in_class,
+                    in_lanes=eff_in_lanes,
+                    chosen_road_class=chosen["road_class"],
+                    chosen_lanes=chosen["eff_lanes"],
+                    chosen_local_ang=round(chosen["tan_ang"], 1),
+                    sibling_road_class=sv["road_class"],
+                    sibling_lanes=sv["eff_lanes"],
+                    sibling_local_ang=round(sv["tan_ang"], 1),
+                    country_id=country_id,
+                    reason="passed_service_turnout",
+                    raw_in_road_class=raw_in_class,
+                    road_class_inference_reason=inference_reason,
+                    upstream_road_class=upstream_max_cls,
+                    upstream_hw_len_m=upstream_hw_len,
+                    lane_lat_chosen=c_lat,
+                    lane_lat_sibling=s_lat,
+                    in_reach_chosen=chosen["in_reach"],
+                    in_reach_sibling=sv["in_reach"],
+                    side_basis=sb,
+                    fork_route_node_idx=fork_route_node_idx,
+                )
+            return None
+
+        # On monolithic interchanges (3/4-way grade-separated cloverleafs/diamonds), the mainline continuation is
+        # the straight-through motorway arm (|tan_ang| <= 25 deg, highest class & lanes).
+        # On modular forks, primary sibling is the widest & straightest competing arm.
+        sibling = max(
+            drivable_siblings,
+            key=lambda s: (
+                1 if abs(s["tan_ang"]) <= 25.0 else 0,
+                s["road_class"],
+                s["eff_lanes"],
+                -s["dev"],
+            ),
+        )
+
+        # Multi-factor urban EXPRESSWAY vs highway-grade EXPRESSWAY discrimination (Case #94):
+        # Never blocks MOTORWAY approaches or motorway-connected expressway branches!
+        any_branch_motorway = (chosen["road_class"] == RoadClass.MOTORWAY) or (
+            sibling["road_class"] == RoadClass.MOTORWAY
+        )
+        chosen_hits_tl_near = False
+        if eff_in_class == RoadClass.EXPRESSWAY and not any_branch_motorway:
+            nearby_tl_300 = self.count_nearby_signalized_prefabs(
+                prefab_ix.world_x, prefab_ix.world_z, radius_m=300.0
+            )
+            if chosen["uid"] is not None:
+                chosen_hits_tl_near = self._branch_hits_signalized_near(chosen["uid"], pf_u64, max_dist_m=60.0)
+            tan_span = abs(chosen["tan_ang"] - sibling["tan_ang"])
+            is_sharp_urban_geom = (abs(chosen["tan_ang"]) > 35.0) or (tan_span > 45.0)
+            if (
+                (nearby_tl_300 >= 4 and (is_sharp_urban_geom or chosen_hits_tl_near))
+                or (abs(chosen["tan_ang"]) > 40.0 and tan_span > 50.0 and eff_in_lanes <= 2 and nearby_tl_300 >= 2)
+                or (nearby_tl_300 >= 6 and eff_in_lanes <= 2 and upstream_hw_len < 40.0)
+            ):
+                return None
+
+        # Determine exit side STRICTLY from PPD-local topology (NEVER from country_id!):
+        # Priority 1: True PPD input-lane lateral position (`lane_lat_chosen - lane_lat_sibling`).
+        # Priority 2: PPD outward tangent / chord angle difference (for equal-lane Y-splits where
+        #   all input lanes can reach both exits or lane_lat is unavailable).
+        # Conservative safety: if modular fork lane_lat and tan_ang strongly contradict each other,
+        # mark side as UNKNOWN (silent) so we NEVER emit a wrong-direction instruction!
+        c_lat = chosen["lane_lat"]
+        s_lat = sibling["lane_lat"]
+        tan_diff = chosen["tan_ang"] - sibling["tan_ang"]
+        chord_diff = chosen["chord_ang"] - sibling["chord_ang"]
+
+        side = HighwayExitSide.UNKNOWN.value
+        side_basis = "unknown"
+        chosen_ang = chosen["tan_ang"] if abs(tan_diff) >= 3.0 else chosen["chord_ang"]
+        sibling_ang = sibling["tan_ang"] if abs(tan_diff) >= 3.0 else sibling["chord_ang"]
+
+        lane_lat_diff = (c_lat - s_lat) if (c_lat is not None and s_lat is not None) else 0.0
+        side_conflict = False
+        if (
+            not is_monolithic_cross
+            and abs(lane_lat_diff) >= 1.0
+            and abs(tan_diff) >= 12.0
+            and ((lane_lat_diff > 0.0) != (tan_diff > 0.0))
+        ):
+            side_conflict = True
+            side = HighwayExitSide.UNKNOWN.value
+            side_basis = "conflict_lat_vs_tan"
+        elif abs(lane_lat_diff) >= 0.8:
+            side = HighwayExitSide.RIGHT.value if lane_lat_diff > 0.0 else HighwayExitSide.LEFT.value
+            side_basis = "lane_lat"
+        elif is_monolithic_cross:
+            # On monolithic overpasses, exit tangent can point opposite to ramp departure side;
+            # only trust angle fallback when exit is NOT a steep overpass turn (|tan_ang| < 45 deg)
+            if abs(chosen["tan_ang"]) < 45.0:
+                side_delta = tan_diff if abs(tan_diff) >= 3.0 else chord_diff
+                if side_delta >= 2.0:
+                    side = HighwayExitSide.RIGHT.value
+                    side_basis = "monolithic_low_ang"
+                elif side_delta <= -2.0:
+                    side = HighwayExitSide.LEFT.value
+                    side_basis = "monolithic_low_ang"
+            else:
+                side = HighwayExitSide.UNKNOWN.value
+                side_basis = "monolithic_overpass_no_lat"
+        else:
+            side_delta = tan_diff if abs(tan_diff) >= 3.0 else chord_diff
+            if side_delta >= 2.0:
+                side = HighwayExitSide.RIGHT.value
+                side_basis = "tan_ang" if abs(tan_diff) >= 3.0 else "chord_ang"
+            elif side_delta <= -2.0:
+                side = HighwayExitSide.LEFT.value
+                side_basis = "tan_ang" if abs(tan_diff) >= 3.0 else "chord_ang"
+
+        c_lanes = chosen["eff_lanes"]
+        s_lanes = sibling["eff_lanes"]
+        c_cls = chosen["road_class"]
+        s_cls = sibling["road_class"]
+
+        # Check whether chosen arm is clearly the straight mainline continuation on a monolithic/multi-arm prefab
+        chosen_is_straight_mainline = (
+            not chosen["is_uturn"]
+            and abs(chosen["tan_ang"]) <= 20.0
+            and c_cls >= s_cls
+            and c_lanes >= s_lanes
+            and (
+                (is_monolithic_cross and abs(sibling["tan_ang"]) >= 45.0)
+                or (chosen["in_reach"] > sibling["in_reach"] and abs(sibling["tan_ang"]) >= 45.0)
+            )
+        )
+
+        # Service area / gas station detection on chosen arm ONLY when not continuing straight on mainline!
+        chosen_is_service = False
+        if chosen["road_class"] in (RoadClass.SLOW_OR_INVIS, RoadClass.NON_DRIVABLE):
+            chosen_is_service = True
+        elif (kind_flags & PrefabKindFlags.SERVICE_OR_GAS) and not (
+            c_lanes > s_lanes or (c_lanes == s_lanes and abs(chosen["tan_ang"]) <= 10.0 and abs(sibling["tan_ang"]) >= 15.0)
+        ):
+            chosen_is_service = True
+        elif not chosen_is_straight_mainline and c_lanes <= 1 and chosen["uid"] is not None:
+            if self._is_service_loop_branch(chosen["uid"], pf_u64, entry_fx, entry_fz):
+                chosen_is_service = True
+
+        kind = HighwayExitKind.STRAIGHT_PASS.value
+        reason = "mainline_continuation"
+
+        if chosen_is_service:
+            kind = HighwayExitKind.SERVICE_AREA.value
+            reason = "service_or_gas_turnout"
+        elif chosen_is_straight_mainline:
+            kind = HighwayExitKind.STRAIGHT_PASS.value
+            if abs(lane_lat_diff) >= 0.8:
+                side = HighwayExitSide.RIGHT.value if (-lane_lat_diff) > 0.0 else HighwayExitSide.LEFT.value
+            else:
+                sd = -(tan_diff if abs(tan_diff) >= 3.0 else chord_diff)
+                side = HighwayExitSide.RIGHT.value if sd >= 2.0 else (HighwayExitSide.LEFT.value if sd <= -2.0 else HighwayExitSide.UNKNOWN.value)
+            reason = "passed_service_turnout" if (kind_flags & PrefabKindFlags.SERVICE_OR_GAS) else "passed_highway_exit"
+        elif chosen["is_uturn"]:
+            kind = HighwayExitKind.HIGHWAY_EXIT.value
+            reason = "monolithic_uturn_exit_ramp"
+        elif is_monolithic_cross:
+            if c_cls < RoadClass.MOTORWAY or c_lanes < s_lanes:
+                kind = HighwayExitKind.HIGHWAY_EXIT.value
+                reason = "monolithic_interchange_exit"
+            else:
+                kind = HighwayExitKind.HIGHWAY_SPLIT.value
+                reason = "monolithic_interchange_split"
+        elif c_lanes < s_lanes:
+            if c_lanes <= 1 or chosen["low_density"] or c_cls < RoadClass.MOTORWAY:
+                kind = HighwayExitKind.HIGHWAY_EXIT.value
+                reason = "fewer_lanes_exit_ramp"
+            else:
+                kind = HighwayExitKind.HIGHWAY_SPLIT.value
+                reason = "multi_lane_motorway_branch"
+        elif c_lanes > s_lanes:
+            kind = HighwayExitKind.STRAIGHT_PASS.value
+            if abs(lane_lat_diff) >= 0.8:
+                side = HighwayExitSide.RIGHT.value if (-lane_lat_diff) > 0.0 else HighwayExitSide.LEFT.value
+            else:
+                sd = -(tan_diff if abs(tan_diff) >= 3.0 else chord_diff)
+                side = HighwayExitSide.RIGHT.value if sd >= 2.0 else (HighwayExitSide.LEFT.value if sd <= -2.0 else HighwayExitSide.UNKNOWN.value)
+            sib_is_service = bool(kind_flags & PrefabKindFlags.SERVICE_OR_GAS) or (
+                sibling["eff_lanes"] <= 1
+                and sibling["uid"] is not None
+                and self._is_service_loop_branch(sibling["uid"], pf_u64, entry_fx, entry_fz)
+            )
+            reason = "passed_service_turnout" if sib_is_service else "passed_highway_exit"
+        else:
+            # Equal lanes on chosen and sibling (4->2+2, 3->2+2, 2->1+1)
+            if c_cls < s_cls:
+                kind = HighwayExitKind.HIGHWAY_EXIT.value
+                reason = "lower_road_class_exit"
+            elif c_cls > s_cls:
+                # If chosen arm itself visibly diverges onto a multi-lane motorway split where lane choice matters
+                # (e.g. 4->2+2 taking the +15 deg right 2 lanes while left 2 lanes drop to local), announce split!
+                if (
+                    eff_in_class == RoadClass.MOTORWAY
+                    and chosen["in_reach"] < eff_in_lanes
+                    and abs(chosen["tan_ang"]) >= 10.0
+                    and abs(chosen["tan_ang"]) > abs(sibling["tan_ang"]) + 5.0
+                ):
+                    kind = HighwayExitKind.HIGHWAY_SPLIT.value
+                    reason = "diverging_higher_class_split"
+                else:
+                    kind = HighwayExitKind.STRAIGHT_PASS.value
+                    reason = "higher_road_class_mainline"
+            elif c_cls >= RoadClass.EXPRESSWAY and s_cls >= RoadClass.EXPRESSWAY:
+                if abs(lane_lat_diff) >= 0.8 or abs(tan_diff) >= 4.0 or abs(chord_diff) >= 4.0:
+                    kind = HighwayExitKind.HIGHWAY_SPLIT.value
+                    reason = "equal_lane_interchange_split"
+                else:
+                    kind = HighwayExitKind.STRAIGHT_PASS.value
+                    reason = "ambiguous_equal_split"
+            elif (
+                # Case #90: EXPRESSWAY/MOTORWAY multi-lane approach where BOTH equal branches degrade to LOCAL.
+                # Require composite topology evidence (smooth fork geometry, lane_lat/in_reach lane separation,
+                # clear divergence on chosen arm, and non-urban signalized context) — NEVER angle alone!
+                c_cls == RoadClass.LOCAL
+                and s_cls == RoadClass.LOCAL
+                and eff_in_class >= RoadClass.EXPRESSWAY
+                and in_one_way
+                and eff_in_lanes >= 2
+                and (abs(lane_lat_diff) >= 0.8 or abs(tan_diff) >= 6.0)
+                and abs(chosen["tan_ang"]) <= 35.0
+                and abs(tan_diff) <= 45.0
+                and abs(chosen["tan_ang"]) >= 10.0
+                and abs(chosen["tan_ang"]) > abs(sibling["tan_ang"]) + 5.0
+                and (chosen["in_reach"] < eff_in_lanes or sibling["in_reach"] < eff_in_lanes)
+                and nearby_tl_300 < 3
+                and not chosen_hits_tl_near
+            ):
+                if c_lanes >= 2:
+                    kind = HighwayExitKind.HIGHWAY_SPLIT.value
+                    reason = "degraded_equal_multilane_split"
+                else:
+                    kind = HighwayExitKind.HIGHWAY_EXIT.value
+                    reason = "degraded_equal_singlelane_exit"
+            else:
+                kind = HighwayExitKind.STRAIGHT_PASS.value
+                reason = "non_highway_equal_fork"
+
+        if side_conflict and kind in (HighwayExitKind.HIGHWAY_EXIT.value, HighwayExitKind.HIGHWAY_SPLIT.value):
+            reason = "side_geometry_conflict_silent"
+
+        # Compute reliable input-lane count correspondence ONLY when PPD input-lane reachability confirms it
+        # (NEVER inferred from out_lanes alone per Section 4.2!)
+        rec_lane_cnt = 0
+        if (
+            kind == HighwayExitKind.HIGHWAY_SPLIT.value
+            and in_ppd_lanes >= 3
+            and chosen["in_reach"] >= 2
+            and chosen["in_reach"] < in_ppd_lanes
+            and chosen["in_reach"] == chosen["out_ppd"]
+            and not side_conflict
+        ):
+            rec_lane_cnt = int(chosen["in_reach"])
+
+        return HighwayForkProjection(
+            prefab_id=prefab_ix.intersection_id,
+            model_token=prefab_ix.name,
+            ppd_path=ppd_path,
+            world_x=prefab_ix.world_x,
+            world_z=prefab_ix.world_z,
+            world_distance_m=round(max(0.0, world_distance_m), 2),
+            gps_distance_m=round(max(0.0, gps_distance_m), 1) if gps_distance_m is not None else None,
+            kind=kind,
+            side=side,
+            entry_node_idx=entry_node_idx,
+            exit_node_idx=exit_node_idx,
+            in_road_class=eff_in_class,
+            in_lanes=eff_in_lanes,
+            chosen_road_class=c_cls,
+            chosen_lanes=c_lanes,
+            chosen_local_ang=round(chosen_ang, 1),
+            sibling_road_class=s_cls,
+            sibling_lanes=s_lanes,
+            sibling_local_ang=round(sibling_ang, 1),
+            country_id=country_id,
+            reason=reason,
+            raw_in_road_class=raw_in_class,
+            road_class_inference_reason=inference_reason,
+            upstream_road_class=upstream_max_cls,
+            upstream_hw_len_m=upstream_hw_len,
+            lane_lat_chosen=c_lat,
+            lane_lat_sibling=s_lat,
+            in_reach_chosen=chosen["in_reach"],
+            in_reach_sibling=sibling["in_reach"],
+            recommended_lane_count=rec_lane_cnt,
+            side_basis=side_basis,
+            nearby_tl_300m=nearby_tl_300,
+            chosen_hits_tl_near=chosen_hits_tl_near,
+            fork_route_node_idx=fork_route_node_idx,
+        )
+
+    def project_ahead_highway_exits(
+        self,
+        route_nodes: list[RouteNode],
+        truck_x: float,
+        truck_z: float,
+        forward_x: float,
+        forward_z: float,
+        *,
+        route_hash: str = "",
+        max_lookahead_m: float = 1600.0,
+    ) -> HighwayExitProjectionDiagnostics:
+        """Scan ahead along `route_nodes` (1:1 world meters) for highway exits, splits, and passed exits."""
+        if not self.is_loaded:
+            return HighwayExitProjectionDiagnostics(forks=[], discard_reason=self.load_error or "map_index_unloaded")
+        if not self._has_v21_tables:
+            return HighwayExitProjectionDiagnostics(forks=[], discard_reason="map_index_missing_v21_highway_tables")
+        if len(route_nodes) < 2:
+            return HighwayExitProjectionDiagnostics(forks=[], discard_reason="route_too_short")
+
+        coords, best_seg_i, best_abs_idx, best_proj_t, best_lat, best_ang, hit_ratio, err_reason = (
+            self._project_truck_route_window(
+                route_nodes,
+                truck_x,
+                truck_z,
+                forward_x,
+                forward_z,
+                route_hash=route_hash,
+                track_key="highway_exit",
+                lookahead_nodes=240,
+            )
+        )
+        if err_reason:
+            return HighwayExitProjectionDiagnostics(
+                forks=[],
+                matched_segment_index=best_abs_idx if err_reason == "off_route_or_opposite_heading" else None,
+                lateral_error_m=round(best_lat, 2) if math.isfinite(best_lat) else None,
+                heading_error_deg=round(best_ang, 1) if best_ang < 180.0 else None,
+                route_node_hit_ratio=round(hit_ratio, 3),
+                discard_reason=err_reason,
+            )
+
+        _, u1, sx1, sz1, d_end1 = coords[best_seg_i]
+        _, u2, sx2, sz2, d_end2 = coords[best_seg_i + 1]
+        seg0_arc, _ = self._segment_arc_length(u1, sx1, sz1, u2, sx2, sz2)
+        cum_dist = (1.0 - best_proj_t) * seg0_arc
+        truck_gps_to_end = d_end1 - best_proj_t * (d_end1 - d_end2)
+
+        # Track most recent known road class/lanes along the route (carried across prefab-to-prefab welds)
+        cur_road_cls = int(RoadClass.LOCAL)
+        cur_road_lanes = 1
+        cur_one_way = False
+        init_rd = self.get_directional_road_attrs(u1, u2)
+        if init_rd is not None:
+            cur_road_cls, cur_road_lanes = init_rd[0], init_rd[1]
+            cur_one_way = bool(init_rd[4] & RoadAttrFlags.ONE_WAY)
+        last_road_cls, last_road_lanes, last_one_way = cur_road_cls, cur_road_lanes, cur_one_way
+
+        seen_pf: set[str] = set()
+        raw_forks: list[HighwayForkProjection] = []
+
+        ci = best_seg_i + 1
+        # If truck is currently inside a prefab, skip that already-entered prefab's entry
+        cur_s = self.get_intersection_for_node(u1)
+        cur_e = self.get_intersection_for_node(u2)
+        if cur_s is not None and cur_e is not None and cur_s[0].intersection_id == cur_e[0].intersection_id:
+            seen_pf.add(cur_s[0].intersection_id)
+
+        while ci < len(coords):
+            if ci > best_seg_i + 1:
+                _, pu, px, pz, _ = coords[ci - 1]
+                _, cu, cx, cz, _ = coords[ci]
+                arc, _ = self._segment_arc_length(pu, px, pz, cu, cx, cz)
+                cum_dist += arc
+                rd_step = self.get_directional_road_attrs(pu, cu)
+                if rd_step is not None:
+                    last_road_cls, last_road_lanes = rd_step[0], rd_step[1]
+                    last_one_way = bool(rd_step[4] & RoadAttrFlags.ONE_WAY)
+
+            if cum_dist > max_lookahead_m:
+                break
+
+            _, uid, cx, cz, node_d_end = coords[ci]
+            ix_hit = self.get_intersection_for_node(uid)
+            if ix_hit is None:
+                ci += 1
+                continue
+
+            ix, entry_node_idx = ix_hit
+            if ix.intersection_id in seen_pf:
+                ci += 1
+                continue
+            seen_pf.add(ix.intersection_id)
+
+            # Advance across contiguous nodes of the same prefab to find exit_node_idx
+            exit_node_idx: int | None = None
+            exit_node_uid: int | None = None
+            last_same_ci = ci
+            scan_ci = ci + 1
+            while scan_ci < len(coords):
+                _, suid, _, _, _ = coords[scan_ci]
+                sub_hit = self.get_intersection_for_node(suid)
+                if sub_hit is not None and sub_hit[0].intersection_id == ix.intersection_id:
+                    exit_node_idx = sub_hit[1]
+                    exit_node_uid = suid
+                    last_same_ci = scan_ci
+                    scan_ci += 1
+                else:
+                    break
+
+            if exit_node_idx is not None and exit_node_uid is not None:
+                # Entry vector for downstream service-loop orientation check
+                if ci > 0:
+                    _, _, prev_x, prev_z, _ = coords[ci - 1]
+                    e_dx, e_dz = cx - prev_x, cz - prev_z
+                else:
+                    e_dx, e_dz = forward_x, forward_z
+                e_len = math.hypot(e_dx, e_dz)
+                efx, efz = (e_dx / e_len, e_dz / e_len) if e_len >= 1e-3 else (forward_x, forward_z)
+
+                gps_dist = (truck_gps_to_end - node_d_end) if (truck_gps_to_end > 0.0 and node_d_end >= 0.0) else None
+                fork_abs_idx = coords[ci][0]
+                fork_proj = self.classify_highway_fork(
+                    ix,
+                    entry_node_idx,
+                    exit_node_idx,
+                    uid,
+                    exit_node_uid,
+                    last_road_cls,
+                    last_road_lanes,
+                    last_one_way,
+                    efx,
+                    efz,
+                    world_distance_m=cum_dist,
+                    gps_distance_m=gps_dist,
+                    fork_route_node_idx=fork_abs_idx,
+                )
+                if fork_proj is not None:
+                    raw_forks.append(fork_proj)
+
+            # Accumulate distance through prefab internal nodes
+            while ci < last_same_ci:
+                _, pu, px, pz, _ = coords[ci]
+                _, cu, cx2, cz2, _ = coords[ci + 1]
+                arc, _ = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                cum_dist += arc
+                ci += 1
+            ci += 1
+
+        # Annotate each fork with:
+        # 1. For STRAIGHT_PASS (`passed_highway_exit` / `higher_road_class_mainline`):
+        #    Determine whether all upstream mainline lanes continue unbroken (short added auxiliary exit lane
+        #    `< 250 m` or `in_reach_chosen >= in_lanes`), OR whether a true cruising lane drops off into the exit
+        #    (`widened_len >= 250 m` or `pre_widening_lanes > chosen_lanes` with `in_reach_chosen < in_lanes`).
+        #    Never blindly tell a driver to move left just because a short right exit lane appeared!
+        # 2. For actionable forks (EXIT / SPLIT):
+        #    `intermediate_same_side_exits`, `intermediate_same_side_services`, `ambiguous_intermediate_count`.
+        def _assess_mainline_continuity(fk: HighwayForkProjection) -> tuple[bool, str, int, float]:
+            if fk.kind != HighwayExitKind.STRAIGHT_PASS.value:
+                return (True, "", fk.in_lanes, 0.0)
+            if fk.reason not in ("passed_highway_exit", "higher_road_class_mainline"):
+                return (True, "", fk.in_lanes, 0.0)
+            # If all entry lanes can continue straight onto mainline, zero lane change is needed!
+            if fk.in_reach_chosen >= fk.in_lanes or fk.chosen_lanes >= fk.in_lanes:
+                return (True, "", fk.in_lanes, 0.0)
+            # Walk up to 14 route nodes (~350 m) upstream of this fork (route-invariant!) to check
+            # whether the extra lane was just a short added auxiliary deceleration lane (<250 m)
+            # or a true sustained mainline lane drop (>=250 m or pre-widening lanes > chosen_lanes).
+            f_idx = fk.fork_route_node_idx
+            widened_len = 0.0
+            pre_lanes = fk.in_lanes
+            found_narrower = False
+            if f_idx is not None and f_idx > 0:
+                back_start = max(0, f_idx - 14)
+                back_nodes = route_nodes[back_start : f_idx + 1]
+                acc_back = 0.0
+                for bi in range(len(back_nodes) - 1, 0, -1):
+                    u_prev = back_nodes[bi - 1].node_uid
+                    u_cur = back_nodes[bi].node_uid
+                    xy_p = self.get_node_xy(u_prev)
+                    xy_c = self.get_node_xy(u_cur)
+                    if xy_p is None or xy_c is None:
+                        continue
+                    seg_len, _ = self._segment_arc_length(u_prev, xy_p[0], xy_p[1], u_cur, xy_c[0], xy_c[1])
+                    rd_b = self.get_directional_road_attrs(u_prev, u_cur)
+                    acc_back += seg_len
+                    if rd_b is not None and rd_b[0] >= RoadClass.EXPRESSWAY and rd_b[1] > 0:
+                        rl = rd_b[1]
+                        if rl >= fk.in_lanes:
+                            widened_len = acc_back
+                        else:
+                            pre_lanes = rl
+                            found_narrower = True
+                            break
+                    if acc_back >= 350.0:
+                        break
+            # Mainline is continuous (no lane change needed) when a short auxiliary exit lane (<250m)
+            # widened from `pre_lanes <= chosen_lanes` and all original mainline lanes continue straight!
+            if found_narrower and pre_lanes <= fk.chosen_lanes and widened_len < 250.0:
+                return (True, "", pre_lanes, round(widened_len, 1))
+            # True lane drop or sustained >=250m exit-only cruising lane -> advise keeping on mainline side!
+            if fk.side == HighwayExitSide.RIGHT.value:
+                return (False, HighwayExitSide.LEFT.value, pre_lanes, round(widened_len, 1))
+            if fk.side == HighwayExitSide.LEFT.value:
+                return (False, HighwayExitSide.RIGHT.value, pre_lanes, round(widened_len, 1))
+            # Insufficient side evidence -> stay neutral straight!
+            return (True, "", pre_lanes, round(widened_len, 1))
+
+        enriched: list[HighwayForkProjection] = []
+        for idx_f, fk in enumerate(raw_forks):
+            if fk.kind in (HighwayExitKind.HIGHWAY_EXIT.value, HighwayExitKind.HIGHWAY_SPLIT.value):
+                same_side_passed = 0
+                same_side_services = 0
+                ambig_inter = 0
+                for prev_fk in raw_forks[:idx_f]:
+                    if prev_fk.world_distance_m < 25.0:
+                        continue
+                    if prev_fk.kind == HighwayExitKind.STRAIGHT_PASS.value:
+                        if prev_fk.side == HighwayExitSide.UNKNOWN.value:
+                            ambig_inter += 1
+                        elif prev_fk.side == fk.side:
+                            if prev_fk.reason == "passed_service_turnout":
+                                same_side_services += 1
+                            elif prev_fk.reason in ("passed_highway_exit", "higher_road_class_mainline"):
+                                same_side_passed += 1
+                enriched.append(
+                    HighwayForkProjection(
+                        **{
+                            **fk.__dict__,
+                            "intermediate_same_side_exits": same_side_passed,
+                            "intermediate_same_side_services": same_side_services,
+                            "ambiguous_intermediate_count": ambig_inter,
+                        }
+                    )
+                )
+            elif fk.kind == HighwayExitKind.STRAIGHT_PASS.value:
+                cont, kside, up_l, w_len = _assess_mainline_continuity(fk)
+                enriched.append(
+                    HighwayForkProjection(
+                        **{
+                            **fk.__dict__,
+                            "mainline_lanes_continuous": cont,
+                            "keep_side": kside,
+                            "upstream_mainline_lanes": up_l,
+                            "widened_approach_len_m": w_len,
+                        }
+                    )
+                )
+            else:
+                enriched.append(fk)
+
+        return HighwayExitProjectionDiagnostics(
+            forks=enriched,
+            matched_segment_index=best_abs_idx,
+            lateral_error_m=round(best_lat, 2),
+            heading_error_deg=round(best_ang, 1),
+            route_node_hit_ratio=round(hit_ratio, 3),
+            discard_reason="" if enriched else "no_highway_forks_ahead",
+            on_route=True,
+            current_road_class=cur_road_cls,
+            current_road_lanes=cur_road_lanes,
+            current_one_way=cur_one_way,
+        )

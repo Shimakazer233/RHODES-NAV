@@ -31,7 +31,7 @@ from .engine import CoreEngine
 from .map_builder import MapBuildStatus
 from .models import ChannelStatus, EngineFrame, TrafficLightState
 from .setup_wizard import FirstRunWizardDialog
-from .voice_pack import BUILTIN_PACK_ID, CLIP_SCRIPTS_ZH, VoicePackManager
+from .voice_pack import BUILTIN_PACK_ID, CLIP_SCRIPTS_ZH, HIGHWAY_CLIP_KEYS, VoicePackManager
 
 
 logger = logging.getLogger(__name__)
@@ -459,6 +459,8 @@ class VoiceAndMapSettingsDialog:
                 res = self.engine.test_voice("hold_speed", pack_id=pid)
             elif key.startswith("greenwave_") and key[10:].isdigit():
                 res = self.engine.test_voice("greenwave_speed", kmh=int(key[10:]), pack_id=pid)
+            elif key in HIGHWAY_CLIP_KEYS:
+                res = self.engine.test_voice(key, pack_id=pid)
             else:
                 messagebox.showinfo("未找到音频", f"当前包中尚未导入 {key}", parent=self.win)
                 return
@@ -603,8 +605,8 @@ class GreenLightWindow:
         self.root = tk.Tk()
         self.root.title(f"RHODES NAV v{__version__} // 设置与开发模式")
         self.root.configure(bg=BG_MAIN)
-        self.root.geometry("630x460")
-        self.root.minsize(580, 425)
+        self.root.geometry("630x568")
+        self.root.minsize(580, 530)
         self.root.attributes("-topmost", bool(self.cfg.always_on_top))
 
         self._voice_var = tk.BooleanVar(value=self.cfg.voice_enabled)
@@ -613,6 +615,19 @@ class GreenLightWindow:
         self._preview_var = tk.BooleanVar(value=self.cfg.preview_enabled)
         self._topmost_var = tk.BooleanVar(value=self.cfg.always_on_top)
         self._lead_var = tk.DoubleVar(value=self.cfg.lead_time_sec)
+
+        # Highway exit & interchange settings vars (independent module)
+        self._hw_enabled_var = tk.BooleanVar(value=self.cfg.highway_exit_enabled)
+        self._hw_voice_var = tk.BooleanVar(value=self.cfg.highway_exit_voice_enabled)
+        self._hw_hud_var = tk.BooleanVar(value=self.cfg.highway_hud_enabled)
+        self._hw_straight_hud_var = tk.BooleanVar(value=self.cfg.highway_straight_hud_enabled)
+        self._hw_straight_voice_var = tk.BooleanVar(value=self.cfg.highway_straight_voice_enabled)
+        self._hw_hud_dist_var = tk.IntVar(value=int(round(self.cfg.highway_hud_show_distance_m)))
+        self._hw_mode_var = tk.StringVar(
+            value="动态提前" if self.cfg.highway_exit_lead_mode == "dynamic" else "固定距离"
+        )
+        self._hw_lead_sec_var = tk.IntVar(value=int(round(self.cfg.highway_exit_lead_sec)))
+        self._hw_fixed_dist_var = tk.IntVar(value=int(round(self.cfg.highway_exit_fixed_distance_m)))
 
         # Driving HUD overlay vars
         self._hud_dist_var = tk.IntVar(value=int(round(self.cfg.hud_show_distance_m)))
@@ -1084,6 +1099,152 @@ class GreenLightWindow:
             **hud_cb_style,
         ).pack(side=tk.RIGHT)
 
+        # Independent Highway Exit & Interchange control card (Rhodes Island Blue style)
+        hw_box = tk.Frame(
+            self.root,
+            bg=BG_CARD,
+            highlightbackground=BORDER_MUTED,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        hw_box.pack(fill=tk.X, padx=12, pady=(4, 2))
+
+        hw_r1 = tk.Frame(hw_box, bg=BG_CARD)
+        hw_r1.pack(fill=tk.X)
+        tk.Label(
+            hw_r1,
+            text="高速出口与分流提醒",
+            bg=BG_CARD,
+            fg=FG_ACCENT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Checkbutton(
+            hw_r1,
+            text="启用模块",
+            variable=self._hw_enabled_var,
+            command=self._on_hw_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT, padx=(8, 4))
+        tk.Checkbutton(
+            hw_r1,
+            text="高速语音",
+            variable=self._hw_voice_var,
+            command=self._on_hw_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT, padx=2)
+        self._hw_summary_lbl = tk.Label(
+            hw_r1,
+            text="待命",
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self._hw_summary_lbl.pack(side=tk.RIGHT)
+
+        hw_r2 = tk.Frame(hw_box, bg=BG_CARD)
+        hw_r2.pack(fill=tk.X, pady=(4, 0))
+        tk.Label(hw_r2, text="提前模式:", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        hw_mode_cb = ttk.Combobox(
+            hw_r2,
+            textvariable=self._hw_mode_var,
+            state="readonly",
+            width=8,
+            values=("动态提前", "固定距离"),
+        )
+        hw_mode_cb.pack(side=tk.LEFT, padx=(3, 8))
+        hw_mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_hw_setting_change())
+
+        tk.Label(hw_r2, text="动态提前(秒):", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(
+            side=tk.LEFT
+        )
+        tk.Spinbox(
+            hw_r2,
+            from_=5,
+            to=60,
+            increment=1,
+            width=4,
+            textvariable=self._hw_lead_sec_var,
+            command=self._on_hw_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        tk.Label(hw_r2, text="固定距离(米):", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(
+            side=tk.LEFT
+        )
+        tk.Spinbox(
+            hw_r2,
+            from_=200,
+            to=1000,
+            increment=50,
+            width=5,
+            textvariable=self._hw_fixed_dist_var,
+            command=self._on_hw_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        tk.Button(
+            hw_r2,
+            text="试听高速右出",
+            command=self._on_test_hw_audio,
+            bg="#173A54",
+            fg=FG_PRIMARY,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=6,
+            pady=1,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.RIGHT)
+
+        hw_r3 = tk.Frame(hw_box, bg=BG_CARD)
+        hw_r3.pack(fill=tk.X, pady=(4, 0))
+        tk.Checkbutton(
+            hw_r3,
+            text="高速HUD",
+            variable=self._hw_hud_var,
+            command=self._on_hw_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT)
+        tk.Checkbutton(
+            hw_r3,
+            text="主路直行图标",
+            variable=self._hw_straight_hud_var,
+            command=self._on_hw_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT, padx=(6, 2))
+        tk.Checkbutton(
+            hw_r3,
+            text="主路直行语音",
+            variable=self._hw_straight_voice_var,
+            command=self._on_hw_setting_change,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT, padx=(4, 8))
+        tk.Label(hw_r3, text="HUD提前(米):", bg=BG_CARD, fg=FG_SECONDARY, font=("Microsoft YaHei UI", 8)).pack(
+            side=tk.LEFT
+        )
+        tk.Spinbox(
+            hw_r3,
+            from_=300,
+            to=1800,
+            increment=50,
+            width=5,
+            textvariable=self._hw_hud_dist_var,
+            command=self._on_hw_setting_change,
+            bg=BG_MAIN,
+            fg=FG_PRIMARY,
+            buttonbackground=BORDER_MUTED,
+            relief=tk.FLAT,
+            font=("Consolas", 8),
+        ).pack(side=tk.LEFT, padx=(2, 0))
+
         # Footer info line
         self._footer_lbl = tk.Label(
             self.root,
@@ -1101,7 +1262,7 @@ class GreenLightWindow:
         self._diag_frame = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=6)
         self._diag_text = tk.Text(
             self._diag_frame,
-            height=11,
+            height=15,
             bg="#09101B",
             fg="#B7D7F5",
             font=("Consolas", 8),
@@ -1298,6 +1459,41 @@ class GreenLightWindow:
         except ValueError:
             pass
 
+    def _on_hw_setting_change(self) -> None:
+        try:
+            mode = "dynamic" if self._hw_mode_var.get() == "动态提前" else "fixed"
+            lead_sec = max(5.0, min(60.0, float(self._hw_lead_sec_var.get())))
+            fixed_m = max(200.0, min(1000.0, float(self._hw_fixed_dist_var.get())))
+            hud_dist_m = max(300.0, min(1800.0, float(self._hw_hud_dist_var.get())))
+            self.engine.update_settings(
+                highway_exit_enabled=bool(self._hw_enabled_var.get()),
+                highway_exit_voice_enabled=bool(self._hw_voice_var.get()),
+                highway_hud_enabled=bool(self._hw_hud_var.get()),
+                highway_hud_show_distance_m=hud_dist_m,
+                highway_straight_hud_enabled=bool(self._hw_straight_hud_var.get()),
+                highway_straight_voice_enabled=bool(self._hw_straight_voice_var.get()),
+                highway_exit_lead_mode=mode,
+                highway_exit_lead_sec=lead_sec,
+                highway_exit_fixed_distance_m=fixed_m,
+            )
+            self.cfg.save()
+            self._set_footer(
+                f"高速导航设置已保存: {'开启' if self.cfg.highway_exit_enabled else '关闭'} | "
+                f"{'动态 ' + str(int(lead_sec)) + 's+40m' if mode == 'dynamic' else '固定 ' + str(int(fixed_m)) + 'm'} | "
+                f"HUD {int(hud_dist_m)}m"
+            )
+        except (ValueError, tk.TclError):
+            pass
+
+    def _on_test_hw_audio(self) -> None:
+        res = self.engine.test_voice("highway_exit_right")
+        if res.played:
+            self._set_footer(
+                f"高速试听完成: {res.clip_label} | 调度延迟 {res.dispatch_latency_ms} ms | 时长 {res.duration_ms} ms"
+            )
+        else:
+            self._set_footer(f"高速试听失败: {res.reason}")
+
     def _on_test_audio(self) -> None:
         res = self.engine.test_voice("ready")
         if res.played:
@@ -1311,10 +1507,10 @@ class GreenLightWindow:
         self._diag_open = not self._diag_open
         if self._diag_open:
             self._diag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
-            self.root.geometry("610x640")
+            self.root.geometry("630x795")
         else:
             self._diag_frame.pack_forget()
-            self.root.geometry("610x455")
+            self.root.geometry("630x568")
 
     def _poll_global_hotkeys(self) -> None:
         # Ctrl+Alt+L: Toggle HUD drag unlock / click-through lock
@@ -1424,8 +1620,44 @@ class GreenLightWindow:
             hint = "停车中 · 优先红灯提前播报" if gw.reject_reason == "stopped_or_low_speed" else f"无可用建议 ({gw.reject_reason or '-'})"
             self._gw_text.config(text=hint, fg=FG_SECONDARY)
 
+        # Highway exit compact status summary
+        hw = fr.highway_exit
+        if not self.cfg.highway_exit_enabled:
+            self._hw_summary_lbl.config(text="模块已关闭", fg=COLOR_MUTED)
+        elif hw.active or hw.hud_visible:
+            side_zh = "右侧" if hw.side == "right" else ("左侧" if hw.side == "left" else "未知")
+            kind_zh = {
+                "highway_exit": "驶离高速",
+                "highway_split": "高速分流",
+                "straight_pass": hw.hud_title or "直行",
+            }.get(hw.kind, hw.kind)
+            w_str = f"{int(round(hw.world_distance_m))}m" if hw.world_distance_m is not None else "-"
+            t_str = f"{int(round(hw.trigger_distance_m))}m" if hw.trigger_distance_m is not None else "-"
+            nxt_s = f" -> 随后{hw.next_hud_title}{int(round(hw.next_world_distance_m))}m" if (hw.next_hud_visible and hw.next_world_distance_m is not None) else ""
+            self._hw_summary_lbl.config(
+                text=f"{kind_zh}({side_zh}) 剩{w_str}/阈{t_str}{nxt_s}",
+                fg=COLOR_AMBER if hw.should_speak else FG_ACCENT,
+            )
+        else:
+            self._hw_summary_lbl.config(
+                text=f"{hw.current_road_label or '-'} | {hw.reject_reason or '待命'}",
+                fg=FG_SECONDARY,
+            )
+
         # Diagnostics drawer
         if self._diag_open:
+            hw_side_zh = {"right": "右侧", "left": "左侧"}.get(hw.side, hw.side or "-")
+            hw_kind_zh = {
+                "highway_exit": "高速出口",
+                "highway_split": "高速分流",
+                "service_area": "服务区",
+                "straight_pass": "直行经过",
+                "none": "无",
+            }.get(hw.kind, hw.kind)
+            hw_road_info = hw.current_road_label or "-"
+            if hw.road_class_inference_reason:
+                hw_road_info += f" (原始C{hw.raw_in_road_class}->推断C{hw.inferred_in_road_class}:{hw.road_class_inference_reason})"
+            hw_lane_note = f" 推荐保持{hw.recommended_lane_count}车道" if hw.recommended_lane_count >= 2 else ""
             lines = [
                 f"帧 #{fr.frame_seq} | 遥测={tel.status.value}({tel.reason}) | 灯={sems.status.value}({len(sems.items)}) | 路线={fr.route.status.value}({len(fr.route.nodes)}节点)",
                 f"地图索引={fr.preview.map_index_version} | 路线模式={fr.preview.route_mode} | 命中率={fr.preview.route_node_hit_ratio} | 丢弃={fr.preview.discard_reason or '-'}",
@@ -1433,6 +1665,11 @@ class GreenLightWindow:
                 f"计时={fr.timing.transition_mode if fr.timing else 'none'} | 信任(统一)={trusted_now} | 周期={fr.timing.cycle_verified_count if fr.timing else 0} | 来源={fr.preview.current.timing_snapshot.timing_source if fr.preview.current.timing_snapshot else '-'}({fr.preview.current.bound_semaphore_profile or '-'}) | ETA={fr.timing.eta_to_green_sec if fr.timing else None}",
                 f"绿波: active={gw.active} | scope={gw.scope} | text={gw.display_text or '-'} | basis={gw.basis_text or '-'} | reject={gw.reject_reason or '-'}",
                 f"状态机: {dec.state_name} | tag={dec.event_tag} | reason={dec.reason}",
+                "--- 高速导航诊断 ---",
+                f"当前道路={hw_road_info} | 类别={hw_kind_zh}({hw.classify_reason or '-'}) | 方向={hw_side_zh}({hw.side_basis or '-'}){hw_lane_note}",
+                f"HUD={hw.hud_action}({hw.hud_title or '-'}) vis={hw.hud_visible} | 主路连续={hw.mainline_lanes_continuous} keep={hw.keep_side or '-'} | 随后={hw.next_hud_action}({hw.next_world_distance_m}m) coupled={hw.coupled_consecutive}",
+                f"剩余世界距离={hw.world_distance_m if hw.world_distance_m is not None else '-'}m (GPS={hw.gps_distance_m if hw.gps_distance_m is not None else '-'}m) | 触发阈值={hw.trigger_distance_m if hw.trigger_distance_m is not None else '-'}m | 中间出口={hw.intermediate_same_side_exits}/服务区={hw.intermediate_same_side_services}",
+                f"状态: active={hw.active} | stable={hw.stable_elapsed_sec}s | 抑制/拒绝={hw.reject_reason or '-'} | 延后={hw.deferred_reason or '-'} | 目标={hw.exit_key or '-'}",
                 "--- 最近候选灯 (Top 4) ---",
             ]
             for c in fr.match.candidates[:4]:

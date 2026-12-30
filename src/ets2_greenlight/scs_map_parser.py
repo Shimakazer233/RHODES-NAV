@@ -11,6 +11,7 @@ Extracts only topology needed for route matching and traffic light association:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import IntEnum, IntFlag
 import math
 import re
 import struct
@@ -23,6 +24,31 @@ _TOKEN_CHARSET = (
 
 # TrafficSemaphoreType values that represent actual traffic lights (not barriers/gates)
 TRAFFIC_LIGHT_SEMAPHORE_TYPES = frozenset({0, 2, 3, 4, 7, 9})
+
+
+class RoadClass(IntEnum):
+    NON_DRIVABLE = 0
+    SLOW_OR_INVIS = 1
+    LOCAL = 2
+    EXPRESSWAY = 3
+    MOTORWAY = 4
+
+
+class RoadAttrFlags(IntFlag):
+    NONE = 0
+    RIGHT_LOW_DENSITY = 1 << 0
+    LEFT_LOW_DENSITY = 1 << 1
+    ONE_WAY = 1 << 2
+    EXIT_TEMPLATE_HINT = 1 << 3
+
+
+class PrefabKindFlags(IntFlag):
+    NONE = 0
+    SERVICE_OR_GAS = 1 << 0
+    TOLL = 1 << 1
+    ROUNDABOUT = 1 << 2
+    FORK_OR_EXIT = 1 << 3
+    CROSS_OR_JUNCTION = 1 << 4
 
 
 def decode_token64(val: int) -> str:
@@ -75,6 +101,24 @@ class ParsedRoad:
     length_m: float
     road_look: str
     flags: int
+    right_lanes_variant: str = ""
+    left_lanes_variant: str = ""
+    right_template_variant: str = ""
+    left_template_variant: str = ""
+    flags1: int = 0
+    flags2: int = 0
+
+
+@dataclass(frozen=True)
+class ParsedRoadLook:
+    token: str
+    name: str
+    lanes_left_count: int
+    lanes_right_count: int
+    left_class: int
+    right_class: int
+    left_low_density: bool = False
+    right_low_density: bool = False
 
 
 @dataclass(frozen=True)
@@ -230,11 +274,6 @@ def _parse_item(
         r.pos += 8 + 8 + 8 + 8 + 4 + 4 + 4
         r.skip_f32_array()
     elif itype == 3:  # Road
-        # flags1(1) + dlcGuard(1) + flags2(2) + roadLook(8)
-        road_look_raw = struct.unpack_from("<Q", r.buf, r.pos + 4)[0]
-        # Fixed fields before startNodeUid:
-        # 4 + 13*8 (tokens) + 2*4 (profile coefs) + 3*(8+2+8+2=20) + 2*4 (heights) = 4 + 104 + 8 + 60 + 8 = 184
-        # Let's verify exact byte count from sector-parser.ts:
         # flags1(1)+dlcGuard(1)+flags2(2) = 4
         # roadLook(8), rightLanesVariant(8), leftLanesVariant(8), rightTemplateVariant(8), leftTemplateVariant(8) = 40
         # rightEdgeRight(8), rightEdgeLeft(8), leftEdgeRight(8), leftEdgeLeft(8) = 32
@@ -243,6 +282,11 @@ def _parse_item(
         # railings: 3 * (8+2+8+2) = 60
         # rightRoadHeight(4), leftRoadHeight(4) = 8
         # Total before startNodeUid = 4 + 40 + 32 + 24 + 24 + 60 + 8 = 192 bytes!
+        flags1 = r.buf[r.pos]
+        flags2 = struct.unpack_from("<H", r.buf, r.pos + 2)[0]
+        road_look_raw, r_lanes_var_raw, l_lanes_var_raw, r_tmpl_var_raw, l_tmpl_var_raw = struct.unpack_from(
+            "<5Q", r.buf, r.pos + 4
+        )
         start_uid, end_uid, length_m = struct.unpack_from("<QQf", r.buf, r.pos + 192)
         r.pos += 192 + 20
         roads_out.append(
@@ -253,6 +297,12 @@ def _parse_item(
                 length_m=float(length_m),
                 road_look=decode_token64(road_look_raw),
                 flags=flags,
+                right_lanes_variant=decode_token64(r_lanes_var_raw),
+                left_lanes_variant=decode_token64(l_lanes_var_raw),
+                right_template_variant=decode_token64(r_tmpl_var_raw),
+                left_template_variant=decode_token64(l_tmpl_var_raw),
+                flags1=flags1,
+                flags2=flags2,
             )
         )
     elif itype == 4:  # Prefab
@@ -561,6 +611,110 @@ class ParsedPpd:
                             queue.append((nxt, new_len, new_sems))
         return result
 
+    def arm_topology(self, entry_exit: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Compute PPD-local branching geometry (independent of world road curvature) per entry node.
+
+        Returns compact dict keyed by str(entry_idx) for entries with >= 2 reachable exits:
+          {
+            "<entry_idx>": {
+              "in_lanes": int,
+              "exits": {
+                "<exit_idx>": {
+                  "out_lanes": int,
+                  "chord_ang": float,   # +right, -left in deg relative to entry forward in PPD local XZ
+                  "tan_ang": float,     # outward exit tangent angle (+right, -left) in PPD local XZ
+                  "len": float,
+                }
+              }
+            }
+          }
+        """
+        ee = entry_exit if entry_exit is not None else self.entry_exit_info()
+        by_entry: dict[int, list[int]] = {}
+        for k in ee:
+            a_s, b_s = k.split("->")
+            by_entry.setdefault(int(a_s), []).append(int(b_s))
+
+        curve_to_exit: dict[int, int] = {}
+        for ni, nd in enumerate(self.nodes):
+            for c_idx in nd.output_lanes:
+                if c_idx >= 0:
+                    curve_to_exit[c_idx] = ni
+
+        out: dict[str, Any] = {}
+        for e_idx, exits in by_entry.items():
+            if len(exits) < 2 or e_idx >= len(self.nodes):
+                continue
+            en = self.nodes[e_idx]
+            fx, fz = en.rot[0], en.rot[2]
+            fl = math.hypot(fx, fz)
+            if fl < 1e-5:
+                continue
+            fx, fz = fx / fl, fz / fl
+            # ETS2 right-hand Y-up XZ right vector of (fx, fz) is (-fz, fx)
+            rx, rz = -fz, fx
+
+            # Trace which input lanes of `en` can reach each exit node, recording their PPD-local lateral offset!
+            # This gives the TRUE physical ramp departure side (left vs right) even on monolithic cloverleaf/diamond
+            # interchanges where the exit node itself sits at +-90 deg on an overpass!
+            exit_in_lats: dict[int, list[float]] = {}
+            for start_c in en.input_lanes:
+                if start_c < 0 or start_c >= len(self.nav_curves):
+                    continue
+                c0 = self.nav_curves[start_c]
+                lat0 = (c0.start_pos[0] - en.pos[0]) * rx + (c0.start_pos[2] - en.pos[2]) * rz
+                queue = [start_c]
+                visited: set[int] = set()
+                reached_here: set[int] = set()
+                while queue:
+                    cid = queue.pop(0)
+                    if cid < 0 or cid >= len(self.nav_curves) or cid in visited:
+                        continue
+                    visited.add(cid)
+                    if cid in curve_to_exit:
+                        reached_here.add(curve_to_exit[cid])
+                    for nxt in self.nav_curves[cid].next_lines:
+                        if nxt >= 0 and nxt not in visited:
+                            queue.append(nxt)
+                for ex_i in reached_here:
+                    exit_in_lats.setdefault(ex_i, []).append(lat0)
+
+            ex_map: dict[str, Any] = {}
+            for o_idx in sorted(set(exits)):
+                if o_idx >= len(self.nodes):
+                    continue
+                on = self.nodes[o_idx]
+                dx, dz = on.pos[0] - en.pos[0], on.pos[2] - en.pos[2]
+                chord_len = math.hypot(dx, dz)
+                if chord_len >= 1e-3:
+                    chord_ang = math.degrees(math.atan2(dx * rx + dz * rz, dx * fx + dz * fz))
+                else:
+                    chord_ang = 0.0
+                # ControlNode rot points inward at exit nodes -> outward travel tangent is (-rot_x, -rot_z)
+                ox, oz = -on.rot[0], -on.rot[2]
+                ol = math.hypot(ox, oz)
+                if ol >= 1e-5:
+                    tan_ang = math.degrees(math.atan2(ox * rx + oz * rz, ox * fx + oz * fz))
+                else:
+                    tan_ang = chord_ang
+                ee_item = ee.get(f"{e_idx}->{o_idx}", {})
+                lats = exit_in_lats.get(o_idx, [])
+                lane_lat = round(sum(lats) / len(lats), 2) if lats else None
+                ex_map[str(o_idx)] = {
+                    "out_lanes": len(on.output_lanes),
+                    "in_reach": len(lats),
+                    "lane_lat": lane_lat,
+                    "chord_ang": round(chord_ang, 1),
+                    "tan_ang": round(tan_ang, 1),
+                    "len": round(float(ee_item.get("curve_len_m", chord_len)), 1),
+                }
+            if len(ex_map) >= 2:
+                out[str(e_idx)] = {
+                    "in_lanes": len(en.input_lanes),
+                    "exits": ex_map,
+                }
+        return out
+
 
 def parse_ppd(raw: bytes) -> ParsedPpd:
     """Parse an ETS2 v25 `.ppd` prefab descriptor binary."""
@@ -661,6 +815,98 @@ _SEM_INTERVAL_RE = re.compile(
     re.IGNORECASE,
 )
 _COUNTRY_ID_RE = re.compile(r"country_id\s*:\s*(\d+)", re.IGNORECASE)
+_ROAD_LOOK_BLOCK_RE = re.compile(
+    r"road_look\s*:\s*road\.([0-9a-zA-Z_]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_ROAD_LOOK_NAME_RE = re.compile(r'name\s*:\s*"([^"]*)"', re.IGNORECASE)
+_LANES_LEFT_RE = re.compile(r"lanes_left\[\]\s*:\s*([0-9a-zA-Z_.]+)", re.IGNORECASE)
+_LANES_RIGHT_RE = re.compile(r"lanes_right\[\]\s*:\s*([0-9a-zA-Z_.]+)", re.IGNORECASE)
+
+
+def classify_traffic_lane_type(lane_type: str) -> int:
+    """Map an SCS `traffic_lane.*` string to a `RoadClass` integer."""
+    low = (lane_type or "").lower()
+    if not low or "no_vehicles" in low or ".rail." in low:
+        return int(RoadClass.NON_DRIVABLE)
+    if "motorway" in low:
+        return int(RoadClass.MOTORWAY)
+    if "expressway" in low:
+        return int(RoadClass.EXPRESSWAY)
+    if "slow_road" in low or "dirt" in low:
+        return int(RoadClass.SLOW_OR_INVIS)
+    if "local" in low:
+        return int(RoadClass.LOCAL)
+    return int(RoadClass.LOCAL)
+
+
+def resolve_effective_road_class(base_class: int, lanes_variant: str) -> int:
+    """Apply `.base` per-road `rightLanesVariant`/`leftLanesVariant` override onto `road_look` base class."""
+    lv = (lanes_variant or "").lower()
+    if not lv:
+        return base_class
+    if "motorway" in lv:
+        return int(RoadClass.MOTORWAY)
+    if "expressway" in lv:
+        return int(RoadClass.EXPRESSWAY)
+    if "local" in lv:
+        return int(RoadClass.LOCAL)
+    if "slow" in lv or "dirt" in lv:
+        return int(RoadClass.SLOW_OR_INVIS)
+    if "no_veh" in lv:
+        return int(RoadClass.NON_DRIVABLE)
+    return base_class
+
+
+def parse_road_looks_sii(text: str) -> dict[str, ParsedRoadLook]:
+    """Parse `def/world/road_look*.sii` into `{look_token: ParsedRoadLook}`."""
+    out: dict[str, ParsedRoadLook] = {}
+    for m in _ROAD_LOOK_BLOCK_RE.finditer(text):
+        tok = m.group(1).lower()
+        body = m.group(2)
+        nm_m = _ROAD_LOOK_NAME_RE.search(body)
+        name = nm_m.group(1) if nm_m else ""
+        ll = _LANES_LEFT_RE.findall(body)
+        lr = _LANES_RIGHT_RE.findall(body)
+
+        l_classes = [classify_traffic_lane_type(x) for x in ll]
+        r_classes = [classify_traffic_lane_type(x) for x in lr]
+        # Count drivable road lanes (excluding trams/rails/no_vehicles)
+        l_drivable = sum(1 for c in l_classes if c > RoadClass.NON_DRIVABLE)
+        r_drivable = sum(1 for c in r_classes if c > RoadClass.NON_DRIVABLE)
+        l_cls = max(l_classes) if l_classes else int(RoadClass.NON_DRIVABLE)
+        r_cls = max(r_classes) if r_classes else int(RoadClass.NON_DRIVABLE)
+        l_low = any("low_density" in x.lower() for x in ll)
+        r_low = any("low_density" in x.lower() for x in lr)
+
+        out[tok] = ParsedRoadLook(
+            token=tok,
+            name=name,
+            lanes_left_count=l_drivable,
+            lanes_right_count=r_drivable,
+            left_class=l_cls,
+            right_class=r_cls,
+            left_low_density=l_low,
+            right_low_density=r_low,
+        )
+    return out
+
+
+def classify_prefab_kind_flags(ppd_path: str) -> int:
+    """Derive `PrefabKindFlags` bitmask from a prefab's `.ppd` descriptor path."""
+    low = (ppd_path or "").lower()
+    flags = int(PrefabKindFlags.NONE)
+    if any(k in low for k in ("gas", "service", "rest", "parking", "fuel")):
+        flags |= int(PrefabKindFlags.SERVICE_OR_GAS)
+    if "toll" in low:
+        flags |= int(PrefabKindFlags.TOLL)
+    if "roundabout" in low:
+        flags |= int(PrefabKindFlags.ROUNDABOUT)
+    if any(k in low for k in ("fork", "exit", "hw", "highway", "motorway", "ramp")):
+        flags |= int(PrefabKindFlags.FORK_OR_EXIT)
+    if any(k in low for k in ("cross", "junction", "t_cross")):
+        flags |= int(PrefabKindFlags.CROSS_OR_JUNCTION)
+    return flags
 
 
 def parse_prefab_def_sii(text: str) -> dict[str, str]:

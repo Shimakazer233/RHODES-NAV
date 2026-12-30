@@ -1,13 +1,15 @@
-"""Build script for RHODES NAV v1.0.1-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.1.0-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.0.1-beta_win64/`, audits cleanliness, and zips to
-`dist/RHODES_NAV_v1.0.1-beta_win64.zip`.
+assets into `dist/RHODES_NAV_v1.1.0-beta_win64/`, audits cleanliness and 34-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.1.0-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.1.0-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -17,16 +19,23 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_NAME = "RHODES_NAV_v1.0.1-beta_win64"
+sys.path.insert(0, str(ROOT / "src"))
+
+from ets2_greenlight.voice_pack import CLIP_SCRIPTS_ZH
+
+
+RELEASE_VERSION = "v1.1.0-beta"
+RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
 RELEASE_DIR = DIST_ROOT / RELEASE_NAME
 ZIP_PATH = DIST_ROOT / f"{RELEASE_NAME}.zip"
+SHA256_PATH = DIST_ROOT / f"{RELEASE_NAME}.zip.sha256"
 SPEC_PATH = ROOT / "scripts" / "rhodes_nav.spec"
 
 
-README_PORTABLE_ZH = """================================================================
-  RHODES NAV v1.0.1-beta · 欧卡2 信号灯与绿波驾驶助手（绿色便携版）
+README_PORTABLE_ZH = f"""================================================================
+  RHODES NAV {RELEASE_VERSION} · 欧卡2 信号灯、绿波与高速导航助手（绿色便携版）
 ================================================================
 
 【适用环境】
@@ -39,17 +48,26 @@ README_PORTABLE_ZH = """========================================================
 2. 双击运行 RHODES_NAV.exe，首次启动会自动弹出中文初始化向导：
    - 第 1 步：自动识别你的欧卡2 游戏目录（如未识别可点「手动选择目录」）。
    - 第 2 步：退出欧卡2 后点「一键安装插件」（只读插件，自动备份，不影响其他插件）。
-   - 第 3 步：向导自动扫描本机游戏文件构建轻量地图索引（约 10～15 秒）。
+   - 第 3 步：向导自动扫描本机游戏文件构建轻量地图索引（约 15～20 秒）。
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
 
+【v1.1.0-beta 高速导航与可视化 HUD 说明】
+- 高速出口提前语音提醒、高速主路直行确认、高速互通立交分流提醒与连续出口主次协同。
+- 默认 HUD 提前显示距离为 1000 米（1:1 游戏世界沿路距离，区别于游戏 GPS 的 1:19 缩放里程），
+  支持自定义 300～1800 米，并采用程序绘制矢量导航箭头，与红绿灯 HUD 视觉统一、零遮挡堆叠。
+- 默认语音采用动态提前量：clamp(车速 × 28秒 + 40米, 350米, 900米)，支持自定义提前秒数（5～60秒）
+  及固定世界距离（200～1000米）。
+- 高速导航总开关、高速语音、高速 HUD、主路直行图标、主路直行语音均可独立开启或关闭；
+  关闭语音后仍可单独保留高速可视化 HUD。
+
 【旧版本升级与地图索引自动重建说明】
-- v1.0.1-beta 将本地地图索引解析版本升级至 ets2_v907_ppd25_v3（修复多方向信号灯坐标与
-  进出口绑定映射）。
-- 如从 v1.0.0-beta 覆盖升级或沿用旧版 data\\map_index_v2.sqlite，程序启动时会自动检测
-  旧索引已失效，在主界面状态栏及极简悬浮窗弹出提示，并在后台自动重建新版地图索引（约
-  10～15 秒），全程无需手动操作，也不影响你的个人配置、语音包与已安装的游戏插件。
-- 如需手动触发，也可随时在「语音与地图」中点击「重建地图索引」。
+- {RELEASE_VERSION} 将本地地图索引升级至 Schema v2.1（ets2_v907_ppd25_v4），增量写入道路等级、
+  车道数与 Prefab 分岔拓扑。
+- 如从 v1.0.1-beta / v1.0.0-beta 覆盖升级或沿用旧版 data\\map_index_v2.sqlite，程序启动时会自动
+  检测旧索引版本已更新，在主界面状态栏及极简悬浮窗弹出提示，并在后台自动重建新版地图索引（约
+  15～20 秒），全程无需手动操作，也不影响你的个人配置、自定义语音包与已安装的游戏插件。
+- 升级配置时仅自动升级旧默认参数，完整保留你主动修改过的自定义提前量或语音设置。
 
 【驾驶模式快捷键】
 - Ctrl + Alt + L ：解锁 / 锁定极简悬浮窗（解锁后可拖动移动、滚轮缩放、Shift+滚轮调透明度）
@@ -58,7 +76,7 @@ README_PORTABLE_ZH = """========================================================
 【自定义语音包】
 - 打开完整设置窗口 -> 点击「语音与地图」即可「导入语音包」或「替换这一条」
 - 支持本机离线 WAV / MP3 / 文件夹 / ZIP，绝不上传个人录音，绝不删除原文件
-- 空白语音包模板与台词清单位于本目录的 voice_pack_template\\
+- 内置 34 条默认中文语音（含 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
 
 【安全卸载与独立更新游戏插件】
 - 卸载：先退出欧卡2，在「插件与向导」窗口点击「卸载 / 还原备份」即可干净还原。
@@ -69,7 +87,7 @@ README_PORTABLE_ZH = """========================================================
 【合规、开源许可、语音来源与隐私说明】
 - 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
 - 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
-- 内置默认中文语音由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
+- 内置默认中文语音（34 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
   提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
 - 第三方组件与开源许可详见 docs\\THIRD_PARTY_LICENSES.md。
@@ -87,11 +105,19 @@ def _copy_clean_tree(src: Path, dst: Path) -> None:
 
 
 def _audit_release_dir(release_dir: Path) -> None:
-    """Hard gate ensuring ZERO local caches, logs, personal configs, or dev files leaked in."""
-    forbidden_top = ("logs", "backups", "tests", "samples", ".git", "tools", "src")
+    """Hard gate ensuring ZERO local caches, logs, personal configs/voices, or dev files leaked in."""
+    forbidden_top = ("logs", "backups", "tests", "samples", ".git", "tools", "src", "scratch")
     for name in forbidden_top:
         if (release_dir / name).exists():
             raise RuntimeError(f"Release audit failed: forbidden directory present: {name}")
+
+    # Verify data/voice_packs contains ONLY builtin_default (zero personal voice packs!)
+    vpacks_dir = release_dir / "data" / "voice_packs"
+    if not vpacks_dir.exists():
+        raise RuntimeError("Release audit failed: data/voice_packs missing")
+    pack_children = sorted(p.name for p in vpacks_dir.iterdir())
+    if pack_children != ["builtin_default"]:
+        raise RuntimeError(f"Release audit failed: unexpected entries in data/voice_packs: {pack_children}")
 
     for p in release_dir.rglob("*"):
         rel = p.relative_to(release_dir)
@@ -99,9 +125,9 @@ def _audit_release_dir(release_dir: Path) -> None:
         if rel.parts and rel.parts[0] == "_internal":
             continue
         low = p.name.lower()
-        if low.endswith(".sqlite") or low.endswith(".sqlite.tmp") or low.endswith(".jsonl"):
-            raise RuntimeError(f"Release audit failed: forbidden runtime file leaked: {rel}")
-        if low in ("verified_timings.json", "dlc_scan_cache.json"):
+        if low.endswith((".sqlite", ".sqlite.tmp", ".sqlite-wal", ".sqlite-shm", ".jsonl", ".bak", ".tmp", ".log")):
+            raise RuntimeError(f"Release audit failed: forbidden runtime/log file leaked: {rel}")
+        if low in ("verified_timings.json", "dlc_scan_cache.json", "control", "settings.json"):
             raise RuntimeError(f"Release audit failed: personal local cache leaked: {rel}")
         if "__pycache__" in rel.parts or low.endswith(".pyc"):
             raise RuntimeError(f"Release audit failed: pycache leaked: {rel}")
@@ -113,6 +139,8 @@ def _audit_release_dir(release_dir: Path) -> None:
         raise RuntimeError("Release audit failed: default_config.json must have first_run_completed=false")
     if cfg_data.get("ets2_game_dir") or cfg_data.get("ets2_docs_dir"):
         raise RuntimeError("Release audit failed: default_config.json contains hardcoded personal path")
+    if cfg_data.get("highway_exit_config_version") != 2:
+        raise RuntimeError("Release audit failed: default_config.json missing Phase 3 highway config v2")
 
     # Verify required portable assets exist
     required = [
@@ -122,8 +150,10 @@ def _audit_release_dir(release_dir: Path) -> None:
         "assets/audio/green_soon_zh.wav",
         "data/voice_packs/builtin_default/manifest.json",
         "voice_pack_template/manifest.json",
+        "voice_pack_template/台词参考_README.txt",
         "vendor/ets2la_sdk_1.62/ets2la_plugin.dll",
         "vendor/ets2la_sdk_1.62/scs-telemetry.dll",
+        "vendor/ets2la_sdk_1.62/plugin_manifest.json",
         "docs/THIRD_PARTY_LICENSES.md",
         "README_使用说明.txt",
     ]
@@ -131,11 +161,33 @@ def _audit_release_dir(release_dir: Path) -> None:
         if not (release_dir / r).exists():
             raise RuntimeError(f"Release audit failed: missing required asset {r}")
 
+    # Verify ALL 34 builtin default voice clips exist in manifest AND processed/*.wav!
+    builtin_dir = release_dir / "data" / "voice_packs" / "builtin_default"
+    manifest_data = json.loads((builtin_dir / "manifest.json").read_text(encoding="utf-8"))
+    clips_map = manifest_data.get("clips", {})
+    missing_clips = [k for k in CLIP_SCRIPTS_ZH if k not in clips_map]
+    if missing_clips:
+        raise RuntimeError(f"Release audit failed: builtin_default missing clips: {missing_clips}")
+    if len(clips_map) != len(CLIP_SCRIPTS_ZH):
+        raise RuntimeError(f"Release audit failed: expected {len(CLIP_SCRIPTS_ZH)} clips, got {len(clips_map)}")
+    for k, meta in clips_map.items():
+        rel_p = meta.get("rel_processed", "")
+        if not rel_p or not (builtin_dir / rel_p).exists():
+            raise RuntimeError(f"Release audit failed: missing processed audio for {k}: {rel_p}")
+
     # Verify fallback green_soon_zh.wav uses the HachiMic preset ready.wav (zero Windows TTS bundled)
-    ready_wav = release_dir / "data" / "voice_packs" / "builtin_default" / "processed" / "ready.wav"
+    ready_wav = builtin_dir / "processed" / "ready.wav"
     fallback_wav = release_dir / "assets" / "audio" / "green_soon_zh.wav"
     if ready_wav.read_bytes() != fallback_wav.read_bytes():
         raise RuntimeError("Release audit failed: fallback green_soon_zh.wav does not match HachiMic ready.wav")
+
+
+def _compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
 
 
 def main() -> int:
@@ -166,17 +218,15 @@ def main() -> int:
         return res.returncode
 
     # 2. Populate clean portable runtime files beside RHODES_NAV.exe
-    # Clean default config from config.example.json
     (RELEASE_DIR / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "config" / "config.example.json", RELEASE_DIR / "config" / "default_config.json")
 
-    # Builtin default voice pack (HachiMic official preset AI-synthesized voice; ONLY builtin_default)
+    # Builtin default voice pack (34 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
     builtin_dst = RELEASE_DIR / "data" / "voice_packs" / "builtin_default"
     _copy_clean_tree(
         ROOT / "data" / "voice_packs" / "builtin_default",
         builtin_dst,
     )
-    # Normalize packaged builtin_default manifest metadata accurately (HachiMic AI-synthesized voice)
     manifest_p = builtin_dst / "manifest.json"
     if manifest_p.exists():
         mdata = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -189,7 +239,7 @@ def main() -> int:
                 clip_meta["custom"] = False
         manifest_p.write_text(json.dumps(mdata, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Use HachiMic preset ready.wav as legacy fallback green_soon_zh.wav (replaces Windows TTS completely)
+    # Use HachiMic preset ready.wav as legacy fallback green_soon_zh.wav (zero Windows TTS bundled)
     (RELEASE_DIR / "assets" / "audio").mkdir(parents=True, exist_ok=True)
     hachi_ready = builtin_dst / "processed" / "ready.wav"
     if not hachi_ready.exists():
@@ -212,11 +262,11 @@ def main() -> int:
     shutil.copy2(ROOT / "docs" / "THIRD_PARTY_LICENSES.md", RELEASE_DIR / "docs" / "THIRD_PARTY_LICENSES.md")
     (RELEASE_DIR / "README_使用说明.txt").write_text(README_PORTABLE_ZH, encoding="utf-8")
 
-    # 3. Audit cleanliness before zipping
+    # 3. Audit cleanliness & 34-clip completeness before zipping
     _audit_release_dir(RELEASE_DIR)
-    print("发布目录合规与洁净检查: 通过")
+    print(f"发布目录合规、洁净与 {len(CLIP_SCRIPTS_ZH)} 条语音完整性检查: 通过")
 
-    # 4. Create distributable ZIP
+    # 4. Create distributable ZIP & SHA-256 checksum file
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()
     file_count = 0
@@ -227,9 +277,13 @@ def main() -> int:
                 zf.write(p, arcname=arc.as_posix())
                 file_count += 1
 
+    sha256_hex = _compute_sha256(ZIP_PATH)
+    SHA256_PATH.write_text(f"{sha256_hex}  {ZIP_PATH.name}\n", encoding="utf-8")
+
     zip_mb = ZIP_PATH.stat().st_size / (1024 * 1024)
     dir_mb = sum(p.stat().st_size for p in RELEASE_DIR.rglob("*") if p.is_file()) / (1024 * 1024)
     print(f"打包完成: {ZIP_PATH}")
+    print(f"SHA-256 : {sha256_hex} -> {SHA256_PATH}")
     print(f"文件数: {file_count} | 解压后大小: {dir_mb:.2f} MB | ZIP 压缩包大小: {zip_mb:.2f} MB")
     return 0
 

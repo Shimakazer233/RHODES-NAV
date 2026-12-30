@@ -22,12 +22,15 @@ import uuid
 
 from .audio import (
     PRIORITY_GREENWAVE,
+    PRIORITY_NAV_EXIT,
     PRIORITY_STOP,
     AudioPlaybackResult,
     VoiceAnnouncer,
 )
 from .config import AppConfig
 from .green_wave import GreenWaveController
+from .highway_exit import HighwayExitController
+from .highway_exit_logger import HighwayExitDiagLogger
 from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment
 from .map_index import MapIndex
 from .matcher import LaneTrafficLightMatcher
@@ -116,6 +119,7 @@ class CoreEngine:
         self.state_machine = AnnouncementStateMachine(self.cfg, session_id=self.session_id)
         self.preview = IntersectionPreviewEngine(self.cfg, map_index=self.map_index)
         self.green_wave = GreenWaveController(self.cfg)
+        self.highway_exit = HighwayExitController(self.cfg, map_index=self.map_index)
 
         rec_enabled = self.cfg.recording_enabled if enable_recording is None else enable_recording
         self.recorder = SessionRecorder(
@@ -124,6 +128,14 @@ class CoreEngine:
             enabled=rec_enabled,
             max_files=self.cfg.max_session_files,
             max_total_mb=self.cfg.max_session_mb,
+        )
+        hw_diag_enabled = (self.cfg.highway_exit_diag_log_enabled and rec_enabled)
+        self.highway_exit_logger = HighwayExitDiagLogger(
+            self.cfg.resolve_path(self.cfg.highway_exit_diag_log_dir),
+            session_id=self.session_id,
+            enabled=hw_diag_enabled,
+            max_files=self.cfg.max_session_files,
+            max_total_mb=max(50, self.cfg.max_session_mb // 2),
         )
 
         self._frame_seq = 0
@@ -163,6 +175,15 @@ class CoreEngine:
         greenwave_enabled: bool | None = None,
         greenwave_voice_enabled: bool | None = None,
         greenwave_use_map_timing: bool | None = None,
+        highway_exit_enabled: bool | None = None,
+        highway_exit_voice_enabled: bool | None = None,
+        highway_hud_enabled: bool | None = None,
+        highway_hud_show_distance_m: float | None = None,
+        highway_straight_hud_enabled: bool | None = None,
+        highway_straight_voice_enabled: bool | None = None,
+        highway_exit_lead_mode: str | None = None,
+        highway_exit_lead_sec: float | None = None,
+        highway_exit_fixed_distance_m: float | None = None,
         lead_time_sec: float | None = None,
         audio_path: str | None = None,
         active_voice_pack: str | None = None,
@@ -187,6 +208,29 @@ class CoreEngine:
                     self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
             if greenwave_use_map_timing is not None:
                 self.cfg.greenwave_use_map_timing = bool(greenwave_use_map_timing)
+            if highway_exit_enabled is not None:
+                self.cfg.highway_exit_enabled = bool(highway_exit_enabled)
+                if not self.cfg.highway_exit_enabled:
+                    self.highway_exit.reset(clear_spoken=False)
+                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+            if highway_exit_voice_enabled is not None:
+                self.cfg.highway_exit_voice_enabled = bool(highway_exit_voice_enabled)
+                if not self.cfg.highway_exit_voice_enabled:
+                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+            if highway_hud_enabled is not None:
+                self.cfg.highway_hud_enabled = bool(highway_hud_enabled)
+            if highway_hud_show_distance_m is not None:
+                self.cfg.highway_hud_show_distance_m = max(300.0, min(1800.0, float(highway_hud_show_distance_m)))
+            if highway_straight_hud_enabled is not None:
+                self.cfg.highway_straight_hud_enabled = bool(highway_straight_hud_enabled)
+            if highway_straight_voice_enabled is not None:
+                self.cfg.highway_straight_voice_enabled = bool(highway_straight_voice_enabled)
+            if highway_exit_lead_mode is not None and highway_exit_lead_mode in ("dynamic", "fixed"):
+                self.cfg.highway_exit_lead_mode = highway_exit_lead_mode
+            if highway_exit_lead_sec is not None:
+                self.cfg.highway_exit_lead_sec = max(5.0, min(60.0, float(highway_exit_lead_sec)))
+            if highway_exit_fixed_distance_m is not None:
+                self.cfg.highway_exit_fixed_distance_m = max(200.0, min(1000.0, float(highway_exit_fixed_distance_m)))
             if lead_time_sec is not None:
                 self.cfg.lead_time_sec = max(1.0, min(15.0, float(lead_time_sec)))
             if audio_path is not None:
@@ -255,6 +299,7 @@ class CoreEngine:
                 self.map_index.close()
                 self.map_index = MapIndex(load_error="rebuilding_swap")
                 self.preview.set_map_index(self.map_index)
+                self.highway_exit.set_map_index(self.map_index)
 
         def _after(st: MapBuildStatus) -> None:
             if st.state == "ready":
@@ -267,6 +312,7 @@ class CoreEngine:
                     old = self.map_index
                     self.map_index = new_idx
                     self.preview.set_map_index(new_idx)
+                    self.highway_exit.set_map_index(new_idx)
                     self.green_wave.reset(clear_spoken=True)
                     old.close()
             else:
@@ -279,6 +325,7 @@ class CoreEngine:
                 with self._lock:
                     self.map_index = reopened
                     self.preview.set_map_index(reopened)
+                    self.highway_exit.set_map_index(reopened)
             if on_done is not None:
                 on_done(st)
 
@@ -339,6 +386,19 @@ class CoreEngine:
                 return False
             return True
 
+    def _can_still_play_highway_exit_now(self, expected_exit_key: str) -> bool:
+        with self._lock:
+            if not self.cfg.highway_exit_enabled or not self.cfg.highway_exit_voice_enabled:
+                return False
+            fr = self._latest_frame
+            if fr is None or not fr.telemetry.is_valid_driving_data:
+                return False
+            if fr.telemetry.is_reversing or abs(fr.telemetry.speed_kmh) < self.cfg.highway_exit_min_speed_kmh:
+                return False
+            if not fr.highway_exit.active or fr.highway_exit.exit_key != expected_exit_key:
+                return False
+            return True
+
     def step_once(self, now_mono: float | None = None) -> EngineFrame:
         ts = time.monotonic() if now_mono is None else now_mono
         with self._lock:
@@ -352,6 +412,7 @@ class CoreEngine:
             if tel.teleport_or_reload or tel.status in (ChannelStatus.OFFLINE, ChannelStatus.STALE):
                 self.timing.reset_transient_tracks()
                 self.green_wave.reset(clear_spoken=tel.teleport_or_reload)
+                self.highway_exit.reset(clear_spoken=tel.teleport_or_reload)
                 if tel.teleport_or_reload:
                     self.matcher.clear_lock()
 
@@ -397,10 +458,22 @@ class CoreEngine:
                 supports_exact_integer_voice=can_stitch,
             )
 
+            # Independent Highway Exit & Interchange advisory (zero coupling to traffic lights / green wave)
+            hw_advice = self.highway_exit.step(
+                ts,
+                tel,
+                route,
+                voice_available_fn=self.voice_manager.has_event_clip,
+            )
+            self.highway_exit_logger.observe_frame(ts, tel, route, hw_advice)
+
             if decision.cancel_pending_audio:
                 self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
-            elif gw_advice.cancel_pending_audio:
-                self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+            else:
+                if hw_advice.cancel_pending_audio:
+                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                if gw_advice.cancel_pending_audio:
+                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
 
             audio_event: dict[str, Any] | None = None
 
@@ -440,6 +513,79 @@ class CoreEngine:
                     if decision.eta_to_green_sec is not None
                     else None,
                 }
+            elif hw_advice.should_speak:
+                hw_clip = self.voice_manager.resolve_event(hw_advice.voice_event)
+                if hw_clip is not None:
+                    expected_ekey = hw_advice.exit_key
+                    expected_ev = hw_advice.voice_event
+                    decision_ts = ts
+
+                    def _on_hw_audio_start(start_mono: float, clip_lbl: str) -> None:
+                        self.highway_exit_logger.log_audio_event(
+                            "audio_start",
+                            exit_key=expected_ekey,
+                            voice_event=expected_ev,
+                            decision_mono=decision_ts,
+                            event_mono=start_mono,
+                            extra={"clip_label": clip_lbl},
+                        )
+
+                    def _on_hw_audio_done(res: AudioPlaybackResult) -> None:
+                        ev = {
+                            "event_kind": expected_ev,
+                            "exit_key": expected_ekey,
+                            "played": res.played,
+                            "preempted": res.preempted,
+                            "reason": res.reason,
+                            "clip_label": res.clip_label,
+                            "request_mono": round(res.request_mono, 4),
+                            "audio_start_mono": round(res.audio_start_mono, 4) if res.audio_start_mono else None,
+                            "dispatch_latency_ms": res.dispatch_latency_ms,
+                        }
+                        with self._lock:
+                            self._last_audio_event = ev
+                        self.recorder.write_event("audio_playback", ev)
+                        self.highway_exit_logger.log_audio_event(
+                            "audio_done",
+                            exit_key=expected_ekey,
+                            voice_event=expected_ev,
+                            decision_mono=decision_ts,
+                            event_mono=time.monotonic(),
+                            extra={
+                                "played": res.played,
+                                "preempted": res.preempted,
+                                "reason": res.reason,
+                                "clip_label": res.clip_label,
+                                "audio_start_mono": round(res.audio_start_mono, 4) if res.audio_start_mono else None,
+                                "dispatch_latency_ms": res.dispatch_latency_ms,
+                                "duration_ms": res.duration_ms,
+                            },
+                        )
+
+                    queued = self.announcer.trigger_async(
+                        request_mono=ts,
+                        clip=hw_clip,
+                        priority=PRIORITY_NAV_EXIT,
+                        recheck_fn=lambda: self._can_still_play_highway_exit_now(expected_ekey),
+                        on_start=_on_hw_audio_start,
+                        on_done=_on_hw_audio_done,
+                    )
+                    self.highway_exit_logger.log_audio_event(
+                        "queued",
+                        exit_key=expected_ekey,
+                        voice_event=expected_ev,
+                        decision_mono=decision_ts,
+                        event_mono=time.monotonic(),
+                        extra={"queued": queued, "clip_label": hw_clip.resolved_label},
+                    )
+                    audio_event = {
+                        "event_kind": expected_ev,
+                        "exit_key": expected_ekey,
+                        "clip_label": hw_clip.resolved_label,
+                        "queued": queued,
+                        "request_mono": round(ts, 4),
+                        "world_distance_m": hw_advice.world_distance_m,
+                    }
             elif gw_advice.should_speak:
                 gw_clip = self.voice_manager.resolve_event(
                     gw_advice.voice_event,
@@ -492,6 +638,7 @@ class CoreEngine:
                 preview=prev_state,
                 decision=decision,
                 green_wave=gw_advice,
+                highway_exit=hw_advice,
                 audio_event=audio_event,
             )
             self._latest_frame = frame
@@ -572,6 +719,7 @@ class CoreEngine:
         self.announcer.stop()
         self.timing.save_cache()
         self.recorder.close()
+        self.highway_exit_logger.close()
         self.map_index.close()
         self.telemetry_reader.close()
         self.semaphore_reader.close()

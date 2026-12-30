@@ -461,19 +461,30 @@ def format_minimal_countdown(slot: PreviewSlot) -> str:
 
 
 def format_minimal_greenwave(frame: EngineFrame) -> str:
-    """Format compact green wave guidance for the minimalist driving HUD."""
+    """Format compact V2 green wave interval + direction guidance for the minimalist driving HUD."""
     gw = frame.green_wave
     if not gw.active:
         return ""
     tag = "连续绿波" if gw.scope == "ab" else "绿波"
-    if gw.action == "hold_speed" and gw.recommended_kmh is not None:
-        return f"{tag} · 保持 {gw.recommended_kmh} km/h"
-    if gw.action == "decelerate_to" and gw.recommended_kmh is not None:
-        return f"{tag} · 建议 {gw.recommended_kmh} km/h"
+    if gw.hud_text:
+        return f"{tag} · {gw.hud_text}"
     if gw.display_min_kmh is not None and gw.display_max_kmh is not None:
-        if gw.display_min_kmh == gw.display_max_kmh:
-            return f"{tag} · {gw.display_min_kmh} km/h"
-        return f"{tag} · {gw.display_min_kmh}–{gw.display_max_kmh} km/h"
+        range_str = (
+            f"{gw.display_min_kmh} km/h"
+            if gw.display_min_kmh == gw.display_max_kmh
+            else f"{gw.display_min_kmh}–{gw.display_max_kmh} km/h"
+        )
+        arrow = gw.direction_arrow
+        if not arrow:
+            arrow = {
+                "accelerate": "↑",
+                "hold_speed": "→",
+                "decelerate": "↓",
+                "decelerate_to": "↓",
+            }.get(gw.action, "")
+        if arrow:
+            return f"{tag} · {arrow} {range_str}"
+        return f"{tag} · {range_str}"
     return ""
 
 
@@ -1131,7 +1142,7 @@ class DrivingHudOverlay:
         self._time_lbl.config(text="18s", fg=HUD_RED)
         self._dir_dist_lbl.config(text="↑ 直行 · 180m", fg=HUD_FG_MAIN)
         self._gw_row.config(bg=HUD_BG_GW)
-        self._gw_lbl.config(text="绿波 · 建议 45 km/h", bg=HUD_BG_GW, fg=HUD_FG_GW)
+        self._gw_lbl.config(text="绿波 · → 40–48 km/h", bg=HUD_BG_GW, fg=HUD_FG_GW)
         self._gw_row.pack(fill=tk.X, pady=(self._s(4), 0))
         self._next_dot_lbl.config(fg=HUD_GREEN)
         self._next_info_lbl.config(text="下路口 12s · ↑ 360m")

@@ -257,7 +257,9 @@ class TestMinimalistDrivingHudLogic(unittest.TestCase):
     def test_minimal_hud_formatting_and_config_validation(self) -> None:
         fr = self._make_frame(dist_m=150.0, rem_sec=12.4, gw_active=True)
         self.assertEqual(format_minimal_countdown(fr.preview.current), "12s")
-        self.assertEqual(format_minimal_greenwave(fr), "连续绿波 · 建议 40 km/h")
+        # V2 change reason: HUD now renders a continuous speed interval + direction arrow
+        # instead of highlighting a single numeric target speed ("建议 40 km/h").
+        self.assertEqual(format_minimal_greenwave(fr), "连续绿波 · ↓ 38–44 km/h")
 
         cfg = AppConfig(hud_x=120, hud_y=80, hud_scale=1.15, hud_opacity=0.80, hud_show_distance_m=350.0)
         cfg.validate()
@@ -286,7 +288,8 @@ class TestMinimalistDrivingHudLogic(unittest.TestCase):
                 win.root.update()
                 self.assertEqual(win.driving_hud._time_lbl.cget("text"), "14s")
                 self.assertIn("165m", win.driving_hud._dir_dist_lbl.cget("text"))
-                self.assertIn("40 km/h", win.driving_hud._gw_lbl.cget("text"))
+                # V2 change reason: HUD shows interval "38–44 km/h" with direction arrow instead of single target "40 km/h".
+                self.assertIn("38–44 km/h", win.driving_hud._gw_lbl.cget("text"))
                 # Compact footprint check (< 360px wide, < 180px tall at 1.0x scale)
                 self.assertLess(win.driving_hud.win.winfo_reqwidth(), 360)
                 self.assertLess(win.driving_hud.win.winfo_reqheight(), 180)

@@ -7,11 +7,13 @@ RHODES NAV · 欧卡 2 信号灯助手 —— 自定义语音包模板
   3. ZIP 导入：把本目录压缩成 .zip，点击「导入语音包」选该 ZIP 文件。
 
 推荐文件名与中文参考台词（支持部分导入，缺失项按设置自动回退）：
-  [核心停车与保持提示]
+  [核心停车与绿波 V2 动作短句（不报具体数字，旧包已有 greenwave_hold 自动复用）]
     ready.wav                -> 即将绿灯
-    greenwave_hold.wav       -> 请保持车速
+    greenwave_hold.wav       -> 保持车速，可不停车过灯。（兼容旧录：请保持车速）
+    greenwave_accelerate.wav -> 稍加速，可不停车过灯。
+    greenwave_decelerate.wav -> 稍减速，可不停车过灯。
 
-  [完整句绿波报数示例（可扩展 20~90 每 5 一条或任意精确整数如 greenwave_42.wav）]
+  [旧版数字录音（仅保留导入兼容，绿波 V2 不再播放数字语音）]
     greenwave_30.wav         -> 绿波建议时速三十公里
     greenwave_40.wav         -> 绿波建议时速四十公里
     greenwave_45.wav         -> 绿波建议时速四十五公里

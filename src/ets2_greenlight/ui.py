@@ -457,6 +457,8 @@ class VoiceAndMapSettingsDialog:
                 res = self.engine.test_voice("ready", pack_id=pid)
             elif key == "greenwave_hold":
                 res = self.engine.test_voice("hold_speed", pack_id=pid)
+            elif key in ("greenwave_accelerate", "greenwave_decelerate"):
+                res = self.engine.test_voice(key, pack_id=pid)
             elif key.startswith("greenwave_") and key[10:].isdigit():
                 res = self.engine.test_voice("greenwave_speed", kmh=int(key[10:]), pack_id=pid)
             elif key in HIGHWAY_CLIP_KEYS:
@@ -612,6 +614,7 @@ class GreenLightWindow:
         self._voice_var = tk.BooleanVar(value=self.cfg.voice_enabled)
         self._gw_voice_var = tk.BooleanVar(value=self.cfg.greenwave_voice_enabled)
         self._gw_map_var = tk.BooleanVar(value=self.cfg.greenwave_use_map_timing)
+        self._gw_near_onset_var = tk.BooleanVar(value=self.cfg.greenwave_near_onset_enabled)
         self._preview_var = tk.BooleanVar(value=self.cfg.preview_enabled)
         self._topmost_var = tk.BooleanVar(value=self.cfg.always_on_top)
         self._lead_var = tk.DoubleVar(value=self.cfg.lead_time_sec)
@@ -1099,6 +1102,16 @@ class GreenLightWindow:
             **hud_cb_style,
         ).pack(side=tk.RIGHT)
 
+        hud_r4 = tk.Frame(hud_box, bg=BG_CARD)
+        hud_r4.pack(fill=tk.X, pady=(2, 0))
+        tk.Checkbutton(
+            hud_r4,
+            text="近距离启绿模式（≤150m 且 12s 内转绿时放宽限速下限至 18 km/h）",
+            variable=self._gw_near_onset_var,
+            command=self._on_toggle_gw_near_onset,
+            **hud_cb_style,
+        ).pack(side=tk.LEFT)
+
         # Independent Highway Exit & Interchange control card (Rhodes Island Blue style)
         hw_box = tk.Frame(
             self.root,
@@ -1376,6 +1389,12 @@ class GreenLightWindow:
         self.engine.update_settings(greenwave_use_map_timing=self._gw_map_var.get())
         self.cfg.save()
         self._set_footer("已更新绿波地图配时设置")
+
+    def _on_toggle_gw_near_onset(self) -> None:
+        enabled = self._gw_near_onset_var.get()
+        self.engine.update_settings(greenwave_near_onset_enabled=enabled)
+        self.cfg.save()
+        self._set_footer("已开启绿波近距离启绿模式" if enabled else "已关闭绿波近距离启绿模式")
 
     def _enter_driving_mode(self) -> None:
         self.driving_hud.activate(edit_mode=False)

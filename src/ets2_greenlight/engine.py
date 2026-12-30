@@ -29,6 +29,7 @@ from .audio import (
 )
 from .config import AppConfig
 from .green_wave import GreenWaveController
+from .green_wave_logger import GreenWaveDebugLogger
 from .highway_exit import HighwayExitController
 from .highway_exit_logger import HighwayExitDiagLogger
 from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment
@@ -137,6 +138,12 @@ class CoreEngine:
             max_files=self.cfg.max_session_files,
             max_total_mb=max(50, self.cfg.max_session_mb // 2),
         )
+        self.green_wave_logger = GreenWaveDebugLogger(
+            self.cfg.resolve_path(self.cfg.greenwave_debug_log_dir),
+            session_id=self.session_id,
+            enabled=bool(self.cfg.greenwave_debug_log_enabled),
+            max_files=self.cfg.max_session_files,
+        )
 
         self._frame_seq = 0
         self._latest_frame: EngineFrame | None = None
@@ -175,6 +182,7 @@ class CoreEngine:
         greenwave_enabled: bool | None = None,
         greenwave_voice_enabled: bool | None = None,
         greenwave_use_map_timing: bool | None = None,
+        greenwave_near_onset_enabled: bool | None = None,
         highway_exit_enabled: bool | None = None,
         highway_exit_voice_enabled: bool | None = None,
         highway_hud_enabled: bool | None = None,
@@ -208,6 +216,8 @@ class CoreEngine:
                     self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
             if greenwave_use_map_timing is not None:
                 self.cfg.greenwave_use_map_timing = bool(greenwave_use_map_timing)
+            if greenwave_near_onset_enabled is not None:
+                self.cfg.greenwave_near_onset_enabled = bool(greenwave_near_onset_enabled)
             if highway_exit_enabled is not None:
                 self.cfg.highway_exit_enabled = bool(highway_exit_enabled)
                 if not self.cfg.highway_exit_enabled:
@@ -373,7 +383,11 @@ class CoreEngine:
                 return False
             return True
 
-    def _can_still_play_greenwave_now(self, expected_window_key: str) -> bool:
+    def _can_still_play_greenwave_now(
+        self,
+        expected_window_key: str,
+        expected_voice_event: str | None = None,
+    ) -> bool:
         with self._lock:
             if not self.cfg.greenwave_enabled or not self.cfg.greenwave_voice_enabled:
                 return False
@@ -383,6 +397,8 @@ class CoreEngine:
             if self.state_machine.is_stopped_locked or abs(fr.telemetry.speed_kmh) < 5.0:
                 return False
             if not fr.green_wave.active or fr.green_wave.window_key != expected_window_key:
+                return False
+            if expected_voice_event and fr.green_wave.voice_event != expected_voice_event:
                 return False
             return True
 
@@ -446,17 +462,15 @@ class CoreEngine:
                 is_stopped=self.state_machine.is_stopped_locked,
             )
 
-            # Green Wave speed advisory (respects voice pack capabilities without hardcoding numbers!)
-            tiers, can_stitch = self.voice_manager.available_greenwave_capabilities()
+            # Green Wave V2 speed-interval advisory (100% decoupled from voice-pack tiers/stitching!)
             gw_advice = self.green_wave.step(
                 ts,
                 tel,
                 prev_state,
                 route,
                 is_stopped=self.state_machine.is_stopped_locked,
-                discrete_voice_tiers=tiers if tiers else None,
-                supports_exact_integer_voice=can_stitch,
             )
+            self.green_wave_logger.observe_frame(ts, tel, prev_state, gw_advice)
 
             # Independent Highway Exit & Interchange advisory (zero coupling to traffic lights / green wave)
             hw_advice = self.highway_exit.step(
@@ -473,7 +487,25 @@ class CoreEngine:
                 if hw_advice.cancel_pending_audio:
                     self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
                 if gw_advice.cancel_pending_audio:
-                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+                    # Only hard-abort an already playing green wave clip on urgent safety/state interruptions;
+                    # normal approach completions or state shifts only drop queued-not-yet-started clips so
+                    # a 2.1s spoken cue is never chopped off mid-sentence.
+                    gw_reason = gw_advice.reject_reason or ""
+                    hard_abort_gw = (
+                        gw_reason.startswith("telemetry_unhealthy:")
+                        or gw_reason in (
+                            "greenwave_disabled",
+                            "route_rerouted",
+                            "reversing",
+                            "stopped_or_low_speed",
+                            "hard_braking_detected",
+                            "speed_limit_drop_conflict",
+                        )
+                    )
+                    self.announcer.cancel_pending(
+                        max_priority=PRIORITY_GREENWAVE,
+                        abort_active=hard_abort_gw,
+                    )
 
             audio_event: dict[str, Any] | None = None
 
@@ -586,18 +618,20 @@ class CoreEngine:
                         "request_mono": round(ts, 4),
                         "world_distance_m": hw_advice.world_distance_m,
                     }
-            elif gw_advice.should_speak:
-                gw_clip = self.voice_manager.resolve_event(
-                    gw_advice.voice_event,
-                    kmh=gw_advice.voice_kmh,
-                )
+            elif gw_advice.should_speak and gw_advice.voice_event in (
+                "hold_speed",
+                "greenwave_hold",
+                "greenwave_accelerate",
+                "greenwave_decelerate",
+            ):
+                gw_clip = self.voice_manager.resolve_event(gw_advice.voice_event)
                 if gw_clip is not None:
                     expected_wkey = gw_advice.window_key
+                    expected_ev = gw_advice.voice_event
 
                     def _on_gw_audio_done(res: AudioPlaybackResult) -> None:
                         ev = {
-                            "event_kind": gw_advice.voice_event,
-                            "kmh": gw_advice.voice_kmh,
+                            "event_kind": expected_ev,
                             "played": res.played,
                             "reason": res.reason,
                             "clip_label": res.clip_label,
@@ -614,12 +648,11 @@ class CoreEngine:
                         request_mono=ts,
                         clip=gw_clip,
                         priority=PRIORITY_GREENWAVE,
-                        recheck_fn=lambda: self._can_still_play_greenwave_now(expected_wkey),
+                        recheck_fn=lambda: self._can_still_play_greenwave_now(expected_wkey, expected_ev),
                         on_done=_on_gw_audio_done,
                     )
                     audio_event = {
-                        "event_kind": gw_advice.voice_event,
-                        "kmh": gw_advice.voice_kmh,
+                        "event_kind": expected_ev,
                         "clip_label": gw_clip.resolved_label,
                         "queued": queued,
                         "request_mono": round(ts, 4),
@@ -720,6 +753,7 @@ class CoreEngine:
         self.timing.save_cache()
         self.recorder.close()
         self.highway_exit_logger.close()
+        self.green_wave_logger.close()
         self.map_index.close()
         self.telemetry_reader.close()
         self.semaphore_reader.close()

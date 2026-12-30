@@ -407,22 +407,30 @@ class GreenWaveAdvice:
     active: bool = False
     scope: str = "none"  # "none" | "a_only" | "ab"
     intersection_count: int = 0
-    action: str = "none"  # "none" | "hold_speed" | "decelerate_to" | "range_only"
+    action: str = "none"  # "none" | "hold_speed" | "accelerate" | "decelerate" | "range_only"
+    direction_arrow: str = ""  # "" | "↑" | "→" | "↓"
     speed_min_kmh: float | None = None
     speed_max_kmh: float | None = None
     display_min_kmh: int | None = None
     display_max_kmh: int | None = None
     recommended_kmh: int | None = None
     speed_limit_kmh: float | None = None
+    reference_speed_kmh: float | None = None
+    effective_reaction_sec: float | None = None
+    measured_accel_mps2: float | None = None
+    hud_text: str = ""
     display_text: str = ""
     basis_text: str = ""
     reject_reason: str = ""
     should_speak: bool = False
     cancel_pending_audio: bool = False
-    voice_event: str = ""  # "" | "hold_speed" | "greenwave_speed"
+    voice_event: str = ""  # "" | "hold_speed" | "greenwave_accelerate" | "greenwave_decelerate"
     voice_kmh: int | None = None
     window_key: str = ""
+    opportunity_key: str = ""
     stable_elapsed_sec: float = 0.0
+    display_elapsed_sec: float = 0.0
+    voice_dedup_reason: str = ""
     intervals_a: list[tuple[float, float]] = field(default_factory=list)
     intervals_b: list[tuple[float, float]] = field(default_factory=list)
 

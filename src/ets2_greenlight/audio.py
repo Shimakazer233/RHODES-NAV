@@ -239,8 +239,14 @@ class VoiceAnnouncer:
             self._worker.join(timeout=1.5)
         self._worker = None
 
-    def cancel_pending(self, *, max_priority: int = 999, reason: str = "cancelled_before_play") -> None:
-        """Clear queued audio with priority <= max_priority and abort active playback if <= max_priority."""
+    def cancel_pending(
+        self,
+        *,
+        max_priority: int = 999,
+        reason: str = "cancelled_before_play",
+        abort_active: bool = True,
+    ) -> None:
+        """Clear queued audio with priority <= max_priority, and optionally abort active playback."""
         dropped: list[_PlayRequest] = []
         with self._lock:
             kept: list[_PlayRequest] = []
@@ -260,7 +266,7 @@ class VoiceAnnouncer:
                 except queue.Full:
                     break
 
-            if self._active_priority > 0 and self._active_priority <= max_priority:
+            if abort_active and self._active_priority > 0 and self._active_priority <= max_priority:
                 if self._active_cancel_evt is not None:
                     self._active_cancel_evt.set()
                 if _winmm is not None and self._active_hwo is not None:

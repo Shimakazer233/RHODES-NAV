@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.1.0-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.2.0-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.1.0-beta_win64/`, audits cleanliness and 34-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.1.0-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.1.0-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.2.0-beta_win64/`, audits cleanliness and 36-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.2.0-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.2.0-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ets2_greenlight.voice_pack import CLIP_SCRIPTS_ZH
+from ets2_greenlight.voice_pack import CLIP_SCRIPTS_ZH, GREENWAVE_ACTION_CLIP_KEYS
 
 
-RELEASE_VERSION = "v1.1.0-beta"
+RELEASE_VERSION = "v1.2.0-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -52,6 +52,17 @@ README_PORTABLE_ZH = f"""=======================================================
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
 
+【v1.2.0-beta 全新绿波通行 V2 说明】
+- 全面重构绿波车速推荐算法：支持适当温和加速、保持车速与平缓减速，以连续可通行速度区间 +
+  方向箭头（↑ / → / ↓）呈现，减少对精确控速的依赖。
+- 优化低速爬行问题，保留温和降速上限（20% / 10 km/h）与最大温和提速上限（+10 km/h），并计入
+  反应时间、加减速运动学与距离误差校验。
+- 新增近距离启绿模式（独立开关，默认开启）：距停止线 ≤ 150 米且 12 秒内转绿时放宽限速比例
+  下限至 18 km/h，并在转绿瞬间平滑延续，减少转绿时卡片闪烁。
+- 优化双路口连续绿波与单路口自动降级、转弯路口显示逻辑、限速数据短暂缺失容错及语音防截断。
+- 新增「稍加速 / 稍减速 / 保持车速」三条 HachiMic 动作引导语音（内置共 36 条），取消具体车速
+  数字播报；绿波建议仅供驾驶参考，尚未考虑前方实际排队车辆及复杂交通状况。
+
 【v1.1.0-beta 高速导航与可视化 HUD 说明】
 - 高速出口提前语音提醒、高速主路直行确认、高速互通立交分流提醒与连续出口主次协同。
 - 默认 HUD 提前显示距离为 1000 米（1:1 游戏世界沿路距离，区别于游戏 GPS 的 1:19 缩放里程），
@@ -76,7 +87,8 @@ README_PORTABLE_ZH = f"""=======================================================
 【自定义语音包】
 - 打开完整设置窗口 -> 点击「语音与地图」即可「导入语音包」或「替换这一条」
 - 支持本机离线 WAV / MP3 / 文件夹 / ZIP，绝不上传个人录音，绝不删除原文件
-- 内置 34 条默认中文语音（含 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
+- 内置 36 条默认中文语音（含 3 条绿波 V2 动作短句与 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
+- 独立试听绿波 V2 三条语音：双击本目录的 `试听绿波V2语音.bat`（或命令行运行 `RHODES_NAV.exe --mode test-audio --event greenwave_v2_all`）
 
 【安全卸载与独立更新游戏插件】
 - 卸载：先退出欧卡2，在「插件与向导」窗口点击「卸载 / 还原备份」即可干净还原。
@@ -87,7 +99,7 @@ README_PORTABLE_ZH = f"""=======================================================
 【合规、开源许可、语音来源与隐私说明】
 - 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
 - 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
-- 内置默认中文语音（34 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
+- 内置默认中文语音（36 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
   提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
 - 第三方组件与开源许可详见 docs\\THIRD_PARTY_LICENSES.md。
@@ -149,6 +161,8 @@ def _audit_release_dir(release_dir: Path) -> None:
         "config/default_config.json",
         "assets/audio/green_soon_zh.wav",
         "data/voice_packs/builtin_default/manifest.json",
+        "data/voice_packs/builtin_default/AUDIO_PROVENANCE.json",
+        "试听绿波V2语音.bat",
         "voice_pack_template/manifest.json",
         "voice_pack_template/台词参考_README.txt",
         "vendor/ets2la_sdk_1.62/ets2la_plugin.dll",
@@ -161,7 +175,7 @@ def _audit_release_dir(release_dir: Path) -> None:
         if not (release_dir / r).exists():
             raise RuntimeError(f"Release audit failed: missing required asset {r}")
 
-    # Verify ALL 34 builtin default voice clips exist in manifest AND processed/*.wav!
+    # Verify ALL 36 builtin default voice clips exist in manifest AND processed/*.wav!
     builtin_dir = release_dir / "data" / "voice_packs" / "builtin_default"
     manifest_data = json.loads((builtin_dir / "manifest.json").read_text(encoding="utf-8"))
     clips_map = manifest_data.get("clips", {})
@@ -170,6 +184,9 @@ def _audit_release_dir(release_dir: Path) -> None:
         raise RuntimeError(f"Release audit failed: builtin_default missing clips: {missing_clips}")
     if len(clips_map) != len(CLIP_SCRIPTS_ZH):
         raise RuntimeError(f"Release audit failed: expected {len(CLIP_SCRIPTS_ZH)} clips, got {len(clips_map)}")
+    for k in GREENWAVE_ACTION_CLIP_KEYS:
+        if k not in clips_map:
+            raise RuntimeError(f"Release audit failed: missing V2 green wave action clip: {k}")
     for k, meta in clips_map.items():
         rel_p = meta.get("rel_processed", "")
         if not rel_p or not (builtin_dir / rel_p).exists():
@@ -221,7 +238,7 @@ def main() -> int:
     (RELEASE_DIR / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "config" / "config.example.json", RELEASE_DIR / "config" / "default_config.json")
 
-    # Builtin default voice pack (34 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
+    # Builtin default voice pack (36 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
     builtin_dst = RELEASE_DIR / "data" / "voice_packs" / "builtin_default"
     _copy_clean_tree(
         ROOT / "data" / "voice_packs" / "builtin_default",
@@ -256,13 +273,22 @@ def main() -> int:
         if src_p.exists():
             shutil.copy2(src_p, RELEASE_DIR / "vendor" / "ets2la_sdk_1.62" / fname)
 
-    # Licenses & user quick-start guide
+    # Licenses, standalone V2 voice audition script & user quick-start guide
     shutil.copy2(ROOT / "LICENSE", RELEASE_DIR / "LICENSE")
     (RELEASE_DIR / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "docs" / "THIRD_PARTY_LICENSES.md", RELEASE_DIR / "docs" / "THIRD_PARTY_LICENSES.md")
     (RELEASE_DIR / "README_使用说明.txt").write_text(README_PORTABLE_ZH, encoding="utf-8")
+    (RELEASE_DIR / "试听绿波V2语音.bat").write_text(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "echo === 试听 RHODES NAV 绿波 V2 三条动作语音 (HachiMic kimi) ===\r\n"
+        "\"%~dp0RHODES_NAV.exe\" --mode test-audio --event greenwave_v2_all\r\n"
+        "pause\r\n",
+        encoding="utf-8",
+    )
 
-    # 3. Audit cleanliness & 34-clip completeness before zipping
+    # 3. Audit cleanliness & 36-clip completeness before zipping
     _audit_release_dir(RELEASE_DIR)
     print(f"发布目录合规、洁净与 {len(CLIP_SCRIPTS_ZH)} 条语音完整性检查: 通过")
 

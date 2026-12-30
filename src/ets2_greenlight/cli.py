@@ -90,7 +90,7 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
     if pack is not None:
         _emit(
             f"当前语音包: {pack.name} ({pack.pack_id}) | 片段={len(pack.clips)} | "
-            f"整句档位={pack.available_full_speed_tiers()} | 拼接就绪={pack.supports_full_stitching()} | "
+            f"绿波动作缺失={pack.missing_greenwave_action_keys()} | "
             f"缺失核心={pack.missing_core_keys()}"
         )
     else:
@@ -160,15 +160,27 @@ def _cmd_test_audio(cfg: AppConfig, *, event: str = "ready", kmh: int | None = N
         speech_mode=cfg.greenwave_speech_mode,
         legacy_ready_wav=cfg.resolve_path(cfg.audio_path),
     )
-    clip = vm.resolve_event(event, kmh=kmh, speech_mode=speech_mode)
-    if clip is None:
-        print(f"无可用音频素材: event={event} kmh={kmh} mode={speech_mode}")
-        return 1
-    print(f"正在试听: {clip.resolved_label} ({clip.source_kind}, {clip.duration_ms:.1f} ms)")
+    events_to_play = (
+        ["greenwave_accelerate", "greenwave_hold", "greenwave_decelerate"]
+        if event == "greenwave_v2_all"
+        else [event]
+    )
     announcer = VoiceAnnouncer(cfg.resolve_path(cfg.audio_path), dry_run=False)
-    res = announcer.play_blocking_test(clip=clip)
-    print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
-    return 0 if res.played else 1
+    all_ok = True
+    for idx, ev in enumerate(events_to_play):
+        clip = vm.resolve_event(ev, kmh=kmh if ev == "greenwave_speed" else None, speech_mode=speech_mode)
+        if clip is None:
+            print(f"无可用音频素材: event={ev} kmh={kmh} mode={speech_mode}")
+            all_ok = False
+            continue
+        print(f"正在试听 [{idx + 1}/{len(events_to_play)}]: {clip.resolved_label} ({clip.source_kind}, {clip.duration_ms:.1f} ms)")
+        res = announcer.play_blocking_test(clip=clip)
+        print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+        if not res.played:
+            all_ok = False
+        if idx < len(events_to_play) - 1:
+            time.sleep(0.35)
+    return 0 if all_ok else 1
 
 
 def _cmd_probe_or_record(cfg: AppConfig, *, record_only: bool, duration_sec: float | None) -> int:
@@ -297,7 +309,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", help="replay 模式输入的 JSONL 会话文件")
     parser.add_argument("--json-out", help="replay 模式输出 JSON 报告路径")
     parser.add_argument("--duration", type=float, default=None, help="probe/record 模式限时运行秒数")
-    parser.add_argument("--event", default="ready", choices=("ready", "hold_speed", "greenwave_speed"), help="test-audio 试听事件")
+    parser.add_argument(
+        "--event",
+        default="ready",
+        choices=(
+            "ready",
+            "hold_speed",
+            "greenwave_hold",
+            "greenwave_accelerate",
+            "greenwave_decelerate",
+            "greenwave_v2_all",
+            "greenwave_speed",
+        ),
+        help="test-audio 试听事件",
+    )
     parser.add_argument("--kmh", type=int, default=40, help="test-audio 绿波时速示例 (如 40 或 45)")
     parser.add_argument("--speech-mode", default=None, choices=("auto", "full_only", "stitch_only"), help="test-audio 报数方式")
     parser.add_argument("--report-file", default=None, help="selfcheck 模式将自检报告写入指定文本文件")

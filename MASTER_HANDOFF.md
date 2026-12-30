@@ -1,7 +1,7 @@
 # RHODES NAV · 项目总交接与维护手册（MASTER_HANDOFF）
 
 > 更新日期：2026-12-30  
-> 当前版本：`v1.1.0-beta`（两轮实车路测验收通过：新增高速出口/互通分流/主路直行提醒、高速矢量 HUD、连续出口主次协同、长途 6,000 节点追踪修复及 15 条新增 HachiMic 语音）  
+> 当前版本：`v1.2.0-beta`（多轮实车验收通过：全新绿波通行 V2 算法、近距离启绿模式与转绿平滑延续、限速暂保与语音防截断修复、36 条 HachiMic 默认语音包）  
 > 项目自有源代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。第三方组件和语音素材请参阅[各自的许可](docs/THIRD_PARTY_LICENSES.md)。
 
 ---
@@ -18,10 +18,10 @@
 | 高速出口/分流/主路直行引擎 | 已完成并通过两轮实车验收 | 解耦独立状态机，1:1 游戏世界距离动态提前量（`28s+40m, 350~900m`）、车道连续性区分、连续出口主次协同、服务区默认静默、独立事件日志 |
 | 高速导航矢量 HUD + 极简悬浮窗 | 已完成并通过实车验收 | 罗德岛蓝无边框/置顶/穿透/不抢焦点；纯 `tk.Canvas` 矢量箭头（零 Emoji）、渐进防抖取整、近距高对比、与红绿灯 HUD 无遮挡堆叠 |
 | 本机全图索引 v2.1 + DLC 自动识别 | 已完成并实测 | Schema `2.1`（`ets2_v907_ppd25_v4`），增量表 `road_attrs` + `prefab_attrs`，兼容 HashFS v1/v2 与 ZIP，自动识别新增地图 DLC 与 Mod，过期自动后台重建 |
-| 绿波车速建议（单/双路口） | 已完成并实测 | 读取地图国家信号灯配时（首次经过即生效 + 实时倒计时核验）+ 跨会话实测学习持久化 |
-| 自定义语音包与普通话拼接 | 已完成并实测 | 内置 34 条 HachiMic `kimi` AI 合成中文语音；WAV/MP3/文件夹/ZIP 安全导入、1~99 拼接、单条替换、严防左右方向互替 |
+| 绿波通行 V2（单/双路口 + 近距启绿） | 已完成并多轮实车验收 | 连续速度区间+方向箭头、1D 运动学校验、防龟速与防阶梯降速、近距离启绿模式（≤150m & ≤12s，18 km/h 底线，独立开关）及转绿平滑延续、限速短暂缺失容错、地图配时+跨会话学习 |
+| 自定义语音包与动作语音引导 | 已完成并实测 | 内置 36 条 HachiMic `kimi` AI 合成中文语音（含 3 条绿波 V2 动作短句）；WAV/MP3/文件夹/ZIP 安全导入、单条替换、播放防截断与高优先级抢占 |
 | 插件一键管理与独立更新 | 已完成并实测 | 游戏运行保护、SHA-256 备份清单、多版本 `vendor/ets2la_sdk_*` 自动匹配与界面导入更新 |
-| 绿色便携版打包（PyInstaller） | 已完成并发布 Release | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码、34 条 HachiMic AI 合成语音与 `LICENSE`，自动洁净审计并附 SHA-256 校验文件 |
+| 绿色便携版打包（PyInstaller） | 已完成并发布 Release | `onedir` 模式免 Python 运行，内置 `miniaudio` 解码、36 条 HachiMic AI 合成语音与 `LICENSE`，自动洁净审计并附 SHA-256 校验文件 |
 
 ---
 
@@ -29,7 +29,7 @@
 
 ```text
 src/ets2_greenlight/
-├── __init__.py            # 版本号 (1.1.0-beta)
+├── __init__.py            # 版本号 (1.2.0-beta)
 ├── __main__.py            # python -m ets2_greenlight 入口
 ├── cli.py                 # 命令行调度（ui/probe/record/selfcheck/test-audio/replay/build-map）+ 单实例中文提示
 ├── config.py              # 配置加载/校验/持久化 + v1->v2 高速参数智能迁移 + PyInstaller frozen 路径识别
@@ -45,11 +45,12 @@ src/ets2_greenlight/
 ├── timing.py              # 倒计时验证、跨会话配时持久化与地图配时核验兜底
 ├── state_machine.py       # 停车提前 5 秒播报状态机
 ├── preview.py             # 独立 A/B 双行路口实时预览引擎
-├── green_wave.py          # 单/双路口绿波区间算法、运动学校验与即时撤销控制
+├── green_wave.py          # 绿波通行 V2（单/双路口区间、1D 运动学、近距启绿与转绿平滑延续、限速暂保与安全撤销）
+├── green_wave_logger.py   # 可选状态变更驱动绿波 V2 调试 JSONL 记录器（默认关闭，logs/green_wave/）
 ├── highway_exit.py        # 独立高速出口/互通分流/主路直行/连续出口状态机与 HUD 载荷计算
 ├── highway_exit_logger.py # 低开销事件驱动高速诊断 JSONL 记录器（logs/highway_exit/）
-├── voice_pack.py          # 本机离线语音包管理、34 条标准语音、WAV/MP3 归一化、安全 ZIP 导入与 1~99 拼接
-├── audio.py               # Windows winmm waveOut 优先级异步播放器（逐请求取消事件，支持播放中抢占）
+├── voice_pack.py          # 本机离线语音包管理、36 条标准语音、WAV/MP3 归一化、安全 ZIP 导入与动作短句解析
+├── audio.py               # Windows winmm waveOut 优先级异步播放器（逐请求取消事件，区分队列清理与紧急抢占）
 ├── plugin_ops.py          # 游戏插件状态检测、按版本匹配、导入更新、一键安装、备份与安全卸载
 ├── driving_hud.py         # 极简驾驶悬浮窗（红绿灯 + 高速矢量箭头 HUD，Win32 穿透/不抢焦点/淡入淡出）
 ├── setup_wizard.py        # 首次启动中文三步初始化向导与插件管理弹窗
@@ -60,16 +61,16 @@ src/ets2_greenlight/
 ```
 
 辅助脚本与测试：
-- `scripts/rhodes_nav_entry.py`、`scripts/rhodes_nav.spec`、`scripts/build_portable_release.py`：PyInstaller `onedir` 打包、34 条语音完整性与洁净审计及 `.sha256` 生成脚本。
+- `scripts/rhodes_nav_entry.py`、`scripts/rhodes_nav.spec`、`scripts/build_portable_release.py`：PyInstaller `onedir` 打包、36 条语音完整性与洁净审计及 `.sha256` 生成脚本。
 - `tools/plugin_manager.py`、`tools/generate_voice.py`、`tools/generate_synthetic_sample.py`：CLI 辅助工具。
-- `tests/`：12 个测试模块，共 **75 项**自动化单元测试。
+- `tests/`：12 个测试模块，共 **97 项**自动化单元测试。
 
 ---
 
 ## 3. 开发验证与打包命令
 
 ```powershell
-# 1. 运行全量 75 项自动化单元测试
+# 1. 运行全量 97 项自动化单元测试
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 
@@ -85,7 +86,7 @@ python -m ets2_greenlight --mode build-map
 $env:PYTHONPATH = "src"
 python -m ets2_greenlight --mode ui
 
-# 5. 构建 Windows 64 位绿色便携版 ZIP + SHA-256（需本机安装 pyinstaller、miniaudio，并备好 vendor DLL 与 34 条内置语音）
+# 5. 构建 Windows 64 位绿色便携版 ZIP + SHA-256（需本机安装 pyinstaller、miniaudio，并备好 vendor DLL 与 36 条内置语音）
 python scripts\build_portable_release.py
 ```
 
@@ -103,6 +104,6 @@ python scripts\build_portable_release.py
 
 ### C. 公开发布前的检查事项
 1. **默认语音署名与规范复核**：
-   - 绿色便携版内置的全部 **34 条**默认语音及兜底提示音均统一使用 [HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic) 官方预设音色（`kimi`，AI 合成，依据其 `presets/LICENSE.md` 允许用于游戏及相关作品并发行），已彻底移除 Windows 系统 TTS 音频。公开发布时请保持 AI 合成标识与 HachiMic 来源署名。
+   - 绿色便携版内置的全部 **36 条**默认语音及兜底提示音均统一使用 [HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic) 官方预设音色（`kimi`，AI 合成，依据其 `presets/LICENSE.md` 允许用于游戏及相关作品并发行），已彻底移除 Windows 系统 TTS 音频。公开发布时请保持 AI 合成标识与 HachiMic 来源署名。
 2. **核对发行许可**：发行包中应附上根目录的 `LICENSE` 和第三方许可声明。发布二进制文件时，提供该构建对应的完整源代码及构建脚本。
 3. **公开发布红线复核**：确认仓库与安装包中均不包含 `*.sqlite`、个人配置路径、个人语音包、`logs/`、`backups/` 与任何凭据。

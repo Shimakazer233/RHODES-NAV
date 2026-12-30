@@ -66,16 +66,30 @@ class AppConfig:
     highway_exit_diag_log_enabled: bool = True
     highway_exit_diag_log_dir: str = "logs/highway_exit"
 
-    # Green wave parameters (Section 2)
+    # Green wave parameters (V2 interval + comfort + kinematic model)
     greenwave_min_verified_cycles: int = 2
     greenwave_use_map_timing: bool = True
     greenwave_margin_start_sec: float = 1.0
     greenwave_margin_end_sec: float = 2.0
     greenwave_max_horizon_sec: float = 90.0
     greenwave_min_speed_kmh: float = 20.0
+    greenwave_min_speed_limit_ratio: float = 0.70
+    greenwave_max_drop_ratio: float = 0.20
+    greenwave_max_drop_kmh: float = 10.0
+    greenwave_max_boost_kmh: float = 10.0
+    greenwave_reaction_sec: float = 1.5
+    greenwave_comfort_accel_mps2: float = 0.5
     greenwave_max_decel_mps2: float = 1.2
+    greenwave_display_confirm_sec: float = 0.5
     greenwave_stable_sec: float = 2.0
+    greenwave_min_interval_width_kmh: float = 3.0
     greenwave_max_distance_error_ratio: float = 0.35
+    greenwave_near_onset_enabled: bool = True
+    greenwave_near_onset_max_distance_m: float = 150.0
+    greenwave_near_onset_max_eta_sec: float = 12.0
+    greenwave_near_onset_min_speed_kmh: float = 18.0
+    greenwave_debug_log_enabled: bool = False
+    greenwave_debug_log_dir: str = "logs/green_wave"
 
     # Minimalist driving HUD overlay settings
     start_in_driving_mode: bool = False
@@ -143,6 +157,46 @@ class AppConfig:
             raise ValueError(f"semaphore_facing_axis must be '-z' or '+z', got {self.semaphore_facing_axis!r}")
         if self.greenwave_min_verified_cycles < 1 or self.greenwave_min_verified_cycles > 10:
             raise ValueError("greenwave_min_verified_cycles out of range [1, 10]")
+        if not (0.3 <= self.greenwave_min_speed_limit_ratio <= 0.95):
+            raise ValueError(
+                f"greenwave_min_speed_limit_ratio out of range [0.3, 0.95]: {self.greenwave_min_speed_limit_ratio}"
+            )
+        if not (0.05 <= self.greenwave_max_drop_ratio <= 0.6):
+            raise ValueError(f"greenwave_max_drop_ratio out of range [0.05, 0.6]: {self.greenwave_max_drop_ratio}")
+        if not (1.0 <= self.greenwave_max_drop_kmh <= 40.0):
+            raise ValueError(f"greenwave_max_drop_kmh out of range [1, 40]: {self.greenwave_max_drop_kmh}")
+        if not (0.0 <= self.greenwave_max_boost_kmh <= 30.0):
+            raise ValueError(f"greenwave_max_boost_kmh out of range [0, 30]: {self.greenwave_max_boost_kmh}")
+        if not (0.0 <= self.greenwave_reaction_sec <= 5.0):
+            raise ValueError(f"greenwave_reaction_sec out of range [0, 5]: {self.greenwave_reaction_sec}")
+        if not (0.1 <= self.greenwave_comfort_accel_mps2 <= 2.5):
+            raise ValueError(
+                f"greenwave_comfort_accel_mps2 out of range [0.1, 2.5]: {self.greenwave_comfort_accel_mps2}"
+            )
+        if not (0.2 <= self.greenwave_max_decel_mps2 <= 3.0):
+            raise ValueError(f"greenwave_max_decel_mps2 out of range [0.2, 3.0]: {self.greenwave_max_decel_mps2}")
+        if not (0.0 <= self.greenwave_display_confirm_sec <= 5.0):
+            raise ValueError(
+                f"greenwave_display_confirm_sec out of range [0, 5]: {self.greenwave_display_confirm_sec}"
+            )
+        if not (0.0 <= self.greenwave_stable_sec <= 10.0):
+            raise ValueError(f"greenwave_stable_sec out of range [0, 10]: {self.greenwave_stable_sec}")
+        if not (1.0 <= self.greenwave_min_interval_width_kmh <= 20.0):
+            raise ValueError(
+                f"greenwave_min_interval_width_kmh out of range [1, 20]: {self.greenwave_min_interval_width_kmh}"
+            )
+        if not (30.0 <= self.greenwave_near_onset_max_distance_m <= 300.0):
+            raise ValueError(
+                f"greenwave_near_onset_max_distance_m out of range [30, 300]: {self.greenwave_near_onset_max_distance_m}"
+            )
+        if not (3.0 <= self.greenwave_near_onset_max_eta_sec <= 30.0):
+            raise ValueError(
+                f"greenwave_near_onset_max_eta_sec out of range [3, 30]: {self.greenwave_near_onset_max_eta_sec}"
+            )
+        if not (10.0 <= self.greenwave_near_onset_min_speed_kmh <= 40.0):
+            raise ValueError(
+                f"greenwave_near_onset_min_speed_kmh out of range [10, 40]: {self.greenwave_near_onset_min_speed_kmh}"
+            )
         if self.voice_missing_fallback not in ("default_voice", "same_pack_generic", "mute"):
             raise ValueError(f"invalid voice_missing_fallback: {self.voice_missing_fallback!r}")
         if self.greenwave_speech_mode not in ("auto", "full_only", "stitch_only"):

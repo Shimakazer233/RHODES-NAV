@@ -52,7 +52,9 @@ BUILTIN_PACK_ID = "builtin_default"
 # Standard clip keys and Chinese reference scripts
 CLIP_SCRIPTS_ZH: dict[str, str] = {
     "ready": "即将绿灯",
-    "greenwave_hold": "请保持车速",
+    "greenwave_hold": "保持车速，可不停车过灯。",
+    "greenwave_accelerate": "稍加速，可不停车过灯。",
+    "greenwave_decelerate": "稍减速，可不停车过灯。",
     "greenwave_30": "绿波建议时速三十公里",
     "greenwave_40": "绿波建议时速四十公里",
     "greenwave_45": "绿波建议时速四十五公里",
@@ -106,6 +108,15 @@ HIGHWAY_CLIP_KEYS = (
 )
 
 CORE_REQUIRED_KEYS = ("ready", "greenwave_hold")
+GREENWAVE_ACTION_CLIP_KEYS = (
+    "greenwave_hold",
+    "greenwave_accelerate",
+    "greenwave_decelerate",
+)
+GREENWAVE_V2_OPTIONAL_ACTION_KEYS = (
+    "greenwave_accelerate",
+    "greenwave_decelerate",
+)
 STITCH_PART_KEYS = (
     "parts/prefix",
     "parts/0",
@@ -123,7 +134,7 @@ STITCH_PART_KEYS = (
 )
 
 _CLIP_KEY_RE = re.compile(
-    r"^(ready|greenwave_hold|greenwave_\d{1,3}"
+    r"^(ready|greenwave_hold|greenwave_accelerate|greenwave_decelerate|greenwave_\d{1,3}"
     r"|highway_(?:exit|split)_(?:second_)?(?:right|left)"
     r"|highway_straight(?:_then_(?:exit|split)_(?:right|left))?"
     r"|highway_keep_(?:left|right)"
@@ -168,6 +179,9 @@ class VoicePackInfo:
 
     def missing_core_keys(self) -> list[str]:
         return [k for k in CORE_REQUIRED_KEYS if k not in self.clips]
+
+    def missing_greenwave_action_keys(self) -> list[str]:
+        return [k for k in GREENWAVE_ACTION_CLIP_KEYS if k not in self.clips]
 
     def missing_stitch_keys(self) -> list[str]:
         return [k for k in STITCH_PART_KEYS if k not in self.clips]
@@ -602,9 +616,15 @@ class VoicePackManager:
         (pdir / "manifest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def ensure_builtin_default_pack(self) -> VoicePackInfo:
-        """Ensure builtin offline voice pack has ready, hold, 30/40/45/50 full clips AND 0-10/prefix/suffix parts."""
+        """Ensure builtin offline voice pack has core clips; never mix SAPI voice into an existing preset pack."""
         existing = self._packs.get(BUILTIN_PACK_ID)
-        needed = [k for k in CLIP_SCRIPTS_ZH if existing is None or k not in existing.clips]
+        if existing is not None:
+            # Preserve existing preset voice pack tone homogeneity; do NOT inject mismatched SAPI clips
+            # for optional V2 action phrases (missing new phrases stay cleanly silent until recorded/imported).
+            required_keys = [k for k in CLIP_SCRIPTS_ZH if k not in GREENWAVE_V2_OPTIONAL_ACTION_KEYS]
+            needed = [k for k in required_keys if k not in existing.clips]
+        else:
+            needed = list(CLIP_SCRIPTS_ZH.keys())
         if existing is not None and not needed:
             return existing
 
@@ -1006,11 +1026,13 @@ class VoicePackManager:
             "  3. ZIP 导入：把本目录压缩成 .zip，点击「导入语音包」选该 ZIP 文件。",
             "",
             "推荐文件名与中文参考台词（支持部分导入，缺失项按设置自动回退）：",
-            "  [核心停车与保持提示]",
+            "  [核心停车与绿波 V2 动作短句（不报具体数字，旧包已有 greenwave_hold 自动复用）]",
             "    ready.wav                -> 即将绿灯",
-            "    greenwave_hold.wav       -> 请保持车速",
+            "    greenwave_hold.wav       -> 保持车速，可不停车过灯。（兼容旧录：请保持车速）",
+            "    greenwave_accelerate.wav -> 稍加速，可不停车过灯。",
+            "    greenwave_decelerate.wav -> 稍减速，可不停车过灯。",
             "",
-            "  [完整句绿波报数示例（可扩展 20~90 每 5 一条或任意精确整数如 greenwave_42.wav）]",
+            "  [旧版数字录音（仅保留导入兼容，绿波 V2 不再播放数字语音）]",
             "    greenwave_30.wav         -> 绿波建议时速三十公里",
             "    greenwave_40.wav         -> 绿波建议时速四十公里",
             "    greenwave_45.wav         -> 绿波建议时速四十五公里",
@@ -1162,12 +1184,23 @@ class VoicePackManager:
                     return PcmClip(**{**fb.__dict__, "source_kind": "fallback"})
             return None
 
-        if event == "hold_speed":
+        if event in ("hold_speed", "greenwave_hold"):
             clip = self._load_clip_from_pack(pid, "greenwave_hold")
             if clip is not None:
                 return clip
             if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
                 fb = self._load_clip_from_pack(BUILTIN_PACK_ID, "greenwave_hold")
+                if fb is not None:
+                    return PcmClip(**{**fb.__dict__, "source_kind": "fallback"})
+            return None
+
+        if event in ("greenwave_accelerate", "greenwave_decelerate"):
+            # V2 action-only voice cues: NEVER fall back to legacy numeric recordings or opposite/hold actions!
+            clip = self._load_clip_from_pack(pid, event)
+            if clip is not None:
+                return clip
+            if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
+                fb = self._load_clip_from_pack(BUILTIN_PACK_ID, event)
                 if fb is not None:
                     return PcmClip(**{**fb.__dict__, "source_kind": "fallback"})
             return None

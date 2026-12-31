@@ -30,7 +30,7 @@ concurrency:
 jobs:
   sync-gitee:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -79,7 +79,7 @@ jobs:
           if [ "$REPLACE_ATTACHMENTS" = "true" ]; then
             EXTRA_ARGS+=(--replace-attachments)
           fi
-          python3 scripts/release_dual_platform.py \
+          python3 -u scripts/release_dual_platform.py \
             --github-owner "${{ github.repository_owner }}" \
             --github-repo "${{ github.event.repository.name }}" \
             --gitee-owner "$GITEE_OWNER" \

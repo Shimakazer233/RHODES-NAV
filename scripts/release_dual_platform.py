@@ -32,7 +32,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any
+import time
+from typing import Any, Callable, TypeVar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,6 +52,33 @@ USER_AGENT = "RHODES-NAV-DualRelease/1.0"
 
 class ReleaseSyncError(RuntimeError):
     """Raised when a release synchronization or verification step fails."""
+
+
+class TransientError(ReleaseSyncError):
+    """Temporary network or upstream failure suitable for a bounded retry."""
+
+
+T = TypeVar("T")
+RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def progress(message: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {redact_secrets(message)}", file=sys.stderr, flush=True)
+
+
+def retry(operation: Callable[[], T], label: str, attempts: int = 3) -> T:
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except (TransientError, TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in RETRY_STATUS:
+                raise ReleaseSyncError(f"{label}: HTTP {exc.code}") from exc
+            reason = str(exc) if isinstance(exc, TransientError) else type(exc).__name__
+            if attempt == attempts:
+                raise ReleaseSyncError(f"{label} failed after {attempts} attempts: {reason}") from exc
+            progress(f"{label}: {reason}, retry {attempt + 1}/{attempts}")
+            time.sleep(2 ** attempt)
+    raise ValueError("attempts must be positive")
 
 
 def redact_secrets(text: str, secrets: list[str] | None = None) -> str:
@@ -136,15 +164,17 @@ def _run_cmd(
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        args,
-        cwd=str(cwd),
-        env=merged_env,
-        text=True,
-        capture_output=capture,
-        encoding="utf-8",
-        errors="replace",
-    )
+
+    def run() -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                args, cwd=str(cwd), env=merged_env, text=True, capture_output=capture,
+                encoding="utf-8", errors="replace", timeout=90 if args[0] == "git" else None,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TransientError(f"{args[0]} {args[1]} timed out") from exc
+
+    proc = retry(run, "Git", attempts=2)
     if check and proc.returncode != 0:
         detail = redact_secrets((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
         cmd_str = redact_secrets(" ".join(args))
@@ -198,7 +228,6 @@ def git_push_non_force(
     if https_token and "@" in remote_or_url and "://" in remote_or_url:
         raise ReleaseSyncError("Credentials must never be embedded in remote URL")
 
-    cmd = ["git", "push", "--atomic" if len(refspecs) > 1 else "--porcelain", remote_or_url, *refspecs]
     # Note: Gitee SSH/HTTPS sometimes rejects --atomic; keep standard non-force push!
     cmd = ["git", "push", remote_or_url, *refspecs]
     if dry_run:
@@ -228,7 +257,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
     form_data: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
-    timeout: int = 60,
+    timeout: int = 20,
     secrets: list[str] | None = None,
 ) -> tuple[int, Any]:
     req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
@@ -251,20 +280,26 @@ def _http_json(
         req_headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method.upper())
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            raw = resp.read().decode("utf-8", errors="replace")
-            return status, (json.loads(raw) if raw.strip() else None)
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+
+    def send() -> tuple[int, Any]:
         try:
-            parsed = json.loads(body) if body.strip() else None
+            response = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_STATUS:
+                raise TransientError(f"HTTP {exc.code}") from exc
+            response = exc
+        with response:
+            raw = response.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else None
         except json.JSONDecodeError:
-            parsed = redact_secrets(body, secrets)
-        return exc.code, parsed
-    except urllib.error.URLError as exc:
-        raise ReleaseSyncError(redact_secrets(f"HTTP error for {method} {url}: {exc}", secrets)) from exc
+            parsed = redact_secrets(raw[:300], secrets)
+        return response.getcode(), parsed
+
+    if method == "POST":
+        # Reconcile uncertain writes by tag before trying another create.
+        return send()
+    return retry(send, f"{method} {urllib.parse.urlsplit(url).path}")
 
 
 def _stream_multipart_upload(
@@ -274,7 +309,7 @@ def _stream_multipart_upload(
     field_name: str = "file",
     extra_fields: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
-    timeout: int = 300,
+    timeout: int = 45,
     secrets: list[str] | None = None,
 ) -> tuple[int, Any]:
     """Stream multipart/form-data file upload via http.client without reading whole file into RAM."""
@@ -304,6 +339,8 @@ def _stream_multipart_upload(
 
     path_with_query = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
+    start = last_log = time.monotonic()
+    progress(f"Upload {file_path.name} ({file_size} bytes)")
     try:
         conn.putrequest("POST", path_with_query)
         conn.putheader("User-Agent", USER_AGENT)
@@ -319,10 +356,16 @@ def _stream_multipart_upload(
         conn.send(file_header)
         with file_path.open("rb") as fh:
             while True:
-                chunk = fh.read(256 * 1024)
+                chunk = fh.read(64 * 1024)
                 if not chunk:
                     break
                 conn.send(chunk)
+                now = time.monotonic()
+                if now - last_log >= 20 or fh.tell() == file_size:
+                    progress(f"{file_path.name}: sent {fh.tell()}/{file_size} bytes in {now - start:.0f}s")
+                    last_log = now
+                if now - start > 900:
+                    raise TimeoutError("Upload exceeded 15 minutes")
         conn.send(closing)
 
         resp = conn.getresponse()
@@ -332,8 +375,8 @@ def _stream_multipart_upload(
         except json.JSONDecodeError:
             payload = redact_secrets(raw, secrets)
         return resp.status, payload
-    except Exception as exc:
-        raise ReleaseSyncError(redact_secrets(f"Multipart upload failed for {file_path.name}: {exc}", secrets)) from exc
+    except OSError as exc:
+        raise TransientError(f"Upload {file_path.name}: {type(exc).__name__}") from exc
     finally:
         conn.close()
 
@@ -408,6 +451,12 @@ class GiteeClient:
             return data, "created"
 
         release_id = existing["id"]
+        if (
+            existing.get("name") == name
+            and (existing.get("body") or "").strip().splitlines() == safe_body.strip().splitlines()
+            and bool(existing.get("prerelease")) == prerelease
+        ):
+            return existing, "unchanged"
         url = self._repo_url(f"/releases/{release_id}")
         status, data = _http_json(
             "PATCH",
@@ -462,6 +511,8 @@ class GiteeClient:
             headers=self._auth_headers(),
             secrets=self._secrets,
         )
+        if status in RETRY_STATUS:
+            raise TransientError(f"Upload {file_path.name}: HTTP {status}")
         if status not in (200, 201) or not isinstance(data, dict):
             raise ReleaseSyncError(
                 redact_secrets(
@@ -487,6 +538,7 @@ class GiteeClient:
         results: list[dict[str, Any]] = []
         for path in files:
             local_size = path.stat().st_size
+            progress(f"Inspect {path.name} ({local_size} bytes)")
             matches = by_name.get(path.name, [])
             if matches and not replace_existing:
                 # If exactly one exists with matching byte size, skip duplicate upload
@@ -504,7 +556,7 @@ class GiteeClient:
             for stale in matches:
                 if stale.get("id") is not None:
                     self.delete_attach_file(release_id, int(stale["id"]))
-            uploaded = self.upload_attach_file(release_id, path)
+            uploaded = self._upload_with_retry(release_id, path)
             results.append(
                 {
                     "name": path.name,
@@ -515,24 +567,27 @@ class GiteeClient:
             )
         return results
 
+    def _upload_with_retry(self, release_id: int, path: Path) -> dict[str, Any]:
+        first_attempt = True
+
+        def upload() -> dict[str, Any]:
+            nonlocal first_attempt
+            if not first_attempt:
+                # An interrupted response may hide a successful upload.
+                current = [a for a in self.list_attach_files(release_id) if a.get("name") == path.name]
+                if len(current) == 1 and current[0].get("size") == path.stat().st_size:
+                    return current[0]
+                if current:
+                    raise ReleaseSyncError(f"Unexpected attachment state for {path.name}")
+            first_attempt = False
+            return self.upload_attach_file(release_id, path)
+
+        return retry(upload, path.name, attempts=2)
+
     def download_attach_file_authenticated(self, release_id: int, attach_file_id: int, dest: Path) -> str:
-        """Download an attachment via authenticated Gitee API v5 and return its SHA-256."""
         url = self._repo_url(f"/releases/{release_id}/attach_files/{attach_file_id}/download")
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **self._auth_headers()})
-        h = hashlib.sha256()
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as fh:
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    h.update(chunk)
-        except Exception as exc:
-            raise ReleaseSyncError(
-                redact_secrets(f"Authenticated Gitee download failed for attach_file {attach_file_id}: {exc}", self._secrets)
-            ) from exc
-        return h.hexdigest().lower()
+        return download_url_to_file(url, dest, headers=self._auth_headers())
+
 
     def get_tag_commit_sha(self, tag: str) -> str | None:
         url = self._repo_url("/tags")
@@ -577,98 +632,69 @@ def get_remote_tag_sha(repo_url: str, tag: str) -> str | None:
     return peeled_sha or direct_sha
 
 
-def download_url_to_file(url: str, dest: Path, *, headers: dict[str, str] | None = None, timeout: int = 300) -> str:
-    req_headers = {"User-Agent": USER_AGENT}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            fh.write(chunk)
-            h.update(chunk)
-    return h.hexdigest().lower()
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def probe_anonymous_url(url: str, *, download_and_hash_if_direct: bool = False, timeout: int = 60) -> dict[str, Any]:
-    """Probe an unauthenticated (no cookies/token) URL to detect 200 vs login redirect."""
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+def _download(url: str, dest: Path | None, headers: dict[str, str] | None, timeout: int) -> dict[str, Any]:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            ctype = resp.headers.get("Content-Type", "")
-            clen = resp.headers.get("Content-Length")
-            sha256_hex = None
-            downloaded_bytes = 0
-            if download_and_hash_if_direct:
-                h = hashlib.sha256()
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-                    downloaded_bytes += len(chunk)
-                sha256_hex = h.hexdigest().lower()
-            return {
-                "url": url,
-                "status": status,
-                "location": None,
-                "requires_login": False,
-                "content_type": ctype,
-                "content_length": int(clen) if clen and clen.isdigit() else None,
-                "downloaded_bytes": downloaded_bytes if download_and_hash_if_direct else None,
-                "sha256": sha256_hex,
-            }
-    except urllib.error.HTTPError as exc:
-        loc = exc.headers.get("Location") if exc.headers else None
-        requires_login = bool(loc and ("/login" in loc or "sign_in" in loc))
-        # If it redirects to an external CDN/OSS download URL (not login), follow once if requested
-        sha256_hex = None
-        downloaded_bytes = None
-        final_status = exc.code
-        if exc.code in (301, 302, 303, 307, 308) and loc and not requires_login and download_and_hash_if_direct:
-            next_url = urllib.parse.urljoin(url, loc)
-            try:
-                req2 = urllib.request.Request(next_url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req2, timeout=300) as resp2:
-                    final_status = resp2.getcode()
-                    final_url = resp2.geturl()
-                    if "/login" in final_url:
-                        requires_login = True
-                    else:
-                        h = hashlib.sha256()
-                        total = 0
-                        while True:
-                            chunk = resp2.read(256 * 1024)
-                            if not chunk:
-                                break
-                            h.update(chunk)
-                            total += len(chunk)
-                        sha256_hex = h.hexdigest().lower()
-                        downloaded_bytes = total
-            except urllib.error.HTTPError as exc2:
-                final_status = exc2.code
-                loc2 = exc2.headers.get("Location") if exc2.headers else None
-                if loc2 and "/login" in loc2:
-                    requires_login = True
-        return {
-            "url": url,
-            "status": exc.code,
-            "final_status": final_status,
-            "location": loc,
-            "requires_login": requires_login,
-            "downloaded_bytes": downloaded_bytes,
-            "sha256": sha256_hex,
+    for key, value in (headers or {}).items():
+        # Keep credentials on the original request only, never on CDN redirects.
+        req.add_unredirected_header(key, value)
+    start = last_log = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        final_path = urllib.parse.urlsplit(response.geturl()).path
+        login = "/login" in final_path or "/sign_in" in final_path
+        size = response.headers.get("Content-Length", "")
+        report = {
+            "url": url, "status": response.status, "requires_login": login,
+            "content_type": response.headers.get("Content-Type", ""),
+            "content_length": int(size) if size.isdigit() else None,
+            "sha256": None, "downloaded_bytes": None,
         }
+        if dest is None or login:
+            return report
+        digest = hashlib.sha256()
+        with dest.open("wb") as fh:
+            while chunk := response.read1(256 * 1024):
+                now = time.monotonic()
+                if now - start > 300:
+                    raise TimeoutError("Download exceeded five minutes")
+                fh.write(chunk)
+                digest.update(chunk)
+                if now - last_log >= 20:
+                    progress(f"Downloaded {fh.tell()}/{size or '?'} bytes in {now - start:.0f}s")
+                    last_log = now
+            report["downloaded_bytes"] = fh.tell()
+        if size.isdigit() and report["downloaded_bytes"] != int(size):
+            raise TransientError("Incomplete HTTP download")
+        report["sha256"] = digest.hexdigest()
+        return report
+
+
+def download_url_to_file(url: str, dest: Path, *, headers: dict[str, str] | None = None, timeout: int = 45) -> str:
+    report = retry(lambda: _download(url, dest, headers, timeout), f"Download {dest.name}", attempts=2)
+    if not report["sha256"]:
+        raise ReleaseSyncError(f"Login required for {dest.name}")
+    return report["sha256"]
+
+
+def probe_anonymous_url(url: str, *, download_and_hash_if_direct: bool = False, timeout: int = 45) -> dict[str, Any]:
+    """Follow public redirects without credentials and never log signed CDN URLs."""
+    with tempfile.TemporaryDirectory(prefix="rhodes_anonymous_") as td:
+        dest = Path(td) / "attachment" if download_and_hash_if_direct else None
+        return retry(lambda: _download(url, dest, None, timeout), f"Anonymous GET {url}", attempts=2)
+
+
+def package_assets(release: dict[str, Any], tag: str) -> dict[str, dict[str, Any]]:
+    zip_name = f"RHODES_NAV_{tag}_win64.zip"
+    assets = {}
+    for name in (zip_name + ".sha256", zip_name):
+        matches = [a for a in release.get("assets") or [] if a.get("name") == name]
+        if (
+            len(matches) != 1
+            or int(matches[0].get("size") or 0) <= 0
+            or matches[0].get("state", "uploaded") != "uploaded"
+        ):
+            raise ReleaseSyncError(f"Expected one non-empty GitHub release asset: {name}")
+        assets[name] = matches[0]
+    return assets
 
 
 def verify_cross_platform(
@@ -696,12 +722,17 @@ def verify_cross_platform(
     gh_tag_sha = get_remote_tag_sha(gh_repo_url, tag)
     gt_tag_sha = get_remote_tag_sha(gt_repo_url, tag) or gt_client.get_tag_commit_sha(tag)
 
-    gh_assets = {a["name"]: a for a in gh_rel.get("assets", [])}
-    gt_attach = {a["name"]: a for a in gt_client.list_attach_files(int(gt_rel["id"]))}
+    gh_assets = package_assets(gh_rel, tag)
+    attachments = gt_client.list_attach_files(int(gt_rel["id"]))
+    gt_attach = {a["name"]: a for a in attachments}
 
     asset_checks: list[dict[str, Any]] = []
     errors: list[str] = []
 
+    if len(gt_attach) != len(attachments):
+        errors.append("Duplicate Gitee release attachments")
+    if (gh_rel.get("body") or "").strip().splitlines() != (gt_rel.get("body") or "").strip().splitlines():
+        errors.append("Release notes mismatch")
     if not gh_tag_sha or not gt_tag_sha or gh_tag_sha != gt_tag_sha:
         errors.append(f"Tag commit SHA mismatch: github={gh_tag_sha}, gitee={gt_tag_sha}")
 
@@ -725,6 +756,9 @@ def verify_cross_platform(
             if expected_zip_sha256 and name.endswith(".zip") and not gh_sha:
                 gh_sha = expected_zip_sha256.lower()
 
+            progress(f"Verify {name} ({gh_size} bytes)")
+            if not gh_sha:
+                gh_sha = download_url_to_file(gh_a["browser_download_url"], tmp / name)
             entry: dict[str, Any] = {
                 "name": name,
                 "github_size": gh_size,
@@ -748,6 +782,7 @@ def verify_cross_platform(
                 errors.append(f"Size mismatch for {name}: github={gh_size}, gitee={entry['gitee_size']}")
 
             if verify_gitee_auth_download and gitee_token and gt_a.get("id") is not None:
+                progress(f"Authenticated download {name}")
                 dl_sha = gt_client.download_attach_file_authenticated(
                     int(gt_rel["id"]), int(gt_a["id"]), tmp / name
                 )
@@ -757,15 +792,21 @@ def verify_cross_platform(
                     if not entry["sha256_match"]:
                         errors.append(f"SHA256 mismatch for {name}: github={gh_sha}, gitee={dl_sha}")
 
+            progress(f"Anonymous download {name}")
             anon_probe = probe_anonymous_url(
                 entry["gitee_browser_download_url"],
                 download_and_hash_if_direct=True,
             )
             entry["anonymous_download_probe"] = anon_probe
-            if anon_probe.get("sha256") and gh_sha and anon_probe["sha256"] != gh_sha:
-                errors.append(
-                    f"Anonymous downloaded SHA256 mismatch for {name}: got={anon_probe['sha256']}, expected={gh_sha}"
-                )
+            public_match = (
+                anon_probe.get("status") == 200
+                and not anon_probe.get("requires_login")
+                and anon_probe.get("downloaded_bytes") == gh_size
+                and anon_probe.get("sha256") == gh_sha
+            )
+            if not public_match:
+                errors.append(f"Anonymous download failed size or SHA256 verification for {name}")
+            entry["sha256_match"] = public_match and entry["sha256_match"] is not False
             asset_checks.append(entry)
 
     repo_anon = probe_anonymous_url(f"https://gitee.com/{gitee_owner}/{gitee_repo}")
@@ -807,25 +848,21 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
         raise ReleaseSyncError("GITEE_TOKEN environment variable is required for Gitee sync")
     github_token = os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip() or None
 
+    progress(f"[1/6] Read GitHub release {args.tag}")
     gh_rel = fetch_github_release(args.github_owner, args.github_repo, args.tag, token=github_token)
     release_title = str(gh_rel.get("name") or f"RHODES-NAV {args.tag}")
     release_body = str(gh_rel.get("body") or "")
     prerelease = bool(gh_rel.get("prerelease"))
     target_commitish = str(gh_rel.get("target_commitish") or "main")
 
-    # Select ZIP and .sha256 assets (or all assets if non-standard)
-    assets = list(gh_rel.get("assets") or [])
-    if not assets:
-        raise ReleaseSyncError(f"GitHub release {args.tag} has no assets to sync")
-
+    assets = package_assets(gh_rel, args.tag)
+    progress("[2/6] Download and validate Windows ZIP and checksum")
     with tempfile.TemporaryDirectory(prefix="rhodes_sync_") as td:
         tmp_dir = Path(td)
         local_files: list[Path] = []
-        zip_path: Path | None = None
-        sha_path: Path | None = None
-
-        for asset in assets:
+        for asset in assets.values():
             name = str(asset["name"])
+            progress(f"Check GitHub asset {name}")
             dl_url = str(asset["browser_download_url"])
             expected_size = int(asset.get("size") or 0)
             gh_digest_raw = str(asset.get("digest") or "")
@@ -853,14 +890,11 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
                         f"Downloaded asset SHA256 mismatch for {name}: got {dl_sha}, expected {gh_sha}"
                     )
             local_files.append(dest)
-            if name.endswith(".zip"):
-                zip_path = dest
-            elif name.endswith(".sha256"):
-                sha_path = dest
 
-        verified_pair = None
-        if zip_path and sha_path:
-            verified_pair = verify_local_package_pair(zip_path, sha_path)
+        by_name = {path.name: path for path in local_files}
+        zip_name = f"RHODES_NAV_{args.tag}_win64.zip"
+        verified_pair = verify_local_package_pair(by_name[zip_name], by_name[zip_name + ".sha256"])
+        progress(f"[3/6] Push refs to Gitee, ZIP verified {verified_pair['zip_sha256']}")
 
         # Push branch (if requested) and tag to Gitee (strictly non-force)
         refspecs: list[str] = []
@@ -905,19 +939,24 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
             return 0
 
         gt = GiteeClient(args.gitee_owner, args.gitee_repo, token=gitee_token)
-        gt_rel, rel_action = gt.upsert_release(
-            tag_name=args.tag,
-            name=release_title,
-            body=release_body,
-            target_commitish=target_commitish,
-            prerelease=prerelease,
+        progress("[4/6] Synchronize Gitee release metadata")
+        gt_rel, rel_action = retry(
+            lambda: gt.upsert_release(
+                tag_name=args.tag, name=release_title, body=release_body,
+                target_commitish=target_commitish, prerelease=prerelease,
+            ),
+            "Gitee release upsert", attempts=2,
         )
+        progress(f"[5/6] Check attachments on Gitee release {gt_rel['id']} ({rel_action})")
         attach_results = gt.sync_attachments_idempotent(
             int(gt_rel["id"]),
             local_files,
             replace_existing=args.replace_attachments,
         )
 
+    for result in attach_results:
+        progress(f"{result['name']}: {result['action']}")
+    progress("[6/6] Verify tags, release notes and actual attachment downloads")
     report = verify_cross_platform(
         tag=args.tag,
         github_owner=args.github_owner,
@@ -926,7 +965,7 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
         gitee_repo=args.gitee_repo,
         github_token=github_token,
         gitee_token=gitee_token,
-        expected_zip_sha256=verified_pair["zip_sha256"] if verified_pair else None,
+        expected_zip_sha256=verified_pair["zip_sha256"],
         verify_gitee_auth_download=True,
     )
     report["sync_summary"] = {
@@ -959,13 +998,13 @@ def _write_github_step_summary(path: Path, report: dict[str, Any]) -> None:
     for a in report.get("assets", []):
         anon = a.get("anonymous_download_probe") or {}
         anon_desc = (
-            "Requires Gitee login (>1MB policy)"
+            "Login required"
             if anon.get("requires_login")
             else f"HTTP {anon.get('final_status') or anon.get('status')}"
         )
         lines.append(
             f"| `{a['name']}` | {a['github_size']} | {a['gitee_size']} | "
-            f"{'YES' if a.get('sha256_match') else 'N/A'} | {anon_desc} |"
+            f"{'YES' if a.get('sha256_match') else 'NO'} | {anon_desc} |"
         )
     if report.get("errors"):
         lines.extend(["", "### Errors"] + [f"- {e}" for e in report["errors"]])
@@ -986,7 +1025,7 @@ def _upsert_github_release_cli(
     if dry_run:
         return {"action": "dry_run", "tag": tag}
 
-    check = _run_cmd(["gh", "release", "view", tag, "--json", "tagName,assets"], check=False)
+    check = _run_cmd(["gh", "release", "view", tag, "--json", "tagName,assets,isDraft"], check=False)
     existing_assets: dict[str, dict[str, Any]] = {}
     if check.returncode != 0:
         cmd = [
@@ -994,33 +1033,21 @@ def _upsert_github_release_cli(
             "release",
             "create",
             tag,
+            "--verify-tag",
+            "--draft",
             "--title",
             title,
             "--notes-file",
             str(notes_file),
         ]
-        if prerelease:
-            cmd.append("--prerelease")
-        else:
-            cmd.append("--latest")
         _run_cmd(cmd)
         action = "created"
+        draft = True
     else:
         data = json.loads(check.stdout or "{}")
+        draft = data["isDraft"]
         for a in data.get("assets", []):
             existing_assets[str(a["name"])] = a
-        cmd = [
-            "gh",
-            "release",
-            "edit",
-            tag,
-            "--title",
-            title,
-            "--notes-file",
-            str(notes_file),
-            f"--prerelease={'true' if prerelease else 'false'}",
-        ]
-        _run_cmd(cmd)
         action = "updated"
 
     uploaded: list[dict[str, Any]] = []
@@ -1035,6 +1062,16 @@ def _upsert_github_release_cli(
             continue
         _run_cmd(["gh", "release", "upload", tag, str(path), "--clobber"])
         uploaded.append({"name": path.name, "action": "uploaded"})
+    # The Release event must see both assets even on the first workflow run.
+    cmd = [
+        "gh", "release", "edit", tag, "--title", title, "--notes-file", str(notes_file),
+        f"--prerelease={'true' if prerelease else 'false'}",
+    ]
+    if draft:
+        cmd.append("--draft=false")
+        if not prerelease:
+            cmd.append("--latest")
+    _run_cmd(cmd)
     return {"action": action, "assets": uploaded}
 
 

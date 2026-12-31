@@ -14,6 +14,77 @@ import release_dual_platform as rdp  # noqa: E402
 
 
 class TestReleaseDualPlatform(unittest.TestCase):
+    def test_gitee_empty_200_is_missing_release(self) -> None:
+        client = rdp.GiteeClient("owner", "repo")
+        with mock.patch.object(rdp, "_http_json", return_value=(200, None)):
+            self.assertIsNone(client.get_release_by_tag("v1.3.2-beta"))
+
+    def test_missing_incomplete_or_duplicate_assets_rejected(self) -> None:
+        tag = "v1.3.3-beta"
+        package = {"name": f"RHODES_NAV_{tag}_win64.zip", "size": 123}
+        checksum = {"name": package["name"] + ".sha256", "size": 100}
+        for files in ([], [package], [checksum], [package, package, checksum],
+                      [package, dict(checksum, size=0)], [dict(package, state="new"), checksum]):
+            with self.subTest(files=files), self.assertRaises(rdp.ReleaseSyncError):
+                rdp.package_assets({"assets": files}, tag)
+
+    def test_draft_published_only_after_both_uploads(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(rdp, "_run_cmd") as run:
+            run.return_value.returncode = 1  # first lookup reports missing release
+            files = [Path(td) / name for name in ("app.zip", "app.zip.sha256")]
+            for path in files:
+                path.write_bytes(b"asset")
+            rdp._upsert_github_release_cli(
+                tag="v1", title="Test", notes_file=Path("notes.md"), prerelease=False, files=files,
+            )
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([cmd[2] for cmd in commands], ["view", "create", "upload", "upload", "edit"])
+            self.assertIn("--draft", commands[1])
+            self.assertIn("--draft=false", commands[-1])
+            self.assertIn("--latest", commands[-1])
+
+    @mock.patch.object(rdp.time, "sleep")
+    def test_upload_timeout_reconciles_accepted_file(self, sleep: mock.Mock) -> None:
+        client = rdp.GiteeClient("owner", "repo", "test")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "app.zip"
+            path.write_bytes(b"zip")
+            uploaded = {"id": 23, "name": path.name, "size": 3}
+            with mock.patch.object(client, "list_attach_files", side_effect=[[], [uploaded]]), \
+                    mock.patch.object(client, "upload_attach_file", side_effect=TimeoutError) as send:
+                result = client.sync_attachments_idempotent(42, [path])
+                self.assertEqual(result[0]["id"], 23)
+                send.assert_called_once()
+                sleep.assert_called_once()
+
+    @mock.patch.object(rdp.time, "sleep")
+    def test_network_retries_are_finite(self, sleep: mock.Mock) -> None:
+        request = mock.Mock(side_effect=TimeoutError)
+        with self.assertRaises(rdp.ReleaseSyncError):
+            rdp.retry(request, "download", attempts=2)
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_anonymous_download_must_match_size_and_digest(self) -> None:
+        tag = "v1.3.3-beta"
+        name = f"RHODES_NAV_{tag}_win64.zip"
+        assets = [{"name": n, "size": 10, "digest": "sha256:" + "a" * 64}
+                  for n in (name, name + ".sha256")]
+        valid = {"status": 200, "sha256": "a" * 64, "downloaded_bytes": 10}
+        with mock.patch.object(rdp, "fetch_github_release", return_value={"assets": assets}), \
+                mock.patch.object(rdp, "get_remote_tag_sha", return_value="abc"), \
+                mock.patch.object(rdp.GiteeClient, "get_release_by_tag", return_value={"id": 1}), \
+                mock.patch.object(rdp.GiteeClient, "list_attach_files", return_value=assets), \
+                mock.patch.object(rdp, "probe_anonymous_url") as probe:
+            for changes in ({}, {"requires_login": True}, {"downloaded_bytes": 9},
+                            {"sha256": None}, {"sha256": "b" * 64}, {"status": 404}):
+                with self.subTest(changes=changes):
+                    probe.side_effect = [dict(valid, **changes), valid, {"status": 200}, {"status": 200}]
+                    report = rdp.verify_cross_platform(
+                        tag=tag, github_owner="owner", github_repo="repo", gitee_owner="owner", gitee_repo="repo",
+                    )
+                    self.assertEqual(report["ok"], not changes)
+
     def test_verify_local_package_pair_ok_and_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

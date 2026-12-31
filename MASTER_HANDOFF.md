@@ -71,7 +71,7 @@ src/ets2_greenlight/
 辅助脚本与测试：
 - `scripts/rhodes_nav_entry.py`、`scripts/rhodes_nav.spec`、`scripts/build_portable_release.py`：PyInstaller `onedir` 打包、51 条语音完整性与洁净审计及 `.sha256` 生成脚本。
 - `tools/plugin_manager.py`、`tools/generate_voice.py`、`tools/generate_synthetic_sample.py`：CLI 辅助工具。
-- `tests/`：18 个测试模块，共 **145 项**自动化回归测试。
+- `tests/`：18 个测试模块，v1.3.3-beta 标签含 145 项，主线增加 6 项发布回归后共 **151 项**。
 - `scripts/release_dual_platform.py`、`.github/workflows/sync-gitee-release.yml`：双平台发布、同步与验收。
 
 ---
@@ -79,7 +79,7 @@ src/ets2_greenlight/
 ## 3. 开发验证与打包命令
 
 ```powershell
-# 1. 运行全量 145 项自动化回归测试
+# 1. 运行全量自动化回归测试
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 
@@ -246,7 +246,9 @@ python -m ets2_greenlight --mode export-diagnostics
 
 - [GitHub 主库](https://github.com/Shimakazer233/RHODES-NAV) 为 `origin`，国内 [Gitee 镜像](https://gitee.com/Shimakazer233/RHODES-NAV) 为 `gitee`。两端分支 `main`，标签格式 `vX.Y.Z-beta`。沿用历史做法，版本名带 beta，正式推荐包在 GitHub 设置 Latest，`prerelease=false`。本版 ZIP 为 `RHODES_NAV_v1.3.3-beta_win64.zip`，22,675,587 字节，SHA-256 为 `0B5AFAE3C921AD6EE50D566022B8021455897D55CE1CCA1DBB3E7D4F161C598A`。
 - 本次发布前实查工作流为 active，仓库 Actions Secret `GITEE_TOKEN` 已配置，`GITEE_OWNER`、`GITEE_REPO` 使用默认值。GitHub CLI 及 Gitee SSH 远端可用。此前手动运行 `52953624570` 失败，脚本在 `a8abd45` 处理了 Gitee 的 200 空响应；`52953793271` 在同步步骤达到 15 分钟超时。配置存在与同步完成应分别核验。[工作流记录](https://github.com/Shimakazer233/RHODES-NAV/actions/workflows/sync-gitee-release.yml)
-- [同步工作流](.github/workflows/sync-gitee-release.yml) 监听 GitHub Release 的 published、edited，也支持 workflow_dispatch。同标签串行。`scripts/release_dual_platform.py` 读取 GitHub 发行信息和附件，校验文件对，非强制推送主线和标签，按标签创建或更新 Gitee Release，按名称、大小处理附件，再核对提交、标题、标志、认证下载与匿名访问。Gitee 较大文件可能需要登录。
+- 2026-12-31 发布实录。两端附注标签 `v1.3.3-beta` 剥离后为 `fba91f3`。首次自动任务 `52969306663` 已生成发行页，附件仍为空，为避免与本机直传冲突主动取消。旧脚本缺少逐段日志，无法从历史运行确定超时具体发生在哪个请求。通过 Gitee 编辑页补传 v1.3.3-beta 和 v1.3.2-beta 各自原件。本机无登录下载四个附件均返回 HTTP 200，哈希与 GitHub 相同，两个 ZIP 均通过 CRC 且含 `RHODES_NAV.exe`。
+- 主线 `f938af7` 将首次发布改成草稿传齐再公开，增加分步进度、传输时限、有限重试和匿名下载强校验。全量回归 151/151。手动调度 [v1.3.3-beta](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/52970795521) 和 [v1.3.2-beta](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/52970815275) 均通过。已存在的附件跳过上传后逐个通过认证与匿名下载校验。下一次全新发行需检查 `uploaded` 和实际传输进度，确认首次大文件上传。
+- [同步工作流](.github/workflows/sync-gitee-release.yml) 监听 GitHub Release 的 published、edited，也支持 workflow_dispatch。同标签串行。`scripts/release_dual_platform.py` 读取 GitHub 发行信息和附件，校验文件对，非强制推送主线和标签，按标签创建或更新 Gitee Release，按名称、大小处理附件，再核对提交、标题、正文、标志、认证下载与匿名下载。
 - 发布前比对 `src/`、配置模板、打包入口、spec、构建脚本、DLL、内置音频、模板及许可证。`build_portable_release.py` 以 ready.wav 生成兜底音频并规范化语音清单。输入相同时复用已验证 ZIP 和校验文件。版本位置还包括 `__init__.py`、版本测试、README、CHANGELOG 和本手册。
-- 验收后提交、创建附注标签，推送主线与该标签。建议用 GitHub 草稿先传齐两个附件，校验后发布为 Latest，让发布事件一次读到全部文件。用 `gh run list --workflow sync-gitee-release.yml` 和 `gh run view <运行ID>` 检查本标签的触发及结论。分别核对两端 main、附注标签剥离后的提交、发行说明正文和回读 ZIP 的哈希，匿名登录跳转单独记录。
+- 验收后提交、创建附注标签，推送主线与该标签。GitHub 草稿先传齐两个附件，校验后发布为 Latest，让发布事件一次读到全部文件。用 `gh run list --workflow sync-gitee-release.yml` 和 `gh run view <运行ID>` 检查本标签的触发及结论。分别核对两端 main、附注标签剥离后的提交、发行说明正文及两个文件的字节数和 SHA-256。登录跳转、仅有自动源码压缩包或任何附件未能匿名下载均判为失败。
 - 失败时先看具体步骤和镜像现状，再按 [双平台手册](docs/DUAL_PLATFORM_RELEASE.md) 对同一标签重试。可用 `gh workflow run sync-gitee-release.yml -f tag_name=v1.3.3-beta -f sync_branch=main`，或在本地已配置授权的环境执行 `python scripts/release_dual_platform.py sync-from-github --tag v1.3.3-beta --local-dist-dir dist --gitee-push-mode ssh`。本地 Gitee SSH 负责 Git 引用，发行附件 API 另需授权。凭据只通过受支持的认证机制配置，日志、文档和仓库不得写入凭据。

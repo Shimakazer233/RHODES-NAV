@@ -45,14 +45,16 @@ Host gitee.com
 
 ### 3.1 自动触发流程
 
-每当在 GitHub 发布（`published`）或编辑（`edited`）一个正式/测试 Release 时，GitHub Actions 会自动执行：
+发布脚本先创建 GitHub 草稿并上传 ZIP 和同名校验文件，再公开发行版。已有发行版也先同步附件再更新说明。GitHub 发布（`published`）或编辑（`edited`）事件会触发以下步骤。
 1. 完整检出仓库历史与全部标签（`fetch-depth: 0`）。
 2. 从 GitHub Release 读取元数据（`tag_name`、`name`、`body`、`prerelease`、`target_commitish`）并下载对应 `.zip` 与 `.sha256` 附件。
 3. 核验下载的 `.zip` 与 `.sha256` 文件及 GitHub 资产摘要（SHA-256）完全一致。
 4. 通过临时 `GIT_ASKPASS`（Token 仅经环境变量传递、不入 URL/日志）以非强制方式推送 `main` 分支和目标标签到 Gitee。
 5. 幂等创建或更新 Gitee Release（按 `tag_name` 查重，存在则 `PATCH` 更新，绝不重复创建）。
 6. 幂等上传 `.zip` 与 `.sha256` 附件（同名且字节大小一致时跳过；大小不一致时先删旧附件再上传，绝不产生重复附件）。
-7. 自动执行跨平台一致性核验（提交 SHA、版本标签、标题、预发布状态、附件字节数与认证下载 SHA-256、未登录匿名访问探针），并将汇总表写入 GitHub Actions Summary。
+7. 核验提交 SHA、版本标签、标题、正文和预发布状态，通过认证 API 和匿名直链分别回读附件，并将结果写入 GitHub Actions Summary。跳过上传的同名文件也要回读。
+
+脚本按六个阶段实时输出进度。JSON 请求超时 20 秒，Git 命令超时 90 秒，文件传输单次网络操作超时 45 秒。上传循环限 15 分钟，下载循环限 5 分钟，长传输每约 20 秒记录字节数。临时网络故障和 HTTP 408、429、500、502、503、504 只做有限重试。上传最多尝试两次，重试前重新查询服务端，避免重复写入。整个作业限 45 分钟。
 
 ### 3.2 首次配置 Gitee Token（最小权限）
 
@@ -138,5 +140,6 @@ python scripts/release_dual_platform.py verify --tag v1.3.1-beta
 3. ZIP 与 `.sha256` 附件在两平台均存在、字节大小一致，且下载后的 SHA-256 校验值完全一致。
 4. Gitee 仓库主页与 Release 页面支持未登录用户直接公开浏览。
 
-> **关于 Gitee 未登录用户下载附件的平台规则**：  
-> Gitee 官方对 **未登录用户** 下载大于 **1 MB** 的 Release 附件会触发登录跳转（`302 -> /login`），小于 1 MB 的文件（如 `.sha256`）通常可直接访问，但约 20 MB 的绿色便携版 `.zip` 在 Gitee 上需要登录免费 Gitee 账号后方可下载。请在 `README.md` 与发行说明中提前告知国内用户，并由 `verify` 命令如实记录匿名探测结果。
+5. 从 Gitee 发行版公开直链发起无 Cookie、无认证的 GET，跟随 CDN 跳转，最终 HTTP 200，两个文件的下载字节数、SHA-256 均与 GitHub 一致。
+
+2026-12-31 已在本机实测 v1.3.2-beta 和 v1.3.3-beta 匿名下载成功。遇到登录跳转、缺件或校验失败，按本次实际响应排查。若远端上传停滞，先确认同标签任务已结束，再用已登录的 Gitee 发行版编辑页补传经 GitHub 摘要验证的原始文件对。保存后重跑该标签的 `verify` 和工作流，保留下载结果。

@@ -17,7 +17,7 @@
 | [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.3.3-beta) | [RHODES_NAV_v1.3.3-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip.sha256) |
 | [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.3.3-beta) | [RHODES_NAV_v1.3.3-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip.sha256) |
 
-两端使用同一份安装包。Gitee 下载较大附件可能要求登录。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.3.3-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
+两端使用同一份安装包。已实测 Gitee 未登录下载，选择文件名含 `win64` 的 ZIP 即可。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.3.3-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
 
 ## 选择地图模式
 
@@ -153,7 +153,7 @@ python scripts\build_portable_release.py
 ├── samples/synthetic_ab_demo.jsonl  # 合成双路口离线回放测试样本
 ├── scripts/                         # PyInstaller 打包脚本与双平台发布同步脚本
 ├── src/ets2_greenlight/             # 核心源码（共享内存/地图索引/绿波/高速导航/限速辅助/矢量HUD/语音）
-├── tests/                           # 自动化回归测试（18 个模块，145 项）
+├── tests/                           # 自动化回归测试（18 个模块，151 项）
 ├── tools/                           # 语音生成、合成样本与插件管理工具
 ├── vendor/ets2la_sdk_1.62/          # 外部插件清单（DLL 见获取说明）
 ├── voice_pack_template/             # 空白自定义语音包模板与 51 条中文台词清单

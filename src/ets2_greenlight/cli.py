@@ -42,10 +42,12 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
     _emit(f"=== RHODES NAV · ETS2 信号灯助手 v{__version__} 自检 ===")
     _emit(f"Python: {sys.version.split()[0]} (64-bit={sys.maxsize > 2**32}, frozen={getattr(sys, 'frozen', False)})")
     _emit(f"程序根目录: {PROJECT_ROOT}")
+    _emit(f"运行模式: {'地图兼容模式（纯 SDK，静态地图索引已隔离）' if cfg.map_compat_mode else '正常模式（本地地图索引）'}")
     _emit(
         f"配置校验: 通过 (lead={cfg.lead_time_sec}s, latency_comp={cfg.audio_latency_sec}s, "
         f"stop<{cfg.stop_speed_kmh}km/h for {cfg.stop_hold_sec}s, greenwave={cfg.greenwave_enabled}, "
-        f"speed_assist={cfg.speed_assist_enabled}[road={cfg.road_limit_notice_enabled},voice={cfg.road_limit_voice_enabled},overspeed={cfg.overspeed_visual_enabled}])"
+        f"speed_assist={cfg.speed_assist_enabled}[road={cfg.road_limit_notice_enabled},voice={cfg.road_limit_voice_enabled},overspeed={cfg.overspeed_visual_enabled}], "
+        f"map_compat_mode={cfg.map_compat_mode})"
     )
     _emit(f"ETS2 进程运行中: {'是' if is_process_running('eurotrucks2.exe') else '否'}")
 
@@ -60,18 +62,23 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
     env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
     _emit(f"自动识别 ETS2 版本: {env.game_version or '未检测到'} | 资料档案: {env.active_profile or '未检测到'} | 档案数: {len(env.archives)}")
     db_path = cfg.resolve_path(cfg.map_index_path)
-    idx = MapIndex.load_file(db_path, expected_version=env.game_version, expected_fingerprint=env.map_fingerprint)
-    if idx.is_loaded:
+    if cfg.map_compat_mode:
         _emit(
-            f"本地地图索引: 就绪 ({idx.index_version_tag}) | "
-            f"节点={idx.meta.get('node_count')} 道路={idx.meta.get('road_count')} "
-            f"信号灯路口={idx.meta.get('traffic_light_prefab_count')} "
-            f"限速标志={idx.meta.get('speed_sign_count', '0')} "
-            f"(提前预警={'可用' if idx.has_speed_signs else '需重建索引'})"
+            f"本地地图索引: 已隔离（纯 SDK 兼容模式；磁盘原索引文件{'存在并保留' if db_path.exists() else '不存在'}）"
         )
     else:
-        _emit(f"本地地图索引: 未就绪 ({idx.load_error}) -> 可运行 --mode build-map 或在界面点击「重建地图索引」")
-    idx.close()
+        idx = MapIndex.load_file(db_path, expected_version=env.game_version, expected_fingerprint=env.map_fingerprint)
+        if idx.is_loaded:
+            _emit(
+                f"本地地图索引: 就绪 ({idx.index_version_tag}) | "
+                f"节点={idx.meta.get('node_count')} 道路={idx.meta.get('road_count')} "
+                f"信号灯路口={idx.meta.get('traffic_light_prefab_count')} "
+                f"限速标志={idx.meta.get('speed_sign_count', '0')} "
+                f"(提前预警={'可用' if idx.has_speed_signs else '需重建索引'})"
+            )
+        else:
+            _emit(f"本地地图索引: 未就绪 ({idx.load_error}) -> 可运行 --mode build-map 或在界面点击「重建地图索引」")
+        idx.close()
 
     # Voice pack check
     vm = VoicePackManager(

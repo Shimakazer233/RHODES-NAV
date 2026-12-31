@@ -123,6 +123,7 @@ class AppConfig:
 
     # First-run setup wizard & game path overrides (optional; auto-detected when empty)
     first_run_completed: bool = False
+    map_compat_mode: bool = False  # Pure SDK compatibility mode (isolates static map index)
     timing_cache_path: str = "data/verified_timings.json"
     map_index_path: str = "data/map_index_v2.sqlite"
     ets2_game_dir: str = ""

@@ -122,6 +122,8 @@ class SpeedAssistController:
 
     def set_map_index(self, map_index: MapIndex | None) -> None:
         self.map_index = map_index
+        if map_index is None or not map_index.has_speed_signs:
+            self._clear_ahead_state(keep_recent_announced=False)
 
     def reset(self, *, clear_all: bool = True) -> None:
         self._baseline_established = False

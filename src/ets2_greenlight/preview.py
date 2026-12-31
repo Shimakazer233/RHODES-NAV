@@ -568,7 +568,9 @@ class IntersectionPreviewEngine:
         fx, fz = heading_turns_to_forward_xz(telemetry.heading_turns)
         clusters = cluster_semaphores(semaphores, radius_m=self.cfg.intersection_cluster_radius_m)
 
-        if route.status != ChannelStatus.ONLINE:
+        if self.map_index.load_error == "compat_mode_pure_sdk":
+            mode_tag = "纯SDK兼容模式"
+        elif route.status != ChannelStatus.ONLINE:
             mode_tag = "按当前道路"
         elif not self.map_index.is_loaded:
             mode_tag = "按当前道路(无地图索引)"

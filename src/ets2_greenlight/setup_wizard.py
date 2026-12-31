@@ -55,12 +55,14 @@ class FirstRunWizardDialog:
         self.on_complete = on_complete
         self._auto_build_triggered = False
         self._poll_job: str | None = None
+        self._last_build_state: str = self.engine.map_builder.status.state
+        self._failure_prompt_shown = False
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"RHODES NAV v{__version__} · 初始化向导与插件管理")
         self.win.configure(bg=BG_MAIN)
-        self.win.geometry("670x570")
-        self.win.minsize(630, 530)
+        self.win.geometry("680x610")
+        self.win.minsize(640, 560)
         self.win.transient(parent)
 
         self._game_dir_var = tk.StringVar()
@@ -263,6 +265,20 @@ class FirstRunWizardDialog:
             pady=2,
             font=("Microsoft YaHei UI", 8),
         ).pack(side=tk.RIGHT, padx=(4, 0))
+        self._compat_mode_btn = tk.Button(
+            r3_top,
+            text="使用兼容模式",
+            command=self._on_use_compat_mode,
+            bg="#3B2F12",
+            fg=COLOR_AMBER,
+            activebackground="#57441A",
+            relief=tk.FLAT,
+            padx=9,
+            pady=2,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._compat_mode_btn.pack(side=tk.RIGHT, padx=(4, 0))
+
         self._build_map_btn = tk.Button(
             r3_top,
             text="开始 / 重建索引",
@@ -389,6 +405,18 @@ class FirstRunWizardDialog:
     def _refresh_map_labels(self) -> None:
         st: MapBuildStatus = self.engine.map_builder.status
         idx = self.engine.map_index
+        if self.cfg.map_compat_mode:
+            self._map_progress_var.set(0.0)
+            self._map_status_var.set(
+                "已启用地图兼容模式（纯 SDK，跳过静态地图索引 · 适用于 ProMods 等受保护模组）。\n"
+                "不可用功能：高速出口/分流提醒、前方降限速预告、静态地图远距/配时预测。"
+            )
+            self._map_status_lbl.config(fg=COLOR_AMBER)
+            self._compat_mode_btn.config(text="当前：兼容模式", state=tk.DISABLED)
+            self._last_build_state = st.state
+            return
+
+        self._compat_mode_btn.config(text="使用兼容模式", state=tk.NORMAL)
         if st.state == "building":
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"正在构建地图索引 ({st.progress_pct:.0f}%)：{st.stage}")
@@ -401,8 +429,13 @@ class FirstRunWizardDialog:
             self._map_status_lbl.config(fg=COLOR_GREEN)
         elif st.state == "failed":
             self._map_progress_var.set(0.0)
-            self._map_status_var.set(f"{st.stage}：{st.error}（可点击左下角「导出诊断报告」提交排查）")
+            self._map_status_var.set(
+                f"{st.stage}：{st.error}\n（如使用了 ProMods 等加密模组，可点右侧「使用兼容模式」跳过索引，或点左下角「导出诊断报告」）"
+            )
             self._map_status_lbl.config(fg=COLOR_RED)
+            if self._last_build_state == "building" and not self._failure_prompt_shown:
+                self._failure_prompt_shown = True
+                self.win.after(120, lambda err=st.error: self._prompt_compat_mode_on_failure(err))
         elif st.state == "cancelled":
             self._map_progress_var.set(0.0)
             self._map_status_var.set(f"{st.stage}：{st.error}")
@@ -415,11 +448,12 @@ class FirstRunWizardDialog:
             self._map_status_lbl.config(fg=COLOR_GREEN)
         else:
             self._map_progress_var.set(0.0)
-            self._map_status_var.set("尚未构建本机地图索引（点击右侧「开始 / 重建索引」即可自动生成）")
+            self._map_status_var.set("尚未构建本机地图索引（点击右侧「开始 / 重建索引」，或点「使用兼容模式」跳过构建）")
             self._map_status_lbl.config(fg=COLOR_AMBER)
+        self._last_build_state = st.state
 
     def _maybe_auto_build_map(self) -> None:
-        if not self.win.winfo_exists() or self._auto_build_triggered:
+        if not self.win.winfo_exists() or self._auto_build_triggered or self.cfg.map_compat_mode:
             return
         if (
             self._env.game_dir is not None
@@ -427,6 +461,7 @@ class FirstRunWizardDialog:
             and self.engine.map_builder.status.state != "building"
         ):
             self._auto_build_triggered = True
+            self._failure_prompt_shown = False
             self.engine.rebuild_map_index_async()
             if self.on_status_msg:
                 self.on_status_msg("首次启动：已自动开始后台构建本机地图索引...")
@@ -435,7 +470,7 @@ class FirstRunWizardDialog:
         self.cfg.ets2_game_dir = ""
         self.cfg.save()
         self._refresh_all_status()
-        if self._env.game_dir is not None and not self.engine.map_index.is_loaded:
+        if not self.cfg.map_compat_mode and self._env.game_dir is not None and not self.engine.map_index.is_loaded:
             self._on_start_map_build()
 
     def _on_browse_game_dir(self) -> None:
@@ -458,7 +493,7 @@ class FirstRunWizardDialog:
         self._refresh_all_status()
         if self.on_status_msg:
             self.on_status_msg(f"已手动设置游戏目录：{p}")
-        if not self.engine.map_index.is_loaded:
+        if not self.cfg.map_compat_mode and not self.engine.map_index.is_loaded:
             self._on_start_map_build()
 
     def _on_install_plugins(self) -> None:
@@ -547,10 +582,58 @@ class FirstRunWizardDialog:
         else:
             messagebox.showwarning("提示", res.message, parent=self.win)
 
+    def _on_use_compat_mode(self, *, show_notice: bool = True) -> None:
+        self.engine.set_map_compat_mode(True)
+        self.cfg.save()
+        self._refresh_map_labels()
+        if self.on_status_msg:
+            self.on_status_msg("已启用地图兼容模式（纯 SDK，不加载静态地图索引）")
+        if show_notice and self.win.winfo_exists():
+            messagebox.showinfo(
+                "已启用地图兼容模式（纯 SDK）",
+                "已跳过本地静态地图索引，仅使用游戏 SDK 实时数据运行（不删除原有索引，随时可在「语音与地图」切回正常模式）。\n\n"
+                "【保留功能】\n"
+                "• 红绿灯实时倒计时与绿灯提前播报\n"
+                "• 直道、缓弯红绿灯双行预览\n"
+                "• 当前绿灯及已学习周期的绿波建议\n"
+                "• 当前限速变化提醒与超速视觉提示\n\n"
+                "【不可用功能】\n"
+                "• 高速出口与分流提前提醒\n"
+                "• 前方降限速提前预告\n"
+                "• 依赖静态地图拓扑与配时的远距/首次过灯预测",
+                parent=self.win,
+            )
+
+    def _prompt_compat_mode_on_failure(self, err_text: str) -> None:
+        if not self.win.winfo_exists() or self.cfg.map_compat_mode:
+            return
+        switch = messagebox.askyesno(
+            "地图索引构建失败 · 是否切换兼容模式？",
+            f"本次构建本地地图索引失败：\n{err_text}\n\n"
+            "如果你正在使用 ProMods 等受保护地图模组，推荐切换至「地图兼容模式（纯 SDK 模式）」：\n"
+            "• 可用：红绿灯实时倒计时与绿灯提前播报、直道/缓弯双行预览、当前绿灯/已学习周期绿波、当前限速变化提醒与超速提示。\n"
+            "• 停用：高速出口与分流提醒、前方降限速预告、静态地图拓扑/配时预测。\n\n"
+            "是否立即切换为「地图兼容模式（纯 SDK）」？\n（不会删除原有索引文件，随时可在设置切回；也可点左下角「导出诊断报告」反馈排查）",
+            parent=self.win,
+        )
+        if switch:
+            self._on_use_compat_mode(show_notice=False)
+
     def _on_start_map_build(self) -> None:
         if self._env.game_dir is None:
             messagebox.showwarning("未找到游戏目录", "请先在第 1 步选择《欧洲卡车模拟 2》安装目录。", parent=self.win)
             return
+        if self.cfg.map_compat_mode:
+            confirm = messagebox.askyesno(
+                "退出兼容模式并构建索引",
+                "当前处于「地图兼容模式（纯 SDK）」。\n是否切换回正常模式并尝试构建本地地图索引？",
+                parent=self.win,
+            )
+            if not confirm:
+                return
+            self.engine.set_map_compat_mode(False)
+            self.cfg.save()
+        self._failure_prompt_shown = False
         started = self.engine.rebuild_map_index_async()
         if not started and self.on_status_msg:
             self.on_status_msg("地图索引正在后台构建中...")

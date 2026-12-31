@@ -1077,22 +1077,32 @@ def export_diagnostics_bundle(
                 "failure_report_path": sanitize_path(st.failure_report_path),
             }
         else:
-            try:
-                idx = MapIndex.load_file(
-                    db_path,
-                    expected_version=detected.game_version if detected else "",
-                    expected_fingerprint=detected.map_fingerprint if detected else "",
-                )
+            if eff_cfg.map_compat_mode:
                 map_idx_summary = {
-                    "is_loaded": idx.is_loaded,
-                    "load_error": idx.load_error,
-                    "index_version_tag": idx.index_version_tag,
-                    "has_speed_signs": idx.has_speed_signs,
-                    "meta": dict(idx.meta),
+                    "is_loaded": False,
+                    "load_error": "compat_mode_pure_sdk",
+                    "index_version_tag": "compat_mode_pure_sdk",
+                    "has_speed_signs": False,
+                    "preserved_db_exists": bool(db_path.exists()),
+                    "meta": {},
                 }
-                idx.close()
-            except Exception as exc:
-                map_idx_summary = {"error": f"{type(exc).__name__}:{exc}"}
+            else:
+                try:
+                    idx = MapIndex.load_file(
+                        db_path,
+                        expected_version=detected.game_version if detected else "",
+                        expected_fingerprint=detected.map_fingerprint if detected else "",
+                    )
+                    map_idx_summary = {
+                        "is_loaded": idx.is_loaded,
+                        "load_error": idx.load_error,
+                        "index_version_tag": idx.index_version_tag,
+                        "has_speed_signs": idx.has_speed_signs,
+                        "meta": dict(idx.meta),
+                    }
+                    idx.close()
+                except Exception as exc:
+                    map_idx_summary = {"error": f"{type(exc).__name__}:{exc}"}
 
         # Archives inventory (names & sizes only)
         ets2_env_summary: dict[str, Any] = {}
@@ -1132,6 +1142,7 @@ def export_diagnostics_bundle(
                 "report_kind": "diagnostics_bundle",
                 "generated_at_local": datetime.now().isoformat(timespec="seconds"),
                 "app_version": __version__,
+                "runtime_mode": "compat_pure_sdk" if eff_cfg.map_compat_mode else "normal_map_index",
                 "session_id": getattr(engine, "session_id", ""),
                 "environment": env_diag,
                 "ets2_env": ets2_env_summary,

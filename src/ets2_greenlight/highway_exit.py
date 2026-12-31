@@ -731,7 +731,12 @@ class HighwayExitController:
         self._last_route_hash = route.route_hash
 
         if not self.map_index.is_loaded or not self.map_index.has_highway_topology:
-            return self._inactive("map_index_no_highway_topology", cancel_audio=False)
+            reason = (
+                "compat_mode_pure_sdk"
+                if self.map_index.load_error == "compat_mode_pure_sdk"
+                else "map_index_no_highway_topology"
+            )
+            return self._inactive(reason, cancel_audio=False)
 
         fx, fz = heading_turns_to_forward_xz(telemetry.heading_turns)
         _, eff_max = self.effective_dynamic_bounds()

@@ -82,6 +82,7 @@ class CoreEngine:
         self.route_reader = route_reader or RouteReader()
         self.camera_reader = camera_reader or CameraReader()
 
+        self._auto_detect_env = bool(auto_detect_env)
         # Auto-detect ETS2 environment for cache compatibility validation (fast, read-only)
         self.detected_env: DetectedEts2Env | None = (
             detect_ets2_environment(
@@ -93,7 +94,10 @@ class CoreEngine:
         )
 
         self._map_db_path = self.cfg.resolve_path(self.cfg.map_index_path)
-        if map_index is not None:
+        if self.cfg.map_compat_mode:
+            # Strict isolation in Pure SDK Compatibility Mode: never load or delete existing index file
+            self.map_index = MapIndex(load_error="compat_mode_pure_sdk")
+        elif map_index is not None:
             self.map_index = map_index
         else:
             exp_ver = self.detected_env.game_version if self.detected_env else ""
@@ -307,9 +311,72 @@ class CoreEngine:
         with self._lock:
             self._sync_default_ready_clip()
 
+    def set_map_compat_mode(self, enabled: bool) -> tuple[bool, str]:
+        """Switch between Pure SDK Compatibility Mode (`enabled=True`) and Normal Map Index Mode (`enabled=False`).
+
+        - Enabling compat mode cancels any active build, closes and strictly isolates any loaded map index
+          without deleting the SQLite file on disk, and clears map-dependent transient states.
+        - Disabling compat mode re-validates the preserved SQLite index on disk against current ETS2
+          version and fingerprint before loading; returns `(index_loaded, reason)`.
+        """
+        target = bool(enabled)
+        if target:
+            self.map_builder.cancel()
+            with self._lock:
+                self.cfg.map_compat_mode = True
+                old = self.map_index
+                isolated = MapIndex(load_error="compat_mode_pure_sdk")
+                self.map_index = isolated
+                self.preview.set_map_index(isolated)
+                self.preview.reset()
+                self.highway_exit.set_map_index(isolated)
+                self.highway_exit.reset(clear_spoken=True)
+                self.speed_assist.set_map_index(isolated)
+                self.green_wave.reset(clear_spoken=False)
+                self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                old.close()
+            logger.info("Map compatibility mode ENABLED (pure SDK; static map index isolated, file preserved).")
+            return (True, "compat_mode_pure_sdk")
+
+        # Switching back to Normal Mode: re-detect env and strictly validate existing SQLite index before use
+        env: DetectedEts2Env | None = self.detected_env
+        if self._auto_detect_env:
+            env = detect_ets2_environment(
+                game_dir_override=self.cfg.ets2_game_dir,
+                docs_dir_override=self.cfg.ets2_docs_dir,
+            )
+            self.detected_env = env
+        exp_ver = env.game_version if env else ""
+        exp_fp = env.map_fingerprint if env else ""
+        validated = MapIndex.load_file(
+            self._map_db_path,
+            expected_version=exp_ver,
+            expected_fingerprint=exp_fp,
+        )
+        with self._lock:
+            self.cfg.map_compat_mode = False
+            self._auto_rebuild_attempted = False
+            old = self.map_index
+            self.map_index = validated
+            self.preview.set_map_index(validated)
+            self.preview.reset()
+            self.highway_exit.set_map_index(validated)
+            self.highway_exit.reset(clear_spoken=True)
+            self.speed_assist.set_map_index(validated)
+            self.green_wave.reset(clear_spoken=False)
+            old.close()
+        if validated.is_loaded:
+            logger.info("Map compatibility mode DISABLED: preserved map index validated and reloaded (%s).", validated.index_version_tag)
+            return (True, "")
+        reason = validated.load_error or "map_index_unloaded"
+        logger.info("Map compatibility mode DISABLED: preserved map index not usable (%s).", reason)
+        return (False, reason)
+
     def needs_map_index_rebuild(self) -> tuple[bool, str]:
         """Return `(True, reason)` when local map index is missing or stale vs current ETS2 install."""
         with self._lock:
+            if self.cfg.map_compat_mode:
+                return (False, "compat_mode_pure_sdk")
             if self._map_index_injected or self.map_index.is_loaded:
                 return (False, "")
             err = self.map_index.load_error or "map_index_unloaded"
@@ -343,6 +410,10 @@ class CoreEngine:
         on_done: Callable[[MapBuildStatus], None] | None = None,
     ) -> bool:
         """Rebuild local SQLite map index in background thread and hot-swap atomically upon success."""
+        with self._lock:
+            if self.cfg.map_compat_mode:
+                logger.info("Skipping map index rebuild while Pure SDK Compatibility Mode is active.")
+                return False
         env = detect_ets2_environment(
             game_dir_override=self.cfg.ets2_game_dir,
             docs_dir_override=self.cfg.ets2_docs_dir,
@@ -352,38 +423,61 @@ class CoreEngine:
         def _before_swap() -> None:
             with self._lock:
                 self.map_index.close()
-                self.map_index = MapIndex(load_error="rebuilding_swap")
+                self.map_index = MapIndex(
+                    load_error="compat_mode_pure_sdk" if self.cfg.map_compat_mode else "rebuilding_swap"
+                )
                 self.preview.set_map_index(self.map_index)
                 self.highway_exit.set_map_index(self.map_index)
                 self.speed_assist.set_map_index(self.map_index)
 
         def _after(st: MapBuildStatus) -> None:
-            if st.state == "ready":
-                new_idx = MapIndex.load_sqlite(
-                    self._map_db_path,
-                    expected_version=env.game_version,
-                    expected_fingerprint=env.map_fingerprint,
-                )
-                with self._lock:
+            with self._lock:
+                if self.cfg.map_compat_mode:
+                    # User switched to Pure SDK Compatibility Mode while build was running: keep strictly isolated!
+                    isolated = MapIndex(load_error="compat_mode_pure_sdk")
                     old = self.map_index
-                    self.map_index = new_idx
-                    self.preview.set_map_index(new_idx)
-                    self.highway_exit.set_map_index(new_idx)
-                    self.speed_assist.set_map_index(new_idx)
-                    self.green_wave.reset(clear_spoken=True)
+                    self.map_index = isolated
+                    self.preview.set_map_index(isolated)
+                    self.highway_exit.set_map_index(isolated)
+                    self.speed_assist.set_map_index(isolated)
                     old.close()
-            else:
-                # Re-open existing DB if swap did not happen
-                reopened = MapIndex.load_file(
-                    self._map_db_path,
-                    expected_version=env.game_version,
-                    expected_fingerprint=env.map_fingerprint,
-                )
-                with self._lock:
-                    self.map_index = reopened
-                    self.preview.set_map_index(reopened)
-                    self.highway_exit.set_map_index(reopened)
-                    self.speed_assist.set_map_index(reopened)
+                    should_load = False
+                else:
+                    should_load = True
+
+            if should_load:
+                if st.state == "ready":
+                    new_idx = MapIndex.load_sqlite(
+                        self._map_db_path,
+                        expected_version=env.game_version,
+                        expected_fingerprint=env.map_fingerprint,
+                    )
+                    with self._lock:
+                        if self.cfg.map_compat_mode:
+                            new_idx.close()
+                        else:
+                            old = self.map_index
+                            self.map_index = new_idx
+                            self.preview.set_map_index(new_idx)
+                            self.highway_exit.set_map_index(new_idx)
+                            self.speed_assist.set_map_index(new_idx)
+                            self.green_wave.reset(clear_spoken=True)
+                            old.close()
+                else:
+                    # Re-open existing DB if swap did not happen
+                    reopened = MapIndex.load_file(
+                        self._map_db_path,
+                        expected_version=env.game_version,
+                        expected_fingerprint=env.map_fingerprint,
+                    )
+                    with self._lock:
+                        if self.cfg.map_compat_mode:
+                            reopened.close()
+                        else:
+                            self.map_index = reopened
+                            self.preview.set_map_index(reopened)
+                            self.highway_exit.set_map_index(reopened)
+                            self.speed_assist.set_map_index(reopened)
             if on_done is not None:
                 on_done(st)
 

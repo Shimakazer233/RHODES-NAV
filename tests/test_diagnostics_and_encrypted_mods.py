@@ -144,8 +144,8 @@ class TestDiagnosticsAndEncryptedMods(unittest.TestCase):
                 except Exception:
                     pass
 
-    def test_version_is_1_3_1_beta(self) -> None:
-        self.assertEqual(__version__, "1.3.1-beta")
+    def test_version_is_current_release(self) -> None:
+        self.assertEqual(__version__, "1.3.2-beta")
 
     def test_rotating_persistent_log_with_traceback_redaction_and_headless_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -258,7 +258,7 @@ class TestDiagnosticsAndEncryptedMods(unittest.TestCase):
                 self.assertNotIn(cur_user, raw_text)
 
             rep = json.loads(raw_text)
-            self.assertEqual(rep["app_version"], "1.3.1-beta")
+            self.assertEqual(rep["app_version"], __version__)
             self.assertEqual(rep["failure"]["stage_code"], "enumerate_sectors")
             self.assertEqual(rep["failure"]["error_type"], "RuntimeError")
             self.assertIn("Traceback (most recent call last)", rep["failure"]["traceback"])
@@ -507,7 +507,7 @@ class TestDiagnosticsAndEncryptedMods(unittest.TestCase):
                 self.assertIn("<USER_HOME>", excerpt)
 
                 summary = json.loads(zf.read("diagnostics_summary.json").decode("utf-8"))
-                self.assertEqual(summary["app_version"], "1.3.1-beta")
+                self.assertEqual(summary["app_version"], __version__)
                 self.assertIn("locale_and_encoding", summary["environment"])
                 self.assertIn("permissions", summary["environment"])
 

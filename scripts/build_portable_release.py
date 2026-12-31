@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.3.3-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.4.0-beta portable Windows x64 dev/test package (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.3.3-beta_win64/`, audits cleanliness and 51-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.3.3-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.3.3-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.4.0-beta_win64/`, audits cleanliness and 51-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.4.0-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.4.0-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ets2_greenlight.voice_pack import (
 )
 
 
-RELEASE_VERSION = "v1.3.3-beta"
+RELEASE_VERSION = "v1.4.0-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -55,6 +55,16 @@ README_PORTABLE_ZH = f"""=======================================================
    - 第 3 步：向导自动扫描本机游戏文件构建轻量地图索引（约 15～20 秒）。
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
+
+【v1.4.0-beta 三种运行模式与动态降级说明（开发区测试版）】
+- 标准模式（默认）：使用完整可信地图索引，遇到受保护/加密关键拓扑时保守中止并提示选择。
+- 智能兼容模式（实验性）：允许隔离受保护/缺失资源构建 Schema v2.3 部分索引，启用 cautious_partial
+  策略，按路口预览、高速出口、前方降限各自所需距离独立判断可信度，进入不可信路段立即降级至纯 SDK，
+  驶回可信路段经稳定确认（行驶 ≥2s 且 ≥50m，或停车 ≥3s）后自动恢复；首次启用需确认风险提示。
+  （注：ProMods + Beyond + RIW + WBPD 等多地图组合尚未完成完整实车验证，请勿视为已验证结论。）
+- 纯 SDK 兼容模式：完全隔离静态地图索引（最高优先级），保留红绿灯、绿波、当前限速与超速提示。
+- 诊断抽屉增强：实时显示车辆实际世界坐标、所在扇区及可信状态、自由摄像机坐标与脱离提示
+  （避免控制台 goto 后未按 F9/Ctrl+F9 传送车辆导致误判）、隔离扇区数、各功能可用性与恢复进度。
 
 【v1.3.2-beta 地图兼容模式（纯 SDK 模式）说明】
 - 适用场景：使用 ProMods 等受保护/加密地图模组、或暂不希望构建本地地图索引的玩家。
@@ -184,8 +194,12 @@ def _audit_release_dir(release_dir: Path) -> None:
     cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg_data.get("first_run_completed") is not False:
         raise RuntimeError("Release audit failed: default_config.json must have first_run_completed=false")
+    if cfg_data.get("map_runtime_mode") != "standard":
+        raise RuntimeError("Release audit failed: default_config.json must have map_runtime_mode='standard'")
     if cfg_data.get("map_compat_mode") is not False:
         raise RuntimeError("Release audit failed: default_config.json must have map_compat_mode=false")
+    if cfg_data.get("smart_compat_notice_ack") is not False:
+        raise RuntimeError("Release audit failed: default_config.json must have smart_compat_notice_ack=false")
     if cfg_data.get("ets2_game_dir") or cfg_data.get("ets2_docs_dir"):
         raise RuntimeError("Release audit failed: default_config.json contains hardcoded personal path")
     if cfg_data.get("highway_exit_config_version") != 2:

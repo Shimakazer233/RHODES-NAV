@@ -1051,12 +1051,18 @@ def export_diagnostics_bundle(
         # Map index status (read-only)
         map_idx_summary: dict[str, Any] = {}
         map_builder_summary: dict[str, Any] = {}
+        degradation_summary: dict[str, Any] = {}
         if engine is not None:
             idx = engine.map_index
             map_idx_summary = {
                 "is_loaded": idx.is_loaded,
                 "load_error": idx.load_error,
                 "index_version_tag": idx.index_version_tag,
+                "index_mode": idx.index_mode,
+                "unknown_override_risk": idx.unknown_override_risk,
+                "speed_sign_integrity": idx.speed_sign_integrity,
+                "isolated_sector_count": len(idx.untrusted_sectors),
+                "integrity_summary": idx.integrity_summary,
                 "has_speed_signs": idx.has_speed_signs,
                 "meta": dict(idx.meta),
             }
@@ -1066,22 +1072,35 @@ def export_diagnostics_bundle(
                 "stage": st.stage,
                 "progress_pct": st.progress_pct,
                 "error": st.error,
+                "index_mode": st.index_mode,
+                "unknown_override_risk": st.unknown_override_risk,
+                "speed_sign_integrity": st.speed_sign_integrity,
                 "build_sec": st.build_sec,
                 "db_size_bytes": st.db_size_bytes,
                 "node_count": st.node_count,
                 "road_count": st.road_count,
                 "prefab_count": st.prefab_count,
                 "traffic_light_prefab_count": st.traffic_light_prefab_count,
+                "untrusted_prefab_count": st.untrusted_prefab_count,
+                "untrusted_road_count": st.untrusted_road_count,
                 "missing_sectors_count": len(st.missing_sectors),
                 "missing_sectors_sample": list(st.missing_sectors[:20]),
                 "failure_report_path": sanitize_path(st.failure_report_path),
             }
+            fr_latest = engine.latest_frame
+            if fr_latest is not None and fr_latest.degradation is not None:
+                degradation_summary = fr_latest.degradation.to_dict()
+            elif hasattr(engine, "degradation_arbiter") and engine.degradation_arbiter is not None:
+                degradation_summary = engine.degradation_arbiter.latest_snapshot.to_dict()
         else:
             if eff_cfg.map_compat_mode:
                 map_idx_summary = {
                     "is_loaded": False,
                     "load_error": "compat_mode_pure_sdk",
                     "index_version_tag": "compat_mode_pure_sdk",
+                    "index_mode": "compat_mode_pure_sdk",
+                    "unknown_override_risk": "none",
+                    "isolated_sector_count": 0,
                     "has_speed_signs": False,
                     "preserved_db_exists": bool(db_path.exists()),
                     "meta": {},
@@ -1097,6 +1116,11 @@ def export_diagnostics_bundle(
                         "is_loaded": idx.is_loaded,
                         "load_error": idx.load_error,
                         "index_version_tag": idx.index_version_tag,
+                        "index_mode": idx.index_mode,
+                        "unknown_override_risk": idx.unknown_override_risk,
+                        "speed_sign_integrity": idx.speed_sign_integrity,
+                        "isolated_sector_count": len(idx.untrusted_sectors),
+                        "integrity_summary": idx.integrity_summary,
                         "has_speed_signs": idx.has_speed_signs,
                         "meta": dict(idx.meta),
                     }
@@ -1136,19 +1160,30 @@ def export_diagnostics_bundle(
             }
 
         cfg_dict = eff_cfg.to_dict() if hasattr(eff_cfg, "to_dict") else {}
+        eff_mode = eff_cfg.effective_map_runtime_mode if hasattr(eff_cfg, "effective_map_runtime_mode") else (
+            "pure_sdk" if eff_cfg.map_compat_mode else "standard"
+        )
+        legacy_rt_mode = {
+            "pure_sdk": "compat_pure_sdk",
+            "smart_compat": "smart_compat_experimental",
+            "standard": "normal_map_index",
+        }.get(eff_mode, "normal_map_index")
         summary_payload = sanitize_data(
             {
                 "report_schema_version": DIAG_REPORT_SCHEMA_VERSION,
                 "report_kind": "diagnostics_bundle",
                 "generated_at_local": datetime.now().isoformat(timespec="seconds"),
                 "app_version": __version__,
-                "runtime_mode": "compat_pure_sdk" if eff_cfg.map_compat_mode else "normal_map_index",
+                "runtime_mode": legacy_rt_mode,
+                "map_runtime_mode": eff_mode,
+                "cross_file_policy": getattr(eff_cfg, "cross_file_policy", "conservative"),
                 "session_id": getattr(engine, "session_id", ""),
                 "environment": env_diag,
                 "ets2_env": ets2_env_summary,
                 "plugins": plugin_summary,
                 "map_index": map_idx_summary,
                 "map_builder": map_builder_summary,
+                "runtime_degradation": degradation_summary,
                 "config_sanitized": cfg_dict,
             },
             extra_redactions=extra_redactions,

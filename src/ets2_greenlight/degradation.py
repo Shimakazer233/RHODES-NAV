@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import TYPE_CHECKING
 
 from .config import AppConfig
 from .map_index import (
@@ -30,6 +31,19 @@ from .models import (
     RouteSnapshot,
     TelemetrySnapshot,
 )
+
+if TYPE_CHECKING:
+    from .readers.camera_reader import CameraTruckPose
+
+
+FREE_CAM_DETACHED_THRESHOLD_M: float = 30.0
+
+
+def world_to_sector(world_x: float, world_z: float) -> tuple[int, int, str]:
+    """Convert ETS2 world `(x, z)` coordinates to `(sector_x, sector_z, 'sec±XXXX±YYYY')`."""
+    sx = int(math.floor(float(world_x) / 4000.0))
+    sz = int(math.floor(float(world_z) / 4000.0))
+    return (sx, sz, f"sec{sx:+05d}{sz:+05d}")
 
 
 @dataclass
@@ -147,6 +161,19 @@ class DynamicDegradationArbiter:
         self._speed_reason: str = ""
         self._speed_safe_dist_m: float | None = None
 
+        self._truck_sector_x: int | None = None
+        self._truck_sector_z: int | None = None
+        self._truck_sector_id: str = ""
+        self._truck_sector_trusted: bool | None = None
+        self._truck_sector_reason: str = ""
+        self._camera_available: bool = False
+        self._camera_world_x: float = 0.0
+        self._camera_world_y: float = 0.0
+        self._camera_world_z: float = 0.0
+        self._camera_sector_id: str = ""
+        self._camera_truck_distance_m: float | None = None
+        self._free_cam_detached: bool = False
+
         self._latest_snapshot = DynamicDegradationSnapshot()
 
     def set_map_index(self, map_index: MapIndex | None) -> None:
@@ -190,6 +217,7 @@ class DynamicDegradationArbiter:
         route: RouteSnapshot,
         *,
         is_stopped: bool = False,
+        camera_pose: "CameraTruckPose | None" = None,
     ) -> None:
         """Update per-frame clock, reset triggers, and global hard gates before running feature controllers."""
         dt = 0.0
@@ -233,6 +261,55 @@ class DynamicDegradationArbiter:
         self._cross_file_risk_preserved = False
 
         idx = self.map_index
+        # Track truck actual sector & free-camera separation for live diagnostics (even when paused/console open!)
+        self._truck_sector_x = None
+        self._truck_sector_z = None
+        self._truck_sector_id = ""
+        self._truck_sector_trusted = None
+        self._truck_sector_reason = ""
+        self._camera_available = False
+        self._camera_world_x = 0.0
+        self._camera_world_y = 0.0
+        self._camera_world_z = 0.0
+        self._camera_sector_id = ""
+        self._camera_truck_distance_m = None
+        self._free_cam_detached = False
+
+        truck_coords_ok = (
+            telemetry.status == ChannelStatus.ONLINE
+            and math.isfinite(telemetry.world_x)
+            and math.isfinite(telemetry.world_z)
+        )
+        if truck_coords_ok:
+            tsx, tsz, tsec_id = world_to_sector(telemetry.world_x, telemetry.world_z)
+            self._truck_sector_x = tsx
+            self._truck_sector_z = tsz
+            self._truck_sector_id = tsec_id
+            if not self.cfg.map_compat_mode and idx is not None and idx.is_loaded:
+                untrusted_reason = idx.untrusted_sectors.get((tsx, tsz))
+                if untrusted_reason is not None:
+                    self._truck_sector_trusted = False
+                    self._truck_sector_reason = untrusted_reason or "untrusted_sector"
+                else:
+                    self._truck_sector_trusted = True
+                    self._truck_sector_reason = "trusted"
+
+        if camera_pose is not None and camera_pose.available:
+            self._camera_available = True
+            self._camera_world_x = round(float(camera_pose.cam_world_x), 2)
+            self._camera_world_y = round(float(camera_pose.cam_world_y), 2)
+            self._camera_world_z = round(float(camera_pose.cam_world_z), 2)
+            _, _, self._camera_sector_id = world_to_sector(
+                camera_pose.cam_world_x, camera_pose.cam_world_z
+            )
+            if truck_coords_ok:
+                cam_dist = math.hypot(
+                    camera_pose.cam_world_x - telemetry.world_x,
+                    camera_pose.cam_world_z - telemetry.world_z,
+                )
+                self._camera_truck_distance_m = round(cam_dist, 1)
+                self._free_cam_detached = cam_dist > FREE_CAM_DETACHED_THRESHOLD_M
+
         if self.cfg.map_compat_mode:
             self._global_block_reason = "compat_mode_pure_sdk"
             self._preview_mode = "forced_pure_sdk"
@@ -284,7 +361,8 @@ class DynamicDegradationArbiter:
             self._cautious_partial = True
 
         # Check whether truck's current coordinates lie inside an untrusted/encrypted sector
-        if driving_valid and idx.is_world_point_in_untrusted_sector(telemetry.world_x, telemetry.world_z):
+        # (Evaluate on `truck_coords_ok` so F9 teleport / paused frames immediately reflect degradation!)
+        if truck_coords_ok and idx.is_world_point_in_untrusted_sector(telemetry.world_x, telemetry.world_z):
             self._in_untrusted_sector = True
             self._preview_mode = "degraded_sdk"
             self._highway_mode = "degraded_sdk"
@@ -545,9 +623,16 @@ class DynamicDegradationArbiter:
             self._highway_hyst.clean_dist_m,
             self._speed_hyst.clean_dist_m,
         )
+        rec_stopped = max(
+            self._preview_hyst.stopped_clean_sec,
+            self._highway_hyst.stopped_clean_sec,
+            self._speed_hyst.stopped_clean_sec,
+        )
+        isolated_cnt = len(idx.untrusted_sectors) if (idx is not None and idx.is_loaded) else 0
 
         snap = DynamicDegradationSnapshot(
             overall_mode=overall,
+            configured_mode=self.cfg.effective_map_runtime_mode,
             index_mode=index_mode,
             unknown_override_risk=unknown_risk,
             cross_file_policy=self.cross_file_policy,
@@ -562,9 +647,26 @@ class DynamicDegradationArbiter:
             highway_safe_dist_m=self._highway_safe_dist_m,
             speed_safe_dist_m=self._speed_safe_dist_m,
             in_untrusted_sector=self._in_untrusted_sector,
+            isolated_sector_count=isolated_cnt,
+            truck_sector_x=self._truck_sector_x,
+            truck_sector_z=self._truck_sector_z,
+            truck_sector_id=self._truck_sector_id,
+            truck_sector_trusted=self._truck_sector_trusted,
+            truck_sector_reason=self._truck_sector_reason,
             recovery_progress_sec=round(rec_sec, 2),
             recovery_progress_dist_m=round(rec_dist, 1),
+            recovery_stopped_sec=round(rec_stopped, 2),
+            recovery_required_sec=self.RECOVERY_MIN_SEC,
+            recovery_required_dist_m=self.RECOVERY_MIN_DIST_M,
+            recovery_stopped_required_sec=self.RECOVERY_STOPPED_MIN_SEC,
             cross_file_risk_preserved=self._cross_file_risk_preserved,
+            camera_available=self._camera_available,
+            camera_world_x=self._camera_world_x,
+            camera_world_y=self._camera_world_y,
+            camera_world_z=self._camera_world_z,
+            camera_sector_id=self._camera_sector_id,
+            camera_truck_distance_m=self._camera_truck_distance_m,
+            free_cam_detached=self._free_cam_detached,
         )
         self._latest_snapshot = snap
         return snap

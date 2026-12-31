@@ -81,6 +81,7 @@ class CoreEngine:
         )
         self.semaphore_reader = semaphore_reader or SemaphoreReader()
         self.route_reader = route_reader or RouteReader()
+        self._camera_reader_injected = camera_reader is not None
         self.camera_reader = camera_reader or CameraReader()
 
         self._auto_detect_env = bool(auto_detect_env)
@@ -126,7 +127,11 @@ class CoreEngine:
         self.matcher = LaneTrafficLightMatcher(self.cfg)
         self.timing = TimingEstimator(self.cfg, cache_path=self.cfg.resolve_path(self.cfg.timing_cache_path))
         self.state_machine = AnnouncementStateMachine(self.cfg, session_id=self.session_id)
-        self.degradation_arbiter = DynamicDegradationArbiter(self.cfg, map_index=self.map_index)
+        self.degradation_arbiter = DynamicDegradationArbiter(
+            self.cfg,
+            map_index=self.map_index,
+            cross_file_policy=self.cfg.cross_file_policy,
+        )
         self.preview = IntersectionPreviewEngine(self.cfg, map_index=self.map_index)
         self.green_wave = GreenWaveController(self.cfg)
         self.highway_exit = HighwayExitController(self.cfg, map_index=self.map_index)
@@ -313,22 +318,26 @@ class CoreEngine:
         with self._lock:
             self._sync_default_ready_clip()
 
-    def set_map_compat_mode(self, enabled: bool) -> tuple[bool, str]:
-        """Switch between Pure SDK Compatibility Mode (`enabled=True`) and Normal Map Index Mode (`enabled=False`).
+    def set_map_runtime_mode(self, mode: str) -> tuple[bool, str]:
+        """Switch between the three user map modes:
+        - `standard`: Complete trusted map index (`allow_partial=False`, `cross_file_policy="conservative"`).
+        - `smart_compat`: Experimental partial index + `cautious_partial` dynamic degradation & recovery.
+        - `pure_sdk`: Strictly isolates static map index (`map_compat_mode=True`, preserves SQLite on disk).
 
-        - Enabling compat mode cancels any active build, closes and strictly isolates any loaded map index
-          without deleting the SQLite file on disk, and clears map-dependent transient states.
-        - Disabling compat mode re-validates the preserved SQLite index on disk against current ETS2
-          version and fingerprint before loading; returns `(index_loaded, reason)`.
+        Returns `(index_loaded_or_isolated_ok, reason)`.
         """
-        target = bool(enabled)
-        if target:
+        if mode not in ("standard", "smart_compat", "pure_sdk"):
+            raise ValueError(f"Unsupported map runtime mode: {mode!r}")
+
+        if mode == "pure_sdk":
             self.map_builder.cancel()
             with self._lock:
+                self.cfg.map_runtime_mode = "pure_sdk"
                 self.cfg.map_compat_mode = True
                 old = self.map_index
                 isolated = MapIndex(load_error="compat_mode_pure_sdk")
                 self.map_index = isolated
+                self.degradation_arbiter.set_cross_file_policy("conservative")
                 self.degradation_arbiter.set_map_index(isolated)
                 self.preview.set_map_index(isolated)
                 self.preview.reset()
@@ -338,10 +347,10 @@ class CoreEngine:
                 self.green_wave.reset(clear_spoken=False)
                 self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
                 old.close()
-            logger.info("Map compatibility mode ENABLED (pure SDK; static map index isolated, file preserved).")
+            logger.info("Map runtime mode -> pure_sdk (static map index isolated, file preserved).")
             return (True, "compat_mode_pure_sdk")
 
-        # Switching back to Normal Mode: re-detect env and strictly validate existing SQLite index before use
+        # Switching to `standard` or `smart_compat`: re-detect env and strictly validate SQLite index on disk
         env: DetectedEts2Env | None = self.detected_env
         if self._auto_detect_env:
             env = detect_ets2_environment(
@@ -357,10 +366,12 @@ class CoreEngine:
             expected_fingerprint=exp_fp,
         )
         with self._lock:
+            self.cfg.map_runtime_mode = mode
             self.cfg.map_compat_mode = False
             self._auto_rebuild_attempted = False
             old = self.map_index
             self.map_index = validated
+            self.degradation_arbiter.set_cross_file_policy(self.cfg.cross_file_policy)
             self.degradation_arbiter.set_map_index(validated)
             self.preview.set_map_index(validated)
             self.preview.reset()
@@ -370,11 +381,27 @@ class CoreEngine:
             self.green_wave.reset(clear_spoken=False)
             old.close()
         if validated.is_loaded:
-            logger.info("Map compatibility mode DISABLED: preserved map index validated and reloaded (%s).", validated.index_version_tag)
+            logger.info(
+                "Map runtime mode -> %s (policy=%s): preserved map index validated and reloaded (%s, index_mode=%s, risk=%s).",
+                mode,
+                self.cfg.cross_file_policy,
+                validated.index_version_tag,
+                validated.index_mode,
+                validated.unknown_override_risk,
+            )
             return (True, "")
         reason = validated.load_error or "map_index_unloaded"
-        logger.info("Map compatibility mode DISABLED: preserved map index not usable (%s).", reason)
+        logger.info(
+            "Map runtime mode -> %s (policy=%s): preserved map index not usable (%s).",
+            mode,
+            self.cfg.cross_file_policy,
+            reason,
+        )
         return (False, reason)
+
+    def set_map_compat_mode(self, enabled: bool) -> tuple[bool, str]:
+        """Backward-compatible wrapper mapping `True -> pure_sdk`, `False -> standard`."""
+        return self.set_map_runtime_mode("pure_sdk" if enabled else "standard")
 
     def needs_map_index_rebuild(self) -> tuple[bool, str]:
         """Return `(True, reason)` when local map index is missing or stale vs current ETS2 install."""
@@ -410,6 +437,7 @@ class CoreEngine:
     def rebuild_map_index_async(
         self,
         *,
+        allow_partial: bool | None = None,
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         on_done: Callable[[MapBuildStatus], None] | None = None,
     ) -> bool:
@@ -418,6 +446,7 @@ class CoreEngine:
             if self.cfg.map_compat_mode:
                 logger.info("Skipping map index rebuild while Pure SDK Compatibility Mode is active.")
                 return False
+            eff_allow_partial = self.cfg.allow_partial_map_index if allow_partial is None else bool(allow_partial)
         env = detect_ets2_environment(
             game_dir_override=self.cfg.ets2_game_dir,
             docs_dir_override=self.cfg.ets2_docs_dir,
@@ -491,6 +520,7 @@ class CoreEngine:
 
         return self.map_builder.build_async(
             env=env,
+            allow_partial=eff_allow_partial,
             on_progress=on_progress,
             before_swap=_before_swap,
             on_done=_after,
@@ -608,6 +638,7 @@ class CoreEngine:
             producer_online = tel.status == ChannelStatus.ONLINE and tel.sdk_active
             sems = self.semaphore_reader.read(now_mono=ts, producer_confirmed_online=producer_online)
             route = self.route_reader.read(now_mono=ts)
+            cam_pose = self.camera_reader.read() if (producer_online or self._camera_reader_injected) else None
 
             if tel.teleport_or_reload or tel.status in (ChannelStatus.OFFLINE, ChannelStatus.STALE):
                 self.timing.reset_transient_tracks()
@@ -635,12 +666,13 @@ class CoreEngine:
 
             decision = self.state_machine.step(ts, tel, match, target_timing)
 
-            # Phase 3B: Per-feature corridor integrity & dynamic degradation arbiter
+            # Phase 3B/3C: Per-feature corridor integrity, sector/camera pose & dynamic degradation arbiter
             self.degradation_arbiter.begin_frame(
                 ts,
                 tel,
                 route,
                 is_stopped=self.state_machine.is_stopped_locked,
+                camera_pose=cam_pose,
             )
 
             # Independent ahead-intersection live preview (unaffected by voice toggle or 100m stop filter)

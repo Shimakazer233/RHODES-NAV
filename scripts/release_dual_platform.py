@@ -363,6 +363,9 @@ class GiteeClient:
         status, data = _http_json("GET", url, headers=self._auth_headers(), secrets=self._secrets)
         if status == 404:
             return None
+        # Gitee API v5 returns HTTP 200 with null / empty body when no release exists for the tag
+        if status == 200 and (data is None or (isinstance(data, dict) and not data.get("id"))):
+            return None
         if status != 200 or not isinstance(data, dict):
             raise ReleaseSyncError(
                 redact_secrets(f"Gitee get_release_by_tag({tag}) failed ({status}): {data}", self._secrets)
@@ -427,6 +430,8 @@ class GiteeClient:
     def list_attach_files(self, release_id: int) -> list[dict[str, Any]]:
         url = self._repo_url(f"/releases/{release_id}/attach_files?per_page=100")
         status, data = _http_json("GET", url, headers=self._auth_headers(), secrets=self._secrets)
+        if status == 200 and data is None:
+            return []
         if status != 200 or not isinstance(data, list):
             raise ReleaseSyncError(
                 redact_secrets(f"Gitee list_attach_files({release_id}) failed ({status}): {data}", self._secrets)

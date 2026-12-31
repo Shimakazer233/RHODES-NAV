@@ -63,6 +63,11 @@ class TestReleaseDualPlatform(unittest.TestCase):
     def test_gitee_upsert_release_idempotent_create_and_update(self) -> None:
         client = rdp.GiteeClient("Shimakazer233", "RHODES-NAV", token="dummy_token_123456")
 
+        # Case 0: Gitee returns HTTP 200 with null/empty body when tag has no release yet
+        with mock.patch.object(rdp, "_http_json", return_value=(200, None)):
+            self.assertIsNone(client.get_release_by_tag("v1.3.2-beta"))
+            self.assertEqual(client.list_attach_files(42), [])
+
         # Case 1: Release does not exist -> POST create
         with mock.patch.object(client, "get_release_by_tag", return_value=None), mock.patch.object(
             rdp, "_http_json", return_value=(201, {"id": 42, "tag_name": "v1.3.1-beta"})

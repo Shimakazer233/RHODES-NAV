@@ -13,6 +13,7 @@ import time
 from . import __version__
 from .audio import VoiceAnnouncer
 from .config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, AppConfig
+from .diagnostics import export_diagnostics_bundle, setup_app_logging
 from .engine import CoreEngine
 from .map_builder import MapIndexBuilder, detect_ets2_environment
 from .map_index import MapIndex
@@ -23,20 +24,11 @@ from .voice_pack import VoicePackManager
 from .win_shm import SingleInstanceGuard, is_process_running
 
 
+logger = logging.getLogger(__name__)
+
+
 def _setup_logging(verbose: bool = False) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    stream = sys.stderr if sys.stderr is not None else None
-    handlers: list[logging.Handler] = []
-    if stream is not None:
-        handlers.append(logging.StreamHandler(stream))
-    else:
-        handlers.append(logging.NullHandler())
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-        handlers=handlers,
-    )
+    setup_app_logging(verbose=verbose)
 
 
 def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
@@ -135,25 +127,57 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
     return 0
 
 
+def _safe_print(msg: str) -> None:
+    if sys.stdout is not None:
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+
+
 def _cmd_build_map(cfg: AppConfig) -> int:
     env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
-    print(f"检测到 ETS2 {env.game_version} (档案: {env.active_profile})，共 {len(env.archives)} 个档案。")
+    _safe_print(f"检测到 ETS2 {env.game_version} (档案: {env.active_profile})，共 {len(env.archives)} 个档案。")
+    logger.info(
+        "CLI build-map start: game_version=%s archives=%d",
+        env.game_version or "unknown",
+        len(env.archives),
+    )
     db_path = cfg.resolve_path(cfg.map_index_path)
     builder = MapIndexBuilder(db_path)
 
     def _prog(st) -> None:
-        print(f"  [{st.progress_pct:5.1f}%] {st.stage}", flush=True)
+        _safe_print(f"  [{st.progress_pct:5.1f}%] {st.stage}")
 
     st = builder.build_sync(env=env, on_progress=_prog)
-    print(
+    summary = (
         f"构建结果: {st.state} | 耗时 {st.build_sec:.2f}s | 大小 {st.db_size_bytes / 1024 / 1024:.2f} MB | "
         f"节点={st.node_count} 道路={st.road_count} Prefab={st.prefab_count} 信号灯路口={st.traffic_light_prefab_count} "
         f"缺失扇区={len(st.missing_sectors)}"
     )
+    _safe_print(summary)
+    logger.info("CLI build-map finished: %s", summary)
+    if st.warnings:
+        for w in st.warnings:
+            _safe_print(f"兼容性提示: {w}")
+            logger.warning("CLI build-map warning: %s", w)
     if st.error:
-        print(f"失败原因: {st.error}")
+        _safe_print(f"失败原因: {st.error}")
+        if st.failure_report_path:
+            _safe_print(f"专项诊断报告: {st.failure_report_path}")
+        logger.error("CLI build-map failed: %s (report=%s)", st.error, st.failure_report_path or "-")
         return 1
     return 0
+
+
+def _cmd_export_diagnostics(cfg: AppConfig, *, out_path: str | None = None) -> int:
+    ok, zip_path, msg = export_diagnostics_bundle(output_path=out_path, cfg=cfg)
+    _safe_print(msg)
+    if ok:
+        logger.info("Exported diagnostics bundle: %s", zip_path)
+        return 0
+    logger.error("Diagnostics export failed: %s", msg)
+    return 1
 
 
 def _cmd_test_audio(cfg: AppConfig, *, event: str = "ready", kmh: int | None = None, speech_mode: str | None = None) -> int:
@@ -316,13 +340,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RHODES NAV · ETS2 信号灯助手（停车提前播报 / 路线预览 / 绿波车速 / 自定义语音）")
     parser.add_argument(
         "--mode",
-        choices=("ui", "probe", "record", "selfcheck", "test-audio", "replay", "build-map"),
+        choices=("ui", "probe", "record", "selfcheck", "test-audio", "replay", "build-map", "export-diagnostics"),
         default="ui",
         help="运行模式",
     )
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
     parser.add_argument("--input", help="replay 模式输入的 JSONL 会话文件")
     parser.add_argument("--json-out", help="replay 模式输出 JSON 报告路径")
+    parser.add_argument("--out", default=None, help="export-diagnostics 模式输出的诊断压缩包路径")
     parser.add_argument("--duration", type=float, default=None, help="probe/record 模式限时运行秒数")
     parser.add_argument(
         "--event",
@@ -349,12 +374,21 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     _setup_logging(verbose=args.verbose)
+    logger.info(
+        "RHODES NAV v%s startup (mode=%s, frozen=%s, py=%s)",
+        __version__,
+        args.mode,
+        getattr(sys, "frozen", False),
+        sys.version.split()[0],
+    )
     cfg = AppConfig.load(args.config)
 
     if args.mode == "selfcheck":
         return _cmd_selfcheck(cfg, report_file=args.report_file)
     if args.mode == "build-map":
         return _cmd_build_map(cfg)
+    if args.mode == "export-diagnostics":
+        return _cmd_export_diagnostics(cfg, out_path=args.out)
     if args.mode == "test-audio":
         return _cmd_test_audio(cfg, event=args.event, kmh=args.kmh, speech_mode=args.speech_mode)
     if args.mode == "probe":

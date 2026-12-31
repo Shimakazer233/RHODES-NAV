@@ -19,11 +19,13 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Callable
+import traceback
+from typing import Any, Callable
 
 from .config import PROJECT_ROOT
+from .diagnostics import write_map_build_failure_report
 from .geometry import semaphore_direction_xz
-from .scs_archive import LayeredScsFs, ScsArchive
+from .scs_archive import LayeredScsFs, MapTopologyCompatibilityError, ScsArchive
 from .scs_map_parser import (
     TRAFFIC_LIGHT_SEMAPHORE_TYPES,
     ParsedCountrySpeedInfo,
@@ -115,6 +117,8 @@ class MapBuildStatus:
     missing_sectors: list[str] = field(default_factory=list)
     game_version: str = ""
     map_fingerprint: str = ""
+    failure_report_path: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def progress_pct(self) -> float:
@@ -484,8 +488,9 @@ def _create_sqlite_indexes(conn: sqlite3.Connection) -> None:
 class MapIndexBuilder:
     """Builds and atomically swaps the local SQLite ETS2 map index in sync or background mode."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, diag_log_dir: Path | str | None = None) -> None:
         self.db_path = Path(db_path)
+        self._diag_log_dir = Path(diag_log_dir) if diag_log_dir is not None else None
         self._lock = threading.Lock()
         self._status = MapBuildStatus(db_path=str(self.db_path))
         self._cancel_event = threading.Event()
@@ -542,8 +547,18 @@ class MapIndexBuilder:
     ) -> MapBuildStatus:
         t0 = time.monotonic()
         self._cancel_event.clear()
+        stage_code = "env_detect"
+        last_stage_zh = "准备扫描地图档案"
+        last_done = 0
+        last_total = 100
+        current_sector = ""
+        active_fs: LayeredScsFs | None = None
 
         def _emit(stage: str, done: int, total: int, state: str = "building") -> None:
+            nonlocal last_stage_zh, last_done, last_total
+            last_stage_zh = stage
+            last_done = done
+            last_total = total
             with self._lock:
                 self._status.state = state
                 self._status.stage = stage
@@ -558,23 +573,36 @@ class MapIndexBuilder:
 
         detected = env or detect_ets2_environment()
         if detected.game_dir is None or not detected.archives:
+            logger.error(
+                "MapIndexBuilder failed at stage=env_detect: game_dir_or_archives_not_found (game_dir=%s, archives=%d)",
+                detected.game_dir is not None,
+                len(detected.archives),
+            )
+            rep_path = write_map_build_failure_report(
+                stage="未找到本地 ETS2 地图文件",
+                stage_code="env_detect",
+                error_type="GameDirOrArchivesNotFound",
+                error_message="game_dir_or_archives_not_found",
+                traceback_text="",
+                detected=detected,
+                db_path=self.db_path,
+                map_module=map_module,
+                elapsed_sec=time.monotonic() - t0,
+                done_units=0,
+                total_units=100,
+                log_dir=self._diag_log_dir,
+            )
             with self._lock:
                 self._status = MapBuildStatus(
                     state="failed",
                     stage="未找到本地 ETS2 地图文件",
                     error="game_dir_or_archives_not_found",
                     db_path=str(self.db_path),
+                    failure_report_path=str(rep_path) if rep_path is not None else "",
                 )
                 return MapBuildStatus(**self._status.__dict__)
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.db_path.with_suffix(self.db_path.suffix + ".tmp")
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
         missing_sectors: list[str] = []
         node_count = 0
         road_count = 0
@@ -582,14 +610,25 @@ class MapIndexBuilder:
         tl_prefab_count = 0
 
         try:
+            stage_code = "prepare_db_dir"
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+            stage_code = "mount_archives"
             _emit("加载 SCS 虚拟文件系统", 0, 100)
             with LayeredScsFs(detected.archives) as fs:
+                active_fs = fs
                 if self._cancel_event.is_set():
                     raise InterruptedError("cancelled_by_user")
 
                 # 1. Load prefab_model -> .ppd path mapping, road_look defs, semaphore profiles, traffic_rules, signs, and country defs
+                stage_code = "parse_defs"
                 _emit("解析 Prefab、道路等级、限速标志、国家与信号灯配时定义", 5, 100)
-                _, def_files = fs.list_dir_merged("def/world")
+                _, def_files = fs.list_dir_merged("def/world", topology_critical=True)
                 prefab_def_map: dict[str, str] = {}
                 road_look_map: dict[str, ParsedRoadLook] = {}
                 semaphore_profiles: dict[str, dict[str, object]] = {}
@@ -597,40 +636,43 @@ class MapIndexBuilder:
                 sign_models_map: dict[str, ParsedSignModel] = {}
                 for df in sorted(def_files):
                     if df.startswith("prefab") and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}")
+                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
                         if raw:
                             prefab_def_map.update(parse_prefab_def_sii(raw.decode("utf-8", errors="replace")))
                     elif "road_look" in df and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}")
+                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
                         if raw:
                             road_look_map.update(parse_road_looks_sii(raw.decode("utf-8", errors="replace")))
                     elif df.startswith("semaphore_profile") and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}")
+                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
                         if raw:
                             semaphore_profiles.update(
                                 parse_semaphore_profiles_sii(raw.decode("utf-8", errors="replace"))
                             )
                     elif df.startswith("traffic_rules") and (df.endswith(".sii") or df.endswith(".sui")):
-                        raw = fs.read_bytes(f"def/world/{df}")
+                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=False)
                         if raw:
                             traffic_rules_map.update(parse_traffic_rules_sii(raw.decode("utf-8", errors="replace")))
                     elif df.startswith("sign") and (df.endswith(".sii") or df.endswith(".sui")):
-                        raw = fs.read_bytes(f"def/world/{df}")
+                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=False)
                         if raw:
                             sign_models_map.update(parse_sign_models_sii(raw.decode("utf-8", errors="replace")))
 
+                stage_code = "parse_countries"
                 country_id_map: dict[int, str] = {}
                 country_speed_map: dict[int, ParsedCountrySpeedInfo] = {}
-                _, c_files = fs.list_dir_merged("def/country")
+                _, c_files = fs.list_dir_merged("def/country", topology_critical=False)
                 for cf in c_files:
                     if cf.endswith(".sui"):
-                        raw_c = fs.read_bytes(f"def/country/{cf}")
+                        raw_c = fs.read_bytes(f"def/country/{cf}", topology_critical=False)
                         if raw_c:
                             slug = cf[:-4].lower()
                             cid, is_imp = parse_country_sui_info(raw_c.decode("utf-8", errors="replace"))
                             if cid is not None:
                                 country_id_map[cid] = slug
-                                sl_raw = fs.read_bytes(f"def/country/{slug}/speed_limits.sii")
+                                sl_raw = fs.read_bytes(
+                                    f"def/country/{slug}/speed_limits.sii", topology_critical=False
+                                )
                                 lims = (
                                     parse_country_truck_speed_limits_sii(sl_raw.decode("utf-8", errors="replace"))
                                     if sl_raw
@@ -647,7 +689,8 @@ class MapIndexBuilder:
                                 )
 
                 # 2. Enumerate .base sectors
-                _, map_files = fs.list_dir_merged(f"map/{map_module}")
+                stage_code = "enumerate_sectors"
+                _, map_files = fs.list_dir_merged(f"map/{map_module}", topology_critical=True)
                 base_files = sorted(f for f in map_files if f.endswith(".base"))
                 if sector_filter is not None:
                     base_files = [f for f in base_files if f in sector_filter]
@@ -669,7 +712,7 @@ class MapIndexBuilder:
                     if not ppd_rel:
                         ppd_cache[token] = None
                         return None
-                    raw_ppd = fs.read_bytes(ppd_rel)
+                    raw_ppd = fs.read_bytes(ppd_rel, topology_critical=True)
                     if not raw_ppd:
                         ppd_cache[token] = None
                         return None
@@ -684,7 +727,9 @@ class MapIndexBuilder:
                         ppd_cache[token] = None
                         return None
 
+                stage_code = "init_sqlite"
                 conn = sqlite3.connect(str(tmp_path))
+                cur: sqlite3.Cursor | None = None
                 try:
                     _init_sqlite_schema(conn)
                     cur = conn.cursor()
@@ -713,11 +758,13 @@ class MapIndexBuilder:
                             ],
                         )
 
+                    stage_code = "parse_sectors"
                     for idx, fname in enumerate(base_files, start=1):
                         if self._cancel_event.is_set():
                             raise InterruptedError("cancelled_by_user")
 
-                        raw_sec = fs.read_bytes(f"map/{map_module}/{fname}")
+                        current_sector = fname
+                        raw_sec = fs.read_bytes(f"map/{map_module}/{fname}", topology_critical=True)
                         if not raw_sec:
                             missing_sectors.append(f"{fname}:unreadable")
                             continue
@@ -814,6 +861,8 @@ class MapIndexBuilder:
                             _emit(f"已解析扇区 {idx}/{len(base_files)}", 10 + idx, total_steps)
 
                     # 3. Resolve prefabs & PPD semaphore coordinates using assembled node_coords
+                    current_sector = ""
+                    stage_code = "resolve_prefabs"
                     _emit("关联路口 Prefab 与信号灯拓扑", len(base_files) + 12, total_steps)
                     prefab_rows = []
                     prefab_attr_rows = []
@@ -964,6 +1013,7 @@ class MapIndexBuilder:
                     )
 
                     # 3b. Resolve directional speed limit signs (including city_start urban limits & imperial conversion)
+                    stage_code = "resolve_signs"
                     speed_sign_rows = []
                     seen_sign_uids: set[int] = set()
                     for sg in raw_signs:
@@ -1016,6 +1066,7 @@ class MapIndexBuilder:
                             speed_sign_rows,
                         )
 
+                    stage_code = "sqlite_index_and_verify"
                     _emit("建立 SQLite 索引并校验完整性", len(base_files) + 17, total_steps)
                     _create_sqlite_indexes(conn)
 
@@ -1023,6 +1074,17 @@ class MapIndexBuilder:
                     road_count = cur.execute("SELECT COUNT(*) FROM roads").fetchone()[0]
                     prefab_count = cur.execute("SELECT COUNT(*) FROM prefabs").fetchone()[0]
                     speed_sign_count = cur.execute("SELECT COUNT(*) FROM speed_signs").fetchone()[0]
+
+                    build_warnings: list[str] = []
+                    for iss in fs.issues:
+                        if iss.is_encrypted and iss.fallback_used:
+                            build_warnings.append(
+                                f"加密辅助文件 [{iss.mod_name}]/{iss.inner_path} 已隔离并安全回退至 {iss.lower_priority_archive}"
+                            )
+                        elif iss.is_encrypted and iss.topology_impact == "auxiliary_missing":
+                            build_warnings.append(
+                                f"加密辅助文件 [{iss.mod_name}]/{iss.inner_path} 已隔离（无低优先级同名文件，不影响核心路网拓扑）"
+                            )
 
                     build_sec = round(time.monotonic() - t0, 3)
                     meta_items = {
@@ -1035,6 +1097,7 @@ class MapIndexBuilder:
                         "archives_json": json.dumps([p.name for p in detected.archives], ensure_ascii=False),
                         "active_mods_json": json.dumps(detected.active_mods, ensure_ascii=False),
                         "missing_sectors_json": json.dumps(missing_sectors, ensure_ascii=False),
+                        "build_warnings_json": json.dumps(build_warnings, ensure_ascii=False),
                         "sector_count": str(len(base_files)),
                         "node_count": str(node_count),
                         "road_count": str(road_count),
@@ -1055,9 +1118,19 @@ class MapIndexBuilder:
                     if not chk or chk[0] != "ok":
                         raise RuntimeError(f"sqlite_integrity_failed:{chk}")
                 finally:
+                    if cur is not None:
+                        try:
+                            cur.close()
+                        except Exception:
+                            pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     conn.close()
 
             # Release any in-process read-only SQLite handle on Windows before atomic replacement
+            stage_code = "atomic_swap"
             if before_swap is not None:
                 try:
                     before_swap()
@@ -1085,6 +1158,7 @@ class MapIndexBuilder:
                     missing_sectors=missing_sectors,
                     game_version=detected.game_version,
                     map_fingerprint=detected.map_fingerprint,
+                    warnings=build_warnings,
                 )
                 snap = MapBuildStatus(**self._status.__dict__)
             if on_progress is not None:
@@ -1106,7 +1180,25 @@ class MapIndexBuilder:
                 self._status.error = "cancelled_by_user"
                 return MapBuildStatus(**self._status.__dict__)
         except Exception as exc:
-            logger.exception("MapIndexBuilder failed: %s", exc)
+            tb_text = traceback.format_exc()
+            logger.exception("MapIndexBuilder failed at stage=%s (%s): %s", stage_code, last_stage_zh, exc)
+            rep_path = write_map_build_failure_report(
+                stage=last_stage_zh,
+                stage_code=stage_code,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                traceback_text=tb_text,
+                detected=detected,
+                db_path=self.db_path,
+                map_module=map_module,
+                elapsed_sec=time.monotonic() - t0,
+                done_units=last_done,
+                total_units=last_total,
+                current_sector=current_sector,
+                missing_sectors=missing_sectors,
+                active_fs=active_fs,
+                log_dir=self._diag_log_dir,
+            )
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
@@ -1114,6 +1206,11 @@ class MapIndexBuilder:
                 pass
             with self._lock:
                 self._status.state = "failed"
-                self._status.stage = "构建失败"
-                self._status.error = f"{type(exc).__name__}:{exc}"
+                if isinstance(exc, MapTopologyCompatibilityError):
+                    self._status.stage = "存在兼容性风险（已中止，未生成索引）"
+                    self._status.error = str(exc)
+                else:
+                    self._status.stage = "构建失败"
+                    self._status.error = f"{type(exc).__name__}:{exc}"
+                self._status.failure_report_path = str(rep_path) if rep_path is not None else ""
                 return MapBuildStatus(**self._status.__dict__)

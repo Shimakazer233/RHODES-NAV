@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import __version__
 from .config import PROJECT_ROOT, AppConfig
+from .diagnostics import prompt_export_diagnostics_ui
 from .driving_hud import (
     HUD_AMBER,
     HUD_CYAN,
@@ -308,6 +309,17 @@ class VoiceAndMapSettingsDialog:
 
         tk.Button(
             row_m1,
+            text="导出诊断",
+            command=self._on_export_diagnostics,
+            bg="#173A54",
+            fg=FG_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            row_m1,
             text="取消",
             command=self._on_cancel_map_build,
             bg="#4A2525",
@@ -334,6 +346,8 @@ class VoiceAndMapSettingsDialog:
             bg=BG_CARD,
             fg=FG_PRIMARY,
             anchor="w",
+            justify=tk.LEFT,
+            wraplength=680,
             font=("Microsoft YaHei UI", 8),
         ).pack(fill=tk.X, pady=(4, 4))
 
@@ -575,6 +589,14 @@ class VoiceAndMapSettingsDialog:
 
     def _on_cancel_map_build(self) -> None:
         self.engine.cancel_map_index_build()
+
+    def _on_export_diagnostics(self) -> None:
+        prompt_export_diagnostics_ui(
+            self.win,
+            engine=self.engine,
+            cfg=self.cfg,
+            on_status_msg=self.on_status_msg,
+        )
 
     def _poll_map_build(self) -> None:
         if not self.win.winfo_exists():
@@ -1442,6 +1464,27 @@ class GreenLightWindow:
 
         # Collapsible diagnostics panel
         self._diag_frame = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=6)
+        diag_bar = tk.Frame(self._diag_frame, bg=BG_CARD_ALT)
+        diag_bar.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            diag_bar,
+            text="实时运行诊断（本地脱敏 · 不联网）",
+            bg=BG_CARD_ALT,
+            fg=FG_SECONDARY,
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            diag_bar,
+            text="一键导出诊断报告 (ZIP)",
+            command=self._on_export_diagnostics,
+            bg="#173A54",
+            fg=FG_ACCENT,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.RIGHT)
         self._diag_text = tk.Text(
             self._diag_frame,
             height=15,
@@ -1748,10 +1791,18 @@ class GreenLightWindow:
         self._diag_open = not self._diag_open
         if self._diag_open:
             self._diag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
-            self.root.geometry("630x885")
+            self.root.geometry("630x910")
         else:
             self._diag_frame.pack_forget()
             self.root.geometry("630x660")
+
+    def _on_export_diagnostics(self) -> None:
+        prompt_export_diagnostics_ui(
+            self.root,
+            engine=self.engine,
+            cfg=self.cfg,
+            on_status_msg=self._set_footer,
+        )
 
     def _poll_global_hotkeys(self) -> None:
         # Ctrl+Alt+L: Toggle HUD drag unlock / click-through lock

@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.3.0-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.3.1-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.3.0-beta_win64/`, audits cleanliness and 51-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.3.0-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.3.0-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.3.1-beta_win64/`, audits cleanliness and 51-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.3.1-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.3.1-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ets2_greenlight.voice_pack import (
 )
 
 
-RELEASE_VERSION = "v1.3.0-beta"
+RELEASE_VERSION = "v1.3.1-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -55,6 +55,17 @@ README_PORTABLE_ZH = f"""=======================================================
    - 第 3 步：向导自动扫描本机游戏文件构建轻量地图索引（约 15～20 秒）。
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
+
+【v1.3.1-beta 诊断增强与加密模组隔离说明】
+- 持久化运行日志：软件运行日志与完整异常堆栈自动落盘至 `logs\\app.log`（支持按大小自动轮转），
+  并自动脱敏 Windows 用户名、个人用户目录、计算机名与 ETS2 档案名，纯本机保存、绝不联网上传。
+- 地图索引构建失败专项报告：构建失败时自动生成 `logs\\map_build_failure_latest.json`，详细记录
+  失败阶段、涉事 Mod 名称/脱敏档案路径/内部文件路径、系统语言、默认编码、目录权限及环境信息。
+- 加密模组异常隔离：遇到加密 `.zip`/`.scs` 档案时不尝试破解或解密；非拓扑辅助文件存在可读低优先级
+  同名文件时安全回退并记录提示；如加密文件覆盖关键地图拓扑且缺失数据会影响拓扑正确性，则明确提示
+  兼容性风险并中止构建，禁止静默生成错误索引。
+- 一键导出诊断报告：在初始化向导左下角、「语音与地图」窗口、「诊断」抽屉中均可点击「导出诊断报告」
+  生成脱敏 ZIP 压缩包；也可直接双击本目录 `导出故障诊断报告.bat` 一键导出。
 
 【v1.2.0-beta 全新绿波通行 V2 说明】
 - 全面重构绿波车速推荐算法：支持适当温和加速、保持车速与平缓减速，以连续可通行速度区间 +
@@ -183,6 +194,7 @@ def _audit_release_dir(release_dir: Path) -> None:
         "data/voice_packs/builtin_default/AUDIO_PROVENANCE.json",
         "试听绿波V2语音.bat",
         "试听限速辅助语音.bat",
+        "导出故障诊断报告.bat",
         "voice_pack_template/manifest.json",
         "voice_pack_template/台词参考_README.txt",
         "vendor/ets2la_sdk_1.62/ets2la_plugin.dll",
@@ -316,6 +328,30 @@ def main() -> int:
         "cd /d \"%~dp0\"\r\n"
         "echo === 试听 RHODES NAV 限速辅助 12 档整句及拼接样例 (HachiMic kimi) ===\r\n"
         "\"%~dp0RHODES_NAV.exe\" --mode test-audio --event speed_limit_all\r\n"
+        "pause\r\n",
+        encoding="utf-8",
+    )
+    (RELEASE_DIR / "导出故障诊断报告.bat").write_text(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "echo === RHODES NAV 本地故障诊断报告一键导出（已自动脱敏，仅保存在本机）===\r\n"
+        "\"%~dp0RHODES_NAV.exe\" --mode export-diagnostics\r\n"
+        "if errorlevel 1 (\r\n"
+        "  echo 导出失败，请检查当前目录写入权限。\r\n"
+        "  pause\r\n"
+        "  exit /b 1\r\n"
+        ")\r\n"
+        "set \"LATEST_ZIP=\"\r\n"
+        "for /f \"delims=\" %%F in ('dir /b /o-d \"%~dp0logs\\diagnostics\\RHODES_NAV_diag_*.zip\" 2^>nul') do (\r\n"
+        "  if not defined LATEST_ZIP set \"LATEST_ZIP=%~dp0logs\\diagnostics\\%%F\"\r\n"
+        ")\r\n"
+        "if defined LATEST_ZIP (\r\n"
+        "  echo 诊断报告已导出至：%LATEST_ZIP%\r\n"
+        "  explorer /select,\"%LATEST_ZIP%\"\r\n"
+        ") else (\r\n"
+        "  echo 诊断报告已导出至 logs\\diagnostics\\ 目录。\r\n"
+        ")\r\n"
         "pause\r\n",
         encoding="utf-8",
     )

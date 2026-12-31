@@ -1,4 +1,4 @@
-"""PyInstaller entrypoint for RHODES NAV v1.0.1-beta portable Windows executable."""
+"""PyInstaller entrypoint for RHODES NAV v1.3.1-beta portable Windows executable."""
 
 from __future__ import annotations
 
@@ -29,6 +29,12 @@ if __name__ == "__main__":
     except Exception:
         tb = traceback.format_exc()
         try:
+            from ets2_greenlight.diagnostics import sanitize_text
+
+            tb_safe = sanitize_text(tb)
+        except Exception:
+            tb_safe = tb
+        try:
             app_root = (
                 Path(sys.executable).resolve().parent
                 if getattr(sys, "frozen", False)
@@ -37,7 +43,7 @@ if __name__ == "__main__":
             log_dir = app_root / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             err_file = log_dir / "startup_error.log"
-            err_file.write_text(tb, encoding="utf-8")
+            err_file.write_text(tb_safe, encoding="utf-8")
         except Exception:
             err_file = None
         try:
@@ -46,7 +52,7 @@ if __name__ == "__main__":
 
             r = tk.Tk()
             r.withdraw()
-            msg = f"RHODES NAV 启动时发生意外错误。\n\n错误日志：{err_file or '无'}\n\n{tb[-600:]}"
+            msg = f"RHODES NAV 启动时发生意外错误。\n\n错误日志：{err_file or '无'}\n\n{tb_safe[-600:]}"
             messagebox.showerror("RHODES NAV 启动异常", msg)
             r.destroy()
         except Exception:

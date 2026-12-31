@@ -15,6 +15,7 @@ from typing import Callable
 
 from . import __version__
 from .config import AppConfig
+from .diagnostics import prompt_export_diagnostics_ui
 from .engine import CoreEngine
 from .map_builder import DetectedEts2Env, MapBuildStatus, detect_ets2_environment
 from .plugin_ops import import_plugin_update, inspect_plugins, install_plugins, uninstall_plugins
@@ -282,6 +283,8 @@ class FirstRunWizardDialog:
             bg=BG_CARD,
             fg=FG_PRIMARY,
             anchor="w",
+            justify=tk.LEFT,
+            wraplength=590,
             font=("Microsoft YaHei UI", 9),
         )
         self._map_status_lbl.pack(fill=tk.X, pady=(6, 4))
@@ -337,6 +340,20 @@ class FirstRunWizardDialog:
             font=("Microsoft YaHei UI", 9),
         ).pack(side=tk.LEFT)
 
+        self._export_diag_btn = tk.Button(
+            foot,
+            text="导出诊断报告",
+            command=self._on_export_diagnostics,
+            bg="#173A54",
+            fg=FG_ACCENT,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self._export_diag_btn.pack(side=tk.LEFT, padx=(8, 0))
+
     def _refresh_all_status(self) -> None:
         self._env = detect_ets2_environment(
             game_dir_override=self.cfg.ets2_game_dir,
@@ -382,10 +399,14 @@ class FirstRunWizardDialog:
                 f"地图索引已就绪（耗时 {st.build_sec:.1f} 秒 · 信号灯路口 {st.traffic_light_prefab_count} 个）"
             )
             self._map_status_lbl.config(fg=COLOR_GREEN)
-        elif st.state in ("failed", "cancelled"):
+        elif st.state == "failed":
+            self._map_progress_var.set(0.0)
+            self._map_status_var.set(f"{st.stage}：{st.error}（可点击左下角「导出诊断报告」提交排查）")
+            self._map_status_lbl.config(fg=COLOR_RED)
+        elif st.state == "cancelled":
             self._map_progress_var.set(0.0)
             self._map_status_var.set(f"{st.stage}：{st.error}")
-            self._map_status_lbl.config(fg=COLOR_RED)
+            self._map_status_lbl.config(fg=COLOR_AMBER)
         elif idx.is_loaded:
             self._map_progress_var.set(100.0)
             self._map_status_var.set(
@@ -536,6 +557,14 @@ class FirstRunWizardDialog:
 
     def _on_cancel_map(self) -> None:
         self.engine.cancel_map_index_build()
+
+    def _on_export_diagnostics(self) -> None:
+        prompt_export_diagnostics_ui(
+            self.win,
+            engine=self.engine,
+            cfg=self.cfg,
+            on_status_msg=self.on_status_msg,
+        )
 
     def _poll_status(self) -> None:
         self._poll_job = None

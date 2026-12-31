@@ -8,11 +8,104 @@ archives strictly read-only without unpacking game assets to disk.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import struct
 from typing import BinaryIO
 import zipfile
 import zlib
+
+
+logger = logging.getLogger(__name__)
+
+
+class EncryptedArchiveError(RuntimeError):
+    """Raised when an archive entry is encrypted/locked (never decrypted or cracked)."""
+
+    def __init__(
+        self,
+        *,
+        archive_name: str,
+        archive_path: str,
+        inner_path: str,
+        reason: str = "encrypted_entry",
+    ) -> None:
+        self.archive_name = archive_name
+        self.archive_path = archive_path
+        self.inner_path = inner_path
+        self.reason = reason
+        super().__init__(f"Encrypted archive entry in {archive_name} ({inner_path}): {reason}")
+
+
+class MapTopologyCompatibilityError(RuntimeError):
+    """Raised when encrypted/locked archive data affects map topology correctness.
+
+    Refuses to silently fall back or emit a mismatched SQLite topology index.
+    """
+
+    def __init__(
+        self,
+        *,
+        mod_name: str,
+        archive_name: str,
+        archive_path: str,
+        inner_path: str,
+        lower_priority_available: bool,
+        lower_priority_archive: str = "",
+        reason: str = "encrypted_topology_override",
+    ) -> None:
+        self.mod_name = mod_name
+        self.archive_name = archive_name
+        self.archive_path = archive_path
+        self.inner_path = inner_path
+        self.lower_priority_available = lower_priority_available
+        self.lower_priority_archive = lower_priority_archive
+        self.reason = reason
+        fallback_note = (
+            f"（虽存在低优先级同名文件 {lower_priority_archive}，但回退会导致与游戏实际加载的模组拓扑不一致，已禁止静默生成错误索引）"
+            if lower_priority_available
+            else "（无可用低优先级同名文件，缺失该数据将破坏地图拓扑完整性，已禁止静默生成错误索引）"
+        )
+        super().__init__(
+            f"检测到加密模组 [{mod_name}] 的关键地图文件 [{inner_path}] 不可读取，存在兼容性风险{fallback_note}"
+        )
+
+
+@dataclass(frozen=True)
+class ArchiveAccessIssue:
+    """Structured diagnostic record for archive open/read/encryption/fallback events."""
+
+    mod_name: str
+    archive_name: str
+    archive_path: str
+    archive_kind: str
+    operation: str
+    inner_path: str
+    error_type: str
+    error_message: str
+    is_encrypted: bool = False
+    topology_critical: bool = False
+    lower_priority_readable_exists: bool = False
+    lower_priority_archive: str = ""
+    fallback_safe: bool = False
+    fallback_used: bool = False
+    topology_impact: str = "none"
+
+
+def derive_mod_name(archive_path: Path) -> str:
+    """Derive a stable, human-readable mod/archive identifier from its filesystem path."""
+    try:
+        parts_low = [p.lower() for p in archive_path.parts]
+        if "workshop" in parts_low and "227300" in parts_low:
+            idx = parts_low.index("227300")
+            if idx + 1 < len(archive_path.parts):
+                wid = archive_path.parts[idx + 1]
+                return f"workshop:{wid}/{archive_path.name}"
+        if "mod" in parts_low:
+            return f"local:{archive_path.name}"
+    except Exception:
+        pass
+    return archive_path.name
 
 
 MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -192,7 +285,21 @@ class ScsArchive:
         self._zip: zipfile.ZipFile | None = None
         self._entries: dict[int, _HashFsEntry] = {}
         self._zip_names: dict[str, str] = {}
+        self._zip_encrypted_names: set[str] = set()
         self._open()
+
+    @property
+    def has_encrypted_entries(self) -> bool:
+        return bool(self._zip_encrypted_names)
+
+    @property
+    def encrypted_entry_count(self) -> int:
+        return len(self._zip_encrypted_names)
+
+    def is_encrypted(self, rel_path: str) -> bool:
+        if self.kind == "zip":
+            return normalize_scs_path(rel_path).lower() in self._zip_encrypted_names
+        return False
 
     def _open(self) -> None:
         with self.path.open("rb") as probe:
@@ -204,6 +311,8 @@ class ScsArchive:
                 if not info.is_dir():
                     norm = normalize_scs_path(info.filename).lower()
                     self._zip_names[norm] = info.filename
+                    if bool(info.flag_bits & 0x1) or info.compress_type == 99:
+                        self._zip_encrypted_names.add(norm)
             return
         if magic != b"SCS#":
             raise ValueError(f"Unsupported archive magic in {self.path.name}: {magic!r}")
@@ -303,7 +412,26 @@ class ScsArchive:
             actual = self._zip_names.get(key)
             if actual is None:
                 return None
-            return self._zip.read(actual)
+            if key in self._zip_encrypted_names:
+                info = self._zip.getinfo(actual)
+                raise EncryptedArchiveError(
+                    archive_name=self.path.name,
+                    archive_path=str(self.path),
+                    inner_path=normalize_scs_path(rel_path),
+                    reason=f"zip_encrypted(flag_bits=0x{info.flag_bits:x},compress_type={info.compress_type})",
+                )
+            try:
+                return self._zip.read(actual)
+            except RuntimeError as exc:
+                msg_low = str(exc).lower()
+                if "encrypted" in msg_low or "password" in msg_low:
+                    raise EncryptedArchiveError(
+                        archive_name=self.path.name,
+                        archive_path=str(self.path),
+                        inner_path=normalize_scs_path(rel_path),
+                        reason=str(exc),
+                    ) from exc
+                raise
 
         entry = self._entries.get(self._hash_path(rel_path))
         if entry is None or entry.is_directory:
@@ -391,28 +519,246 @@ class LayeredScsFs:
 
     def __init__(self, archive_paths: list[Path]) -> None:
         self.archives: list[ScsArchive] = []
+        self.mounted_archives_meta: list[dict[str, object]] = []
         self.failed_archives: list[tuple[str, str]] = []
+        self.issues: list[ArchiveAccessIssue] = []
+        self.encrypted_archives_detected: list[dict[str, object]] = []
+        self.last_operation: str = ""
+        self.last_accessed_archive: str = ""
+        self.last_accessed_archive_path: str = ""
+        self.last_accessed_mod_name: str = ""
+        self.last_accessed_archive_kind: str = ""
+        self.last_accessed_path: str = ""
+
         for p in archive_paths:
             if not p.exists():
                 continue
+            mod_name = derive_mod_name(p)
+            self.last_operation = "open"
+            self.last_accessed_archive = p.name
+            self.last_accessed_archive_path = str(p)
+            self.last_accessed_mod_name = mod_name
+            self.last_accessed_archive_kind = "unknown"
+            self.last_accessed_path = ""
             try:
-                self.archives.append(ScsArchive(p))
+                arc = ScsArchive(p)
+                self.archives.append(arc)
+                self.mounted_archives_meta.append(
+                    {
+                        "mod_name": mod_name,
+                        "archive_name": p.name,
+                        "archive_path": str(p),
+                        "archive_kind": arc.kind,
+                        "encrypted_entry_count": arc.encrypted_entry_count,
+                    }
+                )
+                if arc.has_encrypted_entries:
+                    self.encrypted_archives_detected.append(
+                        {
+                            "mod_name": mod_name,
+                            "archive_name": p.name,
+                            "archive_path": str(p),
+                            "archive_kind": arc.kind,
+                            "encrypted_entry_count": arc.encrypted_entry_count,
+                        }
+                    )
+                    logger.info(
+                        "Detected encrypted entries (%d) in mounted archive %s (%s); will isolate if accessed.",
+                        arc.encrypted_entry_count,
+                        mod_name,
+                        p.name,
+                    )
             except Exception as exc:
                 self.failed_archives.append((p.name, str(exc)))
+                self.issues.append(
+                    ArchiveAccessIssue(
+                        mod_name=mod_name,
+                        archive_name=p.name,
+                        archive_path=str(p),
+                        archive_kind="unknown",
+                        operation="open",
+                        inner_path="",
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        is_encrypted=("encrypt" in str(exc).lower() or "password" in str(exc).lower()),
+                        topology_critical=False,
+                        topology_impact="open_failed",
+                    )
+                )
 
-    def read_bytes(self, rel_path: str) -> bytes | None:
+    def _probe_lower_priority_readable(self, up_to_idx: int, rel_path: str) -> tuple[ScsArchive | None, bytes | None]:
+        """Inspect lower-priority archives for a readable copy of `rel_path` without mutating state."""
+        for j in range(up_to_idx - 1, -1, -1):
+            lower_arc = self.archives[j]
+            try:
+                lower_data = lower_arc.read_bytes(rel_path)
+            except EncryptedArchiveError:
+                continue
+            except Exception:
+                continue
+            if lower_data is not None:
+                return (lower_arc, lower_data)
+        return (None, None)
+
+    def read_bytes(self, rel_path: str, *, topology_critical: bool = False) -> bytes | None:
         # Highest-priority (last mounted) wins
-        for arc in reversed(self.archives):
-            data = arc.read_bytes(rel_path)
+        for idx in range(len(self.archives) - 1, -1, -1):
+            arc = self.archives[idx]
+            mod_name = derive_mod_name(arc.path)
+            self.last_operation = "read_bytes"
+            self.last_accessed_archive = arc.path.name
+            self.last_accessed_archive_path = str(arc.path)
+            self.last_accessed_mod_name = mod_name
+            self.last_accessed_archive_kind = arc.kind
+            self.last_accessed_path = rel_path
+            try:
+                data = arc.read_bytes(rel_path)
+            except EncryptedArchiveError as exc:
+                lower_arc, lower_data = self._probe_lower_priority_readable(idx, rel_path)
+                has_lower = lower_arc is not None and lower_data is not None
+                lower_name = lower_arc.path.name if lower_arc is not None else ""
+
+                if topology_critical:
+                    # Topology-critical files (sectors, prefabs, road_looks, semaphore profiles, PPDs):
+                    # NEVER silently fall back to lower-priority vanilla/DLC files because the running
+                    # game loads the encrypted mod's version, which would create a wrong topology index.
+                    self.issues.append(
+                        ArchiveAccessIssue(
+                            mod_name=mod_name,
+                            archive_name=arc.path.name,
+                            archive_path=str(arc.path),
+                            archive_kind=arc.kind,
+                            operation="read_bytes",
+                            inner_path=rel_path,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                            is_encrypted=True,
+                            topology_critical=True,
+                            lower_priority_readable_exists=has_lower,
+                            lower_priority_archive=lower_name,
+                            fallback_safe=False,
+                            fallback_used=False,
+                            topology_impact="topology_risk",
+                        )
+                    )
+                    logger.error(
+                        "Encrypted archive [%s] blocked topology-critical file [%s] (lower_priority=%s); refusing unsafe fallback.",
+                        mod_name,
+                        rel_path,
+                        lower_name or "none",
+                    )
+                    raise MapTopologyCompatibilityError(
+                        mod_name=mod_name,
+                        archive_name=arc.path.name,
+                        archive_path=str(arc.path),
+                        inner_path=rel_path,
+                        lower_priority_available=has_lower,
+                        lower_priority_archive=lower_name,
+                        reason=exc.reason,
+                    ) from exc
+
+                # Auxiliary non-topology files (e.g. speed signs, traffic_rules, country speed_limits):
+                # Safe to isolate and fall back to a lower-priority readable copy when available.
+                if has_lower:
+                    self.issues.append(
+                        ArchiveAccessIssue(
+                            mod_name=mod_name,
+                            archive_name=arc.path.name,
+                            archive_path=str(arc.path),
+                            archive_kind=arc.kind,
+                            operation="read_bytes",
+                            inner_path=rel_path,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                            is_encrypted=True,
+                            topology_critical=False,
+                            lower_priority_readable_exists=True,
+                            lower_priority_archive=lower_name,
+                            fallback_safe=True,
+                            fallback_used=True,
+                            topology_impact="fallback_safe",
+                        )
+                    )
+                    logger.warning(
+                        "Encrypted auxiliary file [%s] in [%s] isolated; safely fell back to lower-priority [%s].",
+                        rel_path,
+                        mod_name,
+                        lower_name,
+                    )
+                    return lower_data
+
+                self.issues.append(
+                    ArchiveAccessIssue(
+                        mod_name=mod_name,
+                        archive_name=arc.path.name,
+                        archive_path=str(arc.path),
+                        archive_kind=arc.kind,
+                        operation="read_bytes",
+                        inner_path=rel_path,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        is_encrypted=True,
+                        topology_critical=False,
+                        lower_priority_readable_exists=False,
+                        lower_priority_archive="",
+                        fallback_safe=True,
+                        fallback_used=False,
+                        topology_impact="auxiliary_missing",
+                    )
+                )
+                logger.warning(
+                    "Encrypted auxiliary file [%s] in [%s] isolated (no lower-priority copy; core topology unaffected).",
+                    rel_path,
+                    mod_name,
+                )
+                return None
+
             if data is not None:
                 return data
         return None
 
-    def list_dir_merged(self, rel_dir: str) -> tuple[list[str], list[str]]:
+    def list_dir_merged(self, rel_dir: str, *, topology_critical: bool = False) -> tuple[list[str], list[str]]:
         subdirs: set[str] = set()
         files: set[str] = set()
         for arc in self.archives:
-            sd, fl = arc.list_dir(rel_dir)
+            mod_name = derive_mod_name(arc.path)
+            self.last_operation = "list_dir"
+            self.last_accessed_archive = arc.path.name
+            self.last_accessed_archive_path = str(arc.path)
+            self.last_accessed_mod_name = mod_name
+            self.last_accessed_archive_kind = arc.kind
+            self.last_accessed_path = rel_dir
+            try:
+                sd, fl = arc.list_dir(rel_dir)
+            except EncryptedArchiveError as exc:
+                self.issues.append(
+                    ArchiveAccessIssue(
+                        mod_name=mod_name,
+                        archive_name=arc.path.name,
+                        archive_path=str(arc.path),
+                        archive_kind=arc.kind,
+                        operation="list_dir",
+                        inner_path=rel_dir,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        is_encrypted=True,
+                        topology_critical=topology_critical,
+                        fallback_safe=not topology_critical,
+                        fallback_used=False,
+                        topology_impact="topology_risk" if topology_critical else "auxiliary_missing",
+                    )
+                )
+                if topology_critical:
+                    raise MapTopologyCompatibilityError(
+                        mod_name=mod_name,
+                        archive_name=arc.path.name,
+                        archive_path=str(arc.path),
+                        inner_path=rel_dir,
+                        lower_priority_available=False,
+                        reason=exc.reason,
+                    ) from exc
+                logger.warning("Encrypted directory listing [%s] in [%s] isolated.", rel_dir, mod_name)
+                continue
             subdirs.update(sd)
             files.update(fl)
         return (sorted(subdirs), sorted(files))

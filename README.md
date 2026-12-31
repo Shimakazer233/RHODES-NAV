@@ -1,6 +1,6 @@
 # RHODES NAV · 欧卡 2 信号灯、绿波与高速导航助手
 
-> **版本**：`v1.3.0-beta`（测试版 · [下载最新版绿色便携版](https://github.com/Shimakazer233/RHODES-NAV/releases/latest)）  
+> **版本**：`v1.3.2-beta`（测试版 · [GitHub 下载最新版](https://github.com/Shimakazer233/RHODES-NAV/releases/latest) ｜ [Gitee 国内镜像下载](https://gitee.com/Shimakazer233/RHODES-NAV/releases)）  
 > **适用平台**：Windows 10 / 11（64 位） · 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 `1.62.x`  
 > **设计原则**：纯本机只读、不改游戏本体与存档、不接管油门/刹车/定速巡航、不使用截图/OCR/大模型、不联网、不上传任何个人录音或行驶数据。
 
@@ -42,7 +42,11 @@
 
 ### 方式一：绿色便携版（推荐普通玩家，免安装 Python）
 
-1. 前往 [GitHub Releases 最新版本页面](https://github.com/Shimakazer233/RHODES-NAV/releases/latest) 下载 **`RHODES_NAV_v1.3.0-beta_win64.zip`**（可选同时下载 `.sha256` 校验文件核验完整性），解压到任意非系统受保护目录（例如 `D:\RHODES_NAV\`）。
+> **双平台下载入口（安装包与 SHA-256 校验值完全一致）**：
+> - **GitHub 主仓库（免登录直下）**：[GitHub Releases 最新版本页面](https://github.com/Shimakazer233/RHODES-NAV/releases/latest)
+> - **Gitee 国内镜像（国内稳定访问）**：[Gitee Releases 发行版页面](https://gitee.com/Shimakazer233/RHODES-NAV/releases)（按 Gitee 平台规则，未登录用户可公开浏览仓库与发行说明，下载大于 1 MB 的 `.zip` 附件需先登录免费 Gitee 账号）
+
+1. 从上述任一平台下载 **`RHODES_NAV_v1.3.2-beta_win64.zip`**（可选同时下载 `.sha256` 校验文件核验完整性），解压到任意非系统受保护目录（例如 `D:\RHODES_NAV\`）。
 2. 双击 **`RHODES_NAV.exe`**，首次启动会自动打开中文三步初始化向导：
    - **第 1 步**：自动识别欧卡 2 安装目录（支持手动选择）；
    - **第 2 步**：在游戏关闭状态下点击 **「一键安装插件」**（自动备份原有清单，绝不触碰 `soham_carplay.dll` 等其他第三方插件）；
@@ -85,7 +89,7 @@
 python scripts\build_portable_release.py
 ```
 
-构建脚本会自动审计并排除本地地图索引、个人配置、个人语音、日志、备份与测试数据，输出至 `dist/RHODES_NAV_v1.3.0-beta_win64.zip` 与 `dist/RHODES_NAV_v1.3.0-beta_win64.zip.sha256`。
+构建脚本会自动审计并排除本地地图索引、个人配置、个人语音、日志、备份与测试数据，输出至 `dist/RHODES_NAV_<版本号>_win64.zip` 与 `dist/RHODES_NAV_<版本号>_win64.zip.sha256`。双平台同步发布流程见 [docs/DUAL_PLATFORM_RELEASE.md](docs/DUAL_PLATFORM_RELEASE.md)。
 
 ---
 
@@ -106,10 +110,12 @@ python scripts\build_portable_release.py
 ## 目录结构
 
 ```text
+├── .github/workflows/               # GitHub Actions 双平台自动同步工作流
 ├── config/config.example.json       # 默认配置模板（含高速导航与 HUD 默认项）
+├── docs/DUAL_PLATFORM_RELEASE.md    # GitHub + Gitee 双平台发布与镜像维护手册
 ├── docs/THIRD_PARTY_LICENSES.md     # 第三方组件、许可与外部资源获取说明
 ├── samples/synthetic_ab_demo.jsonl  # 合成双路口离线回放测试样本
-├── scripts/                         # PyInstaller 打包入口、spec 与构建脚本
+├── scripts/                         # PyInstaller 打包脚本与双平台发布同步脚本
 ├── src/ets2_greenlight/             # 核心源码（共享内存/地图索引/绿波/高速导航/限速辅助/矢量HUD/语音）
 ├── tests/                           # 自动化单元测试套件（113 项）
 ├── tools/                           # 语音生成、合成样本与插件管理工具

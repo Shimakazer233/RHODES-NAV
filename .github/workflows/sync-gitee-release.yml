@@ -1,0 +1,91 @@
+name: Sync GitHub Release to Gitee
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to sync to Gitee (e.g. v1.3.1-beta)"
+        required: true
+        type: string
+      sync_branch:
+        description: "Branch to fast-forward push to Gitee (leave blank for tag only)"
+        required: false
+        default: "main"
+        type: string
+      replace_attachments:
+        description: "Force re-upload existing attachments on Gitee"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitee-release-${{ github.event.release.tag_name || github.event.inputs.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  sync-gitee:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GITEE_OWNER: ${{ vars.GITEE_OWNER || 'Shimakazer233' }}
+      GITEE_REPO: ${{ vars.GITEE_REPO || 'RHODES-NAV' }}
+      TARGET_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag_name }}
+      SYNC_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.sync_branch || 'main' }}
+      REPLACE_ATTACHMENTS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.replace_attachments || 'false' }}
+
+    steps:
+      - name: Validate configuration
+        shell: bash
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::error::Missing repository secret GITEE_TOKEN. Please configure it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          if [ -z "$TARGET_TAG" ]; then
+            echo "::error::Could not determine target release tag."
+            exit 1
+          fi
+          echo "Target tag: $TARGET_TAG"
+          echo "Gitee mirror: https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}"
+
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Ensure target tag is fetched
+        shell: bash
+        run: |
+          git fetch --tags origin
+          git rev-parse --verify "refs/tags/${TARGET_TAG}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync branch, tag, Release metadata and attachments to Gitee
+        shell: bash
+        run: |
+          EXTRA_ARGS=()
+          if [ "$REPLACE_ATTACHMENTS" = "true" ]; then
+            EXTRA_ARGS+=(--replace-attachments)
+          fi
+          python3 scripts/release_dual_platform.py \
+            --github-owner "${{ github.repository_owner }}" \
+            --github-repo "${{ github.event.repository.name }}" \
+            --gitee-owner "$GITEE_OWNER" \
+            --gitee-repo "$GITEE_REPO" \
+            sync-from-github \
+            --tag "$TARGET_TAG" \
+            --sync-branch "$SYNC_BRANCH" \
+            --gitee-push-mode https \
+            "${EXTRA_ARGS[@]}"

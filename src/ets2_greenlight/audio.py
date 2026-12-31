@@ -167,6 +167,9 @@ class VoiceAnnouncer:
         self._active_tag: str = ""
         self._active_cancel_evt: threading.Event | None = None
         self._lock = threading.Lock()
+        # The worker and synchronous auditions share one active waveOut handle.
+        # Cancellation must remain possible while a clip owns this lock.
+        self._playback_lock = threading.Lock()
         self._worker: threading.Thread | None = None
         self.last_result: AudioPlaybackResult | None = None
 
@@ -248,6 +251,7 @@ class VoiceAnnouncer:
         max_priority: int = 999,
         reason: str = "cancelled_before_play",
         abort_active: bool = True,
+        include_audition: bool = True,
     ) -> None:
         """Clear queued audio with priority <= max_priority, and optionally abort active playback."""
         dropped: list[_PlayRequest] = []
@@ -269,7 +273,11 @@ class VoiceAnnouncer:
                 except queue.Full:
                     break
 
-            if abort_active and self._active_priority > 0 and self._active_priority <= max_priority:
+            if (
+                abort_active
+                and 0 < self._active_priority <= max_priority
+                and (include_audition or self._active_tag != "audition")
+            ):
                 if self._active_cancel_evt is not None:
                     self._active_cancel_evt.set()
                 if _winmm is not None and self._active_hwo is not None:
@@ -472,13 +480,15 @@ class VoiceAnnouncer:
                 reason=self._load_error or "audio_not_ready",
                 request_mono=req_ts,
             )
-        res = self._play_pcm_now(
-            req_ts,
-            wav_obj,
-            priority=PRIORITY_STOP,
-            cancel_evt=threading.Event(),
-            on_start=None,
-        )
+        with self._playback_lock:
+            res = self._play_pcm_now(
+                req_ts,
+                wav_obj,
+                priority=PRIORITY_STOP,
+                cancel_evt=threading.Event(),
+                on_start=None,
+                tag="audition",
+            )
         self.last_result = res
         return res
 
@@ -502,27 +512,24 @@ class VoiceAnnouncer:
                     req.on_done(res)
                 continue
 
-            if req.recheck_fn is not None and not req.recheck_fn():
-                res = AudioPlaybackResult(
-                    played=False,
-                    reason="recheck_failed_before_play",
-                    request_mono=req.request_mono,
-                    clip_label=req.wav.label,
-                    priority=req.priority,
-                )
-                self.last_result = res
-                if req.on_done:
-                    req.on_done(res)
-                continue
-
-            res = self._play_pcm_now(
-                req.request_mono,
-                req.wav,
-                priority=req.priority,
-                cancel_evt=req.cancel_evt,
-                on_start=req.on_start,
-                tag=req.tag,
-            )
+            with self._playback_lock:
+                if req.recheck_fn is not None and not req.recheck_fn():
+                    res = AudioPlaybackResult(
+                        played=False,
+                        reason="recheck_failed_before_play",
+                        request_mono=req.request_mono,
+                        clip_label=req.wav.label,
+                        priority=req.priority,
+                    )
+                else:
+                    res = self._play_pcm_now(
+                        req.request_mono,
+                        req.wav,
+                        priority=req.priority,
+                        cancel_evt=req.cancel_evt,
+                        on_start=req.on_start,
+                        tag=req.tag,
+                    )
             self.last_result = res
             if req.on_done:
                 req.on_done(res)
@@ -585,28 +592,30 @@ class VoiceAnnouncer:
         wfx.cbSize = 0
 
         hwo = _HWAVEOUT()
-        rc = _winmm.waveOutOpen(ctypes.byref(hwo), _WAVE_MAPPER, ctypes.byref(wfx), None, None, _CALLBACK_NULL)
-        if rc != 0:
-            return AudioPlaybackResult(
-                played=False,
-                reason=f"waveOutOpen_failed_{rc}",
-                request_mono=request_mono,
-                clip_label=wav.label,
-                priority=priority,
-            )
-
         pcm_buf = ctypes.create_string_buffer(wav.pcm_bytes)
         hdr = _WAVEHDR()
         hdr.lpData = ctypes.cast(pcm_buf, ctypes.c_char_p)
         hdr.dwBufferLength = len(wav.pcm_bytes)
 
+        # Register before opening the device so a STOP during open can still preempt.
         with self._lock:
-            self._active_hwo = hwo
             self._active_priority = priority
             self._active_tag = tag
             self._active_cancel_evt = cancel_evt
 
         try:
+            rc = _winmm.waveOutOpen(ctypes.byref(hwo), _WAVE_MAPPER, ctypes.byref(wfx), None, None, _CALLBACK_NULL)
+            if rc != 0:
+                return AudioPlaybackResult(
+                    played=False,
+                    reason=f"waveOutOpen_failed_{rc}",
+                    request_mono=request_mono,
+                    clip_label=wav.label,
+                    priority=priority,
+                )
+            with self._lock:
+                self._active_hwo = hwo
+
             rc = _winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
             if rc != 0:
                 return AudioPlaybackResult(
@@ -657,6 +666,8 @@ class VoiceAnnouncer:
                     break
                 time.sleep(0.010)
 
+            # A reset from another thread can set WHDR_DONE before the next poll.
+            was_preempted = was_preempted or cancel_evt.is_set()
             _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
             return AudioPlaybackResult(
                 played=True,
@@ -676,4 +687,5 @@ class VoiceAnnouncer:
                     self._active_priority = 0
                     self._active_tag = ""
                     self._active_cancel_evt = None
-            _winmm.waveOutClose(hwo)
+            if hwo.value:
+                _winmm.waveOutClose(hwo)

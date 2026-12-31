@@ -224,7 +224,7 @@ class CoreEngine:
             if voice_enabled is not None:
                 self.cfg.voice_enabled = bool(voice_enabled)
                 if not self.cfg.voice_enabled:
-                    self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
+                    self.announcer.cancel_pending(max_priority=PRIORITY_STOP, include_audition=False)
             if preview_enabled is not None:
                 self.cfg.preview_enabled = bool(preview_enabled)
             if greenwave_enabled is not None:
@@ -244,11 +244,11 @@ class CoreEngine:
                 self.cfg.highway_exit_enabled = bool(highway_exit_enabled)
                 if not self.cfg.highway_exit_enabled:
                     self.highway_exit.reset(clear_spoken=False)
-                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                    self.announcer.cancel_by_tag("highway_exit")
             if highway_exit_voice_enabled is not None:
                 self.cfg.highway_exit_voice_enabled = bool(highway_exit_voice_enabled)
                 if not self.cfg.highway_exit_voice_enabled:
-                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                    self.announcer.cancel_by_tag("highway_exit")
             if highway_hud_enabled is not None:
                 self.cfg.highway_hud_enabled = bool(highway_hud_enabled)
             if highway_hud_show_distance_m is not None:
@@ -662,10 +662,11 @@ class CoreEngine:
             self.speed_assist_logger.observe_frame(ts, tel, route, sa_snap)
 
             if decision.cancel_pending_audio:
-                self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
+                self.announcer.cancel_pending(max_priority=PRIORITY_STOP, include_audition=False)
             else:
                 if hw_advice.cancel_pending_audio:
-                    self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                    # An empty route can invalidate highway guidance on every frame.
+                    self.announcer.cancel_by_tag("highway_exit")
                 if sa_snap.cancel_pending_audio:
                     self.announcer.cancel_by_tag(
                         "speed_assist",
@@ -791,6 +792,7 @@ class CoreEngine:
                         request_mono=ts,
                         clip=hw_clip,
                         priority=PRIORITY_NAV_EXIT,
+                        tag="highway_exit",
                         recheck_fn=lambda: self._can_still_play_highway_exit_now(expected_ekey),
                         on_start=_on_hw_audio_start,
                         on_done=_on_hw_audio_done,

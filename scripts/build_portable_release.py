@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.3.2-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.3.3-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.3.2-beta_win64/`, audits cleanliness and 51-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.3.2-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.3.2-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.3.3-beta_win64/`, audits cleanliness and 51-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.3.3-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.3.3-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ets2_greenlight.voice_pack import (
 )
 
 
-RELEASE_VERSION = "v1.3.2-beta"
+RELEASE_VERSION = "v1.3.3-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -99,7 +99,7 @@ README_PORTABLE_ZH = f"""=======================================================
   关闭语音后仍可单独保留高速可视化 HUD。
 
 【旧版本升级与地图索引自动重建说明】
-- {RELEASE_VERSION} 将本地地图索引升级至 Schema v2.2（ets2_v907_ppd25_v5），在保留道路等级与
+- v1.3.0-beta 将本地地图索引升级至 Schema v2.2（ets2_v907_ppd25_v5），在保留道路等级与
   Prefab 分岔拓扑基础上，新增 32,571 个带方向/高度的限速标志与国家卡车/英制限速定义。
 - 如从旧版覆盖升级，软件启动兼容读取原有地图索引（旧版 v2.1 仍可使用红绿灯与高速导航），
   如需启用限速辅助前方降限预告，在「语音与地图」点击「重建地图索引」（约 17 秒）即可升级

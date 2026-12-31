@@ -6,10 +6,24 @@
 
 ## [1.3.3-beta] - 2026-12-31
 
+[GitHub 便携包](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip) · [Gitee 便携包](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.3.3-beta/RHODES_NAV_v1.3.3-beta_win64.zip) · [对比 v1.3.2-beta](https://github.com/Shimakazer233/RHODES-NAV/compare/v1.3.2-beta...v1.3.3-beta)
+
 ### 修复语音截断
+
 - 普通模式与纯 SDK 兼容模式下，未设置导航路线、路线丢失或关闭高速导航时，仅取消高速语音，避免误清除待播或正在播放的绿波与当前限速提示。
 - 修复游戏未连接、暂停或遥测重置时手动试听被中断的问题。连续试听依次播放，停车起步提醒仍可抢占试听。
 - 修正 Windows 音频缓冲区被重置后可能误记为正常播完的问题。保留改道、急刹等情况下的语音撤销规则。
+
+### 验证与升级
+
+| 实车场景 | 有导航 | 无导航自由驾驶 |
+|---|---|---|
+| 普通地图模式 | PASS | PASS |
+| 纯 SDK 兼容模式 | PASS | PASS |
+
+- 开发者在 ETS2 `1.62.4.2s` 完成以上四组测试。新增 14 项 Windows 音频回归，覆盖有效语音排队和播放、无导航高频刷新、拼接限速、离线与暂停试听、连续试听、路口切换、改道撤销及停车抢占。合并后 145 项全量测试通过。
+- 已在独立解压目录验证冻结版 EXE 两种模式自检、绿波与限速试听、51 条内置语音及插件文件。ZIP SHA-256 为 `0B5AFAE3C921AD6EE50D566022B8021455897D55CE1CCA1DBB3E7D4F161C598A`。
+- v1.3.2-beta 用户保留个人配置与自定义语音包即可升级，本次修复沿用 Schema v2.2 和原有游戏插件。纯 SDK 模式继续隔离旧索引，高速与前方降限预告仅在普通模式且数据可用时启用。[模式对照与故障反馈](README.md)
 
 ---
 

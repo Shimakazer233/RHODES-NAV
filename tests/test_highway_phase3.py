@@ -489,7 +489,7 @@ class TestHighwayPhase3Logic(unittest.TestCase):
             ]
             cur.executemany("INSERT INTO roads VALUES (?,?,?,?,?)", [(u64_to_i64(u), u64_to_i64(s), u64_to_i64(e), ln, lk) for u, s, e, ln, lk in roads])
             cur.executemany(
-                "INSERT INTO road_attrs VALUES (?,?,?,?,?,?)",
+                "INSERT INTO road_attrs (road_uid, right_class, left_class, right_lanes, left_lanes, flags) VALUES (?,?,?,?,?,?)",
                 [
                     (u64_to_i64(1001), int(RoadClass.MOTORWAY), 0, 2, 0, ow),
                     (u64_to_i64(1002), int(RoadClass.MOTORWAY), 0, 3, 0, ow),
@@ -509,7 +509,7 @@ class TestHighwayPhase3Logic(unittest.TestCase):
                 (9001, 0.0, -330.0, [(102, 0), (103, 1), (105, 2)]),
                 (9002, 1000.0, -340.0, [(201, 0), (202, 1), (204, 2)]),
             ]:
-                cur.execute("INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)", (u64_to_i64(pf_id), x, z, 30.0, 0, 0, "hw2_exit", "[]", json.dumps(ee)))
+                cur.execute("INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)", (u64_to_i64(pf_id), x, z, 30.0, 0, 0, "hw2_exit", "[]", json.dumps(ee)))
                 cur.execute("INSERT INTO prefab_attrs VALUES (?,?,?,?,?)", (u64_to_i64(pf_id), int(PrefabKindFlags.FORK_OR_EXIT), 1, json.dumps(arms), "prefab2/fork_temp/ger/ger_hw2_exit_joint_mirrored_tmpl.ppd"))
                 cur.executemany("INSERT INTO prefab_nodes VALUES (?,?,?)", [(u64_to_i64(nu), u64_to_i64(pf_id), ni) for nu, ni in mems])
 

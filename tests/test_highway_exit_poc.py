@@ -487,7 +487,7 @@ class TestHighwayExitStateMachineAndVoice(unittest.TestCase):
             )
             ow = int(RoadAttrFlags.ONE_WAY)
             cur.executemany(
-                "INSERT INTO road_attrs VALUES (?,?,?,?,?,?)",
+                "INSERT INTO road_attrs (road_uid, right_class, left_class, right_lanes, left_lanes, flags) VALUES (?,?,?,?,?,?)",
                 [
                     (u64_to_i64(1200), int(RoadClass.MOTORWAY), int(RoadClass.MOTORWAY), 2, 2, 0),
                     (u64_to_i64(1201), int(RoadClass.LOCAL), int(RoadClass.LOCAL), 1, 1, 0),
@@ -556,7 +556,7 @@ class TestHighwayExitStateMachineAndVoice(unittest.TestCase):
             ]
             for pf_id, x, z, htl, tok, ee, kf, cid, arms, ppd, mems in pf_defs:
                 cur.execute(
-                    "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
                     (u64_to_i64(pf_id), x, z, 40.0, htl, 0, tok, "[]", json.dumps(ee)),
                 )
                 cur.execute(
@@ -570,7 +570,7 @@ class TestHighwayExitStateMachineAndVoice(unittest.TestCase):
             # Place 5 urban signalized intersections around PF_8003 (#94) within 200m
             for k in range(5):
                 cur.execute(
-                    "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
                     (u64_to_i64(9000 + k), 4000.0 + (k - 2) * 50.0, -125.0 + 60.0, 20.0, 1, 1, f"tl_{k}", "[]", "{}"),
                 )
 

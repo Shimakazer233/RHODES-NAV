@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import struct
 from typing import BinaryIO
@@ -90,6 +91,21 @@ class ArchiveAccessIssue:
     fallback_safe: bool = False
     fallback_used: bool = False
     topology_impact: str = "none"
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    """Result of reading a path from `LayeredScsFs` with explicit encryption/shadowing provenance."""
+
+    data: bytes | None
+    status: str  # ok | missing | encrypted_isolated | encrypted_shadowed | fallback_used
+    source_mod: str = ""
+    source_archive: str = ""
+    lower_priority_exists: bool = False
+    lower_priority_archive: str = ""
+    # Populated ONLY for read-only audit/taint enumeration when a higher-priority encrypted entry
+    # shadows a lower-priority readable file; callers MUST NEVER load this as active topology data.
+    shadowed_lower_bytes: bytes | None = None
 
 
 def derive_mod_name(archive_path: Path) -> str:
@@ -275,7 +291,7 @@ class _HashFsEntry:
 
 
 class ScsArchive:
-    """Unified read-only interface for HashFS v1, HashFS v2, and standard ZIP `.scs`/`.zip`."""
+    """Unified read-only interface for HashFS v1, HashFS v2, standard ZIP `.scs`/`.zip`, and unpacked mod directories."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -283,6 +299,7 @@ class ScsArchive:
         self._salt: int = 0
         self._fh: BinaryIO | None = None
         self._zip: zipfile.ZipFile | None = None
+        self._dir_root: Path | None = None
         self._entries: dict[int, _HashFsEntry] = {}
         self._zip_names: dict[str, str] = {}
         self._zip_encrypted_names: set[str] = set()
@@ -301,7 +318,29 @@ class ScsArchive:
             return normalize_scs_path(rel_path).lower() in self._zip_encrypted_names
         return False
 
+    def _resolve_dir_target(self, rel_path: str) -> Path | None:
+        """Resolve `rel_path` strictly inside `self._dir_root`, rejecting path traversal."""
+        if self._dir_root is None:
+            return None
+        norm = normalize_scs_path(rel_path)
+        if not norm:
+            return self._dir_root
+        parts = [p for p in norm.split("/") if p]
+        if any(p in (".", "..") for p in parts):
+            return None
+        try:
+            cand = (self._dir_root.joinpath(*parts)).resolve()
+            if not cand.is_relative_to(self._dir_root):
+                return None
+            return cand
+        except OSError:
+            return None
+
     def _open(self) -> None:
+        if self.path.is_dir():
+            self.kind = "dir"
+            self._dir_root = self.path.resolve()
+            return
         with self.path.open("rb") as probe:
             magic = probe.read(4)
         if magic[:2] == b"PK":
@@ -401,11 +440,19 @@ class ScsArchive:
         return cityhash64(norm.encode("utf-8"))
 
     def exists(self, rel_path: str) -> bool:
+        if self.kind == "dir":
+            target = self._resolve_dir_target(rel_path)
+            return target is not None and target.exists()
         if self.kind == "zip":
             return normalize_scs_path(rel_path).lower() in self._zip_names
         return self._hash_path(rel_path) in self._entries
 
     def read_bytes(self, rel_path: str) -> bytes | None:
+        if self.kind == "dir":
+            target = self._resolve_dir_target(rel_path)
+            if target is None or not target.is_file():
+                return None
+            return target.read_bytes()
         if self.kind == "zip":
             assert self._zip is not None
             key = normalize_scs_path(rel_path).lower()
@@ -451,6 +498,28 @@ class ScsArchive:
     def list_dir(self, rel_dir: str = "") -> tuple[list[str], list[str]]:
         """Return `(subdirs, files)` for `rel_dir`."""
         norm = normalize_scs_path(rel_dir)
+        if self.kind == "dir":
+            target = self._resolve_dir_target(norm)
+            if target is None or not target.is_dir():
+                return ([], [])
+            subdirs_d: list[str] = []
+            files_d: list[str] = []
+            try:
+                with os.scandir(target) as it:
+                    for entry in it:
+                        try:
+                            resolved = Path(entry.path).resolve()
+                            if self._dir_root is None or not resolved.is_relative_to(self._dir_root):
+                                continue
+                            if entry.is_dir():
+                                subdirs_d.append(entry.name)
+                            elif entry.is_file():
+                                files_d.append(entry.name)
+                        except OSError:
+                            continue
+            except OSError:
+                return ([], [])
+            return (sorted(subdirs_d), sorted(files_d))
         if self.kind == "zip":
             prefix = f"{norm.lower()}/" if norm else ""
             subdirs: set[str] = set()
@@ -517,7 +586,10 @@ class ScsArchive:
 class LayeredScsFs:
     """Read-only layered virtual filesystem honoring ETS2 base < DLC < mod override order."""
 
-    def __init__(self, archive_paths: list[Path]) -> None:
+    def __init__(self, archive_paths: list[Path], *, partial_policy: str = "strict") -> None:
+        if partial_policy not in ("strict", "partial_isolate"):
+            raise ValueError(f"Unsupported partial_policy: {partial_policy!r}")
+        self.partial_policy: str = partial_policy
         self.archives: list[ScsArchive] = []
         self.mounted_archives_meta: list[dict[str, object]] = []
         self.failed_archives: list[tuple[str, str]] = []
@@ -600,7 +672,24 @@ class LayeredScsFs:
                 return (lower_arc, lower_data)
         return (None, None)
 
-    def read_bytes(self, rel_path: str, *, topology_critical: bool = False) -> bytes | None:
+    def read_with_status(
+        self,
+        rel_path: str,
+        *,
+        topology_critical: bool = False,
+        allow_auxiliary_fallback: bool | None = None,
+    ) -> ReadResult:
+        """Read `rel_path` honoring ETS2 override priority and configured encryption isolation policy.
+
+        - In `strict` mode: encrypted `topology_critical=True` files raise `MapTopologyCompatibilityError`;
+          encrypted `topology_critical=False` files fall back to lower-priority readable copies when present.
+        - In `partial_isolate` mode: encrypted files NEVER silently fall back to lower-priority copies
+          (unless `allow_auxiliary_fallback=True` for non-topology files). Instead, `data=None` is returned
+          along with `status="encrypted_shadowed"` or `"encrypted_isolated"`, and `shadowed_lower_bytes`
+          is populated solely for read-only taint enumeration.
+        """
+        aux_fallback = (self.partial_policy == "strict") if allow_auxiliary_fallback is None else bool(allow_auxiliary_fallback)
+
         # Highest-priority (last mounted) wins
         for idx in range(len(self.archives) - 1, -1, -1):
             arc = self.archives[idx]
@@ -619,7 +708,44 @@ class LayeredScsFs:
                 lower_name = lower_arc.path.name if lower_arc is not None else ""
 
                 if topology_critical:
-                    # Topology-critical files (sectors, prefabs, road_looks, semaphore profiles, PPDs):
+                    if self.partial_policy == "partial_isolate":
+                        impact = "partial_isolated_shadowed" if has_lower else "partial_isolated_missing"
+                        self.issues.append(
+                            ArchiveAccessIssue(
+                                mod_name=mod_name,
+                                archive_name=arc.path.name,
+                                archive_path=str(arc.path),
+                                archive_kind=arc.kind,
+                                operation="read_bytes",
+                                inner_path=rel_path,
+                                error_type=type(exc).__name__,
+                                error_message=str(exc),
+                                is_encrypted=True,
+                                topology_critical=True,
+                                lower_priority_readable_exists=has_lower,
+                                lower_priority_archive=lower_name,
+                                fallback_safe=False,
+                                fallback_used=False,
+                                topology_impact=impact,
+                            )
+                        )
+                        logger.warning(
+                            "Partial-index mode isolated encrypted topology file [%s] in [%s] (lower_priority=%s); refusing lower-priority fallback.",
+                            rel_path,
+                            mod_name,
+                            lower_name or "none",
+                        )
+                        return ReadResult(
+                            data=None,
+                            status="encrypted_shadowed" if has_lower else "encrypted_isolated",
+                            source_mod=mod_name,
+                            source_archive=arc.path.name,
+                            lower_priority_exists=has_lower,
+                            lower_priority_archive=lower_name,
+                            shadowed_lower_bytes=lower_data if has_lower else None,
+                        )
+
+                    # Strict mode: Topology-critical files (sectors, prefabs, road_looks, semaphore profiles, PPDs):
                     # NEVER silently fall back to lower-priority vanilla/DLC files because the running
                     # game loads the encrypted mod's version, which would create a wrong topology index.
                     self.issues.append(
@@ -657,9 +783,8 @@ class LayeredScsFs:
                         reason=exc.reason,
                     ) from exc
 
-                # Auxiliary non-topology files (e.g. speed signs, traffic_rules, country speed_limits):
-                # Safe to isolate and fall back to a lower-priority readable copy when available.
-                if has_lower:
+                # Auxiliary non-topology files (e.g. speed signs, traffic_rules, country speed_limits)
+                if has_lower and aux_fallback:
                     self.issues.append(
                         ArchiveAccessIssue(
                             mod_name=mod_name,
@@ -685,8 +810,17 @@ class LayeredScsFs:
                         mod_name,
                         lower_name,
                     )
-                    return lower_data
+                    return ReadResult(
+                        data=lower_data,
+                        status="fallback_used",
+                        source_mod=mod_name,
+                        source_archive=arc.path.name,
+                        lower_priority_exists=True,
+                        lower_priority_archive=lower_name,
+                        shadowed_lower_bytes=None,
+                    )
 
+                impact_aux = "partial_isolated_shadowed" if has_lower else "auxiliary_missing"
                 self.issues.append(
                     ArchiveAccessIssue(
                         mod_name=mod_name,
@@ -699,23 +833,40 @@ class LayeredScsFs:
                         error_message=str(exc),
                         is_encrypted=True,
                         topology_critical=False,
-                        lower_priority_readable_exists=False,
-                        lower_priority_archive="",
-                        fallback_safe=True,
+                        lower_priority_readable_exists=has_lower,
+                        lower_priority_archive=lower_name,
+                        fallback_safe=not has_lower,
                         fallback_used=False,
-                        topology_impact="auxiliary_missing",
+                        topology_impact=impact_aux,
                     )
                 )
                 logger.warning(
-                    "Encrypted auxiliary file [%s] in [%s] isolated (no lower-priority copy; core topology unaffected).",
+                    "Encrypted auxiliary file [%s] in [%s] isolated (lower_priority=%s; fallback_used=False).",
                     rel_path,
                     mod_name,
+                    lower_name or "none",
                 )
-                return None
+                return ReadResult(
+                    data=None,
+                    status="encrypted_shadowed" if has_lower else "encrypted_isolated",
+                    source_mod=mod_name,
+                    source_archive=arc.path.name,
+                    lower_priority_exists=has_lower,
+                    lower_priority_archive=lower_name,
+                    shadowed_lower_bytes=lower_data if has_lower else None,
+                )
 
             if data is not None:
-                return data
-        return None
+                return ReadResult(
+                    data=data,
+                    status="ok",
+                    source_mod=mod_name,
+                    source_archive=arc.path.name,
+                )
+        return ReadResult(data=None, status="missing")
+
+    def read_bytes(self, rel_path: str, *, topology_critical: bool = False) -> bytes | None:
+        return self.read_with_status(rel_path, topology_critical=topology_critical).data
 
     def list_dir_merged(self, rel_dir: str, *, topology_critical: bool = False) -> tuple[list[str], list[str]]:
         subdirs: set[str] = set()

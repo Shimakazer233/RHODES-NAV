@@ -183,7 +183,7 @@ def _create_full_v22_fixture_db(
             (2004, int(RoadClass.MOTORWAY), int(RoadClass.MOTORWAY), 2, 2, 0),
         ]
         cur.executemany(
-            "INSERT INTO road_attrs VALUES (?,?,?,?,?,?)",
+            "INSERT INTO road_attrs (road_uid, right_class, left_class, right_lanes, left_lanes, flags) VALUES (?,?,?,?,?,?)",
             [(u64_to_i64(u), rc, lc, rl, ll, fl) for u, rc, lc, rl, ll, fl in road_attrs],
         )
         # Signalized prefab 3002 at z=-120 with map timing iv=[20,3,25,2] (for map-timing isolation test)
@@ -191,13 +191,13 @@ def _create_full_v22_fixture_db(
             [{"id": 1, "x": 0.0, "z": -120.0, "type": 0, "iv": [20.0, 3.0, 25.0, 2.0], "prof": "tr_sem_prof.de"}]
         )
         cur.execute(
-            "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
             (u64_to_i64(3002), 0.0, -120.0, 35.0, 1, 1, "city_cross", sems_json, "{}"),
         )
         # Highway fork prefab 3001 at z=-630 (no traffic light!)
         ee_json = json.dumps({"0->1": {"curve_len_m": 65.0, "semaphore_ids": []}, "0->2": {"curve_len_m": 60.0, "semaphore_ids": []}})
         cur.execute(
-            "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
             (u64_to_i64(3001), 0.0, -630.0, 45.0, 0, 0, "hw_fork_r", "[]", ee_json),
         )
         arms_json = json.dumps(

@@ -28,7 +28,14 @@ from .map_builder import (
     u64_to_i64,
 )
 from .models import DirectionHint, HighwayExitKind, HighwayExitSide, RouteNode
-from .scs_map_parser import PrefabKindFlags, RoadAttrFlags, RoadClass
+from .scs_map_parser import (
+    PREFAB_TOPO_UNTRUSTED_MASK,
+    PrefabKindFlags,
+    PrefabTrustFlags,
+    RoadAttrFlags,
+    RoadClass,
+    RoadTrustFlags,
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,15 @@ class MapIntersection:
     name: str = ""
     semaphores: tuple[dict[str, Any], ...] = ()
     entry_exit: dict[str, dict[str, Any]] | None = None
+    trust_flags: int = 0
+
+    @property
+    def is_topology_trusted(self) -> bool:
+        return (int(self.trust_flags) & PREFAB_TOPO_UNTRUSTED_MASK) == 0
+
+    @property
+    def is_timing_trusted(self) -> bool:
+        return (int(self.trust_flags) & int(PrefabTrustFlags.TIMING_UNTRUSTED)) == 0
 
 
 @dataclass(frozen=True)
@@ -252,17 +268,39 @@ class MapIndex:
         self._upstream_ctx_cache: dict[int, tuple[int, float, int]] = {}
         self._has_v21_tables: bool = False
         self._has_speed_signs: bool = bool(self._mem_speed_signs)
+        self._has_v23_trust: bool = False
+        self._untrusted_sectors: dict[tuple[int, int], str] = {}
+        self._integrity_summary: dict[str, Any] = {}
+        if self.meta.get("integrity_summary_json"):
+            try:
+                parsed_sum = json.loads(self.meta["integrity_summary_json"])
+                if isinstance(parsed_sum, dict):
+                    self._integrity_summary = parsed_sum
+            except Exception:
+                self._integrity_summary = {}
         if self._conn is not None:
             try:
                 tbls = {
                     r[0]
                     for r in self._conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' "
-                        "AND name IN ('road_attrs','prefab_attrs','speed_signs','country_speed_limits')"
+                        "AND name IN ('road_attrs','prefab_attrs','speed_signs','country_speed_limits','untrusted_sectors','tainted_resources')"
                     ).fetchall()
                 }
                 self._has_v21_tables = ("road_attrs" in tbls) and ("prefab_attrs" in tbls)
                 self._has_speed_signs = "speed_signs" in tbls
+                pf_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(prefabs)").fetchall()}
+                ra_cols = (
+                    {r[1] for r in self._conn.execute("PRAGMA table_info(road_attrs)").fetchall()}
+                    if "road_attrs" in tbls
+                    else set()
+                )
+                self._has_v23_trust = ("trust_flags" in pf_cols) and ("trust_flags" in ra_cols)
+                if "untrusted_sectors" in tbls:
+                    for srow in self._conn.execute(
+                        "SELECT sec_x, sec_z, reason FROM untrusted_sectors"
+                    ).fetchall():
+                        self._untrusted_sectors[(int(srow[0]), int(srow[1]))] = str(srow[2])
                 if "country_speed_limits" in tbls:
                     for crow in self._conn.execute(
                         "SELECT country_id, slug, imperial_units, truck_local_limit, "
@@ -281,6 +319,7 @@ class MapIndex:
             except Exception:
                 self._has_v21_tables = False
                 self._has_speed_signs = False
+                self._has_v23_trust = False
 
         # Per-consumer route continuity tracking (for parallel roads / ramps / overpasses / switchbacks)
         # Maps track_key -> (last_route_hash, last_abs_route_idx)
@@ -297,6 +336,37 @@ class MapIndex:
     @property
     def has_speed_signs(self) -> bool:
         return bool(self._has_speed_signs)
+
+    @property
+    def index_mode(self) -> str:
+        return self.meta.get("index_mode", "complete")
+
+    @property
+    def is_partial_index(self) -> bool:
+        return self.index_mode != "complete"
+
+    @property
+    def speed_sign_integrity(self) -> str:
+        return self.meta.get("speed_sign_integrity", "complete")
+
+    @property
+    def unknown_override_risk(self) -> str:
+        return self.meta.get("unknown_override_risk", "none")
+
+    @property
+    def untrusted_sectors(self) -> dict[tuple[int, int], str]:
+        return dict(self._untrusted_sectors)
+
+    @property
+    def integrity_summary(self) -> dict[str, Any]:
+        return dict(self._integrity_summary)
+
+    def is_world_point_in_untrusted_sector(self, world_x: float, world_z: float) -> bool:
+        if not self._untrusted_sectors:
+            return False
+        sx = math.floor(world_x / 4000.0)
+        sz = math.floor(world_z / 4000.0)
+        return (sx, sz) in self._untrusted_sectors
 
     @property
     def backend_kind(self) -> str:
@@ -360,9 +430,9 @@ class MapIndex:
         game_v = meta.get("game_version", "")
         fp = meta.get("map_fingerprint", "")
 
-        if schema_v not in (INDEX_SCHEMA_VERSION, "2.1"):
+        if schema_v not in (INDEX_SCHEMA_VERSION, "2.2", "2.1"):
             return cls(meta=meta, load_error=f"schema_mismatch:{schema_v}!={INDEX_SCHEMA_VERSION}")
-        if parser_v not in (PARSER_VERSION, "ets2_v907_ppd25_v4"):
+        if parser_v not in (PARSER_VERSION, "ets2_v907_ppd25_v5", "ets2_v907_ppd25_v4"):
             return cls(meta=meta, load_error=f"parser_mismatch:{parser_v}!={PARSER_VERSION}")
         if expected_version and game_v and game_v != expected_version:
             return cls(meta=meta, load_error=f"game_version_mismatch:{game_v}!={expected_version}")
@@ -689,32 +759,47 @@ class MapIndex:
         if uid in self._prefab_by_node_cache:
             return self._prefab_by_node_cache[uid]
         with self._db_lock:
-            row = self._conn.execute(
-                """
-                SELECT p.uid, p.x, p.z, p.radius_m, p.has_traffic_light, p.model_token,
-                       p.semaphores_json, p.entry_exit_json, pn.node_idx
-                FROM prefab_nodes pn
-                JOIN prefabs p ON p.uid = pn.prefab_uid
-                WHERE pn.node_uid = ?
-                """,
-                (u64_to_i64(uid),),
-            ).fetchone()
+            if self._has_v23_trust:
+                row = self._conn.execute(
+                    """
+                    SELECT p.uid, p.x, p.z, p.radius_m, p.has_traffic_light, p.model_token,
+                           p.semaphores_json, p.entry_exit_json, pn.node_idx, p.trust_flags
+                    FROM prefab_nodes pn
+                    JOIN prefabs p ON p.uid = pn.prefab_uid
+                    WHERE pn.node_uid = ?
+                    """,
+                    (u64_to_i64(uid),),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT p.uid, p.x, p.z, p.radius_m, p.has_traffic_light, p.model_token,
+                           p.semaphores_json, p.entry_exit_json, pn.node_idx, 0
+                    FROM prefab_nodes pn
+                    JOIN prefabs p ON p.uid = pn.prefab_uid
+                    WHERE pn.node_uid = ?
+                    """,
+                    (u64_to_i64(uid),),
+                ).fetchone()
         if row is None:
             res = None
         else:
             pf_uid = i64_to_u64(int(row[0]))
             sems = tuple(json.loads(row[6])) if row[6] else ()
             ee = json.loads(row[7]) if row[7] else {}
+            trust_flags = int(row[9])
+            # Strictly require `has_traffic_light == 1` (NEVER `bool(-1)` -> True for UNKNOWN!)
             ix = MapIntersection(
                 intersection_id=f"PF_{pf_uid}",
                 node_uids=(),
                 world_x=float(row[1]),
                 world_z=float(row[2]),
                 radius_m=float(row[3]),
-                has_traffic_light=bool(row[4]),
+                has_traffic_light=(int(row[4]) == 1 and (trust_flags & PREFAB_TOPO_UNTRUSTED_MASK) == 0),
                 name=str(row[5]),
                 semaphores=sems,
                 entry_exit=ee,
+                trust_flags=trust_flags,
             )
             res = (ix, int(row[8]))
         if len(self._prefab_by_node_cache) > 8000:
@@ -763,15 +848,27 @@ class MapIndex:
         if self._conn is not None:
             pad = max(radius_m, 65.0)
             with self._db_lock:
-                rows = self._conn.execute(
-                    """
-                    SELECT semaphores_json FROM prefabs
-                    WHERE has_traffic_light = 1
-                      AND x BETWEEN ? AND ?
-                      AND z BETWEEN ? AND ?
-                    """,
-                    (world_x - pad, world_x + pad, world_z - pad, world_z + pad),
-                ).fetchall()
+                if self._has_v23_trust:
+                    rows = self._conn.execute(
+                        """
+                        SELECT semaphores_json FROM prefabs
+                        WHERE has_traffic_light = 1
+                          AND trust_flags = 0
+                          AND x BETWEEN ? AND ?
+                          AND z BETWEEN ? AND ?
+                        """,
+                        (world_x - pad, world_x + pad, world_z - pad, world_z + pad),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT semaphores_json FROM prefabs
+                        WHERE has_traffic_light = 1
+                          AND x BETWEEN ? AND ?
+                          AND z BETWEEN ? AND ?
+                        """,
+                        (world_x - pad, world_x + pad, world_z - pad, world_z + pad),
+                    ).fetchall()
             for (sjson,) in rows:
                 if not sjson:
                     continue
@@ -1401,18 +1498,31 @@ class MapIndex:
             return self._road_dir_cache[key]
         ia, ib = u64_to_i64(uid_from), u64_to_i64(uid_to)
         with self._db_lock:
-            row = self._conn.execute(
-                """
-                SELECT r.start_uid, r.length_m, a.right_class, a.left_class,
-                       a.right_lanes, a.left_lanes, a.flags
-                FROM roads r
-                JOIN road_attrs a ON a.road_uid = r.uid
-                WHERE (r.start_uid = ? AND r.end_uid = ?) OR (r.start_uid = ? AND r.end_uid = ?)
-                LIMIT 1
-                """,
-                (ia, ib, ib, ia),
-            ).fetchone()
-        if row is None:
+            if self._has_v23_trust:
+                row = self._conn.execute(
+                    """
+                    SELECT r.start_uid, r.length_m, a.right_class, a.left_class,
+                           a.right_lanes, a.left_lanes, a.flags, a.trust_flags
+                    FROM roads r
+                    JOIN road_attrs a ON a.road_uid = r.uid
+                    WHERE (r.start_uid = ? AND r.end_uid = ?) OR (r.start_uid = ? AND r.end_uid = ?)
+                    LIMIT 1
+                    """,
+                    (ia, ib, ib, ia),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT r.start_uid, r.length_m, a.right_class, a.left_class,
+                           a.right_lanes, a.left_lanes, a.flags, 0
+                    FROM roads r
+                    JOIN road_attrs a ON a.road_uid = r.uid
+                    WHERE (r.start_uid = ? AND r.end_uid = ?) OR (r.start_uid = ? AND r.end_uid = ?)
+                    LIMIT 1
+                    """,
+                    (ia, ib, ib, ia),
+                ).fetchone()
+        if row is None or int(row[7]) != 0:
             res = None
         else:
             forward = int(row[0]) == ia
@@ -1436,16 +1546,28 @@ class MapIndex:
             return None
         iu = u64_to_i64(node_uid)
         with self._db_lock:
-            rows = self._conn.execute(
-                """
-                SELECT r.start_uid, r.end_uid, r.length_m, a.right_class, a.left_class,
-                       a.right_lanes, a.left_lanes, a.flags
-                FROM roads r
-                JOIN road_attrs a ON a.road_uid = r.uid
-                WHERE r.start_uid = ? OR r.end_uid = ?
-                """,
-                (iu, iu),
-            ).fetchall()
+            if self._has_v23_trust:
+                rows = self._conn.execute(
+                    """
+                    SELECT r.start_uid, r.end_uid, r.length_m, a.right_class, a.left_class,
+                           a.right_lanes, a.left_lanes, a.flags
+                    FROM roads r
+                    JOIN road_attrs a ON a.road_uid = r.uid
+                    WHERE (r.start_uid = ? OR r.end_uid = ?) AND a.trust_flags = 0
+                    """,
+                    (iu, iu),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT r.start_uid, r.end_uid, r.length_m, a.right_class, a.left_class,
+                           a.right_lanes, a.left_lanes, a.flags
+                    FROM roads r
+                    JOIN road_attrs a ON a.road_uid = r.uid
+                    WHERE r.start_uid = ? OR r.end_uid = ?
+                    """,
+                    (iu, iu),
+                ).fetchall()
         if not rows:
             return None
         best: tuple[int, int, int, float, int, int] | None = None
@@ -1493,7 +1615,7 @@ class MapIndex:
             return self._prefab_members_cache[prefab_uid_u64]
         with self._db_lock:
             rows = self._conn.execute(
-                "SELECT node_idx, node_uid FROM prefab_nodes WHERE prefab_uid = ?",
+                "SELECT node_idx, node_uid FROM prefab_nodes WHERE prefab_uid = ? AND node_idx >= 0",
                 (u64_to_i64(prefab_uid_u64),),
             ).fetchall()
         res = {int(r[0]): i64_to_u64(int(r[1])) for r in rows}
@@ -1608,16 +1730,28 @@ class MapIndex:
         for _ in range(max_hops):
             iu = u64_to_i64(cur_u)
             with self._db_lock:
-                rows = self._conn.execute(
-                    """
-                    SELECT r.start_uid, r.end_uid, r.length_m,
-                           a.right_class, a.left_class, a.right_lanes, a.left_lanes, a.flags
-                    FROM roads r
-                    JOIN road_attrs a ON a.road_uid = r.uid
-                    WHERE r.start_uid = ? OR r.end_uid = ?
-                    """,
-                    (iu, iu),
-                ).fetchall()
+                if self._has_v23_trust:
+                    rows = self._conn.execute(
+                        """
+                        SELECT r.start_uid, r.end_uid, r.length_m,
+                               a.right_class, a.left_class, a.right_lanes, a.left_lanes, a.flags
+                        FROM roads r
+                        JOIN road_attrs a ON a.road_uid = r.uid
+                        WHERE (r.start_uid = ? OR r.end_uid = ?) AND a.trust_flags = 0
+                        """,
+                        (iu, iu),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT r.start_uid, r.end_uid, r.length_m,
+                               a.right_class, a.left_class, a.right_lanes, a.left_lanes, a.flags
+                        FROM roads r
+                        JOIN road_attrs a ON a.road_uid = r.uid
+                        WHERE r.start_uid = ? OR r.end_uid = ?
+                        """,
+                        (iu, iu),
+                    ).fetchall()
             chosen_in: tuple[int, int, int, bool, float] | None = None
             for su, eu, ln, rc, lc, rl, ll, fl in rows:
                 us, ue = i64_to_u64(int(su)), i64_to_u64(int(eu))
@@ -1729,7 +1863,9 @@ class MapIndex:
         - Conservative silence when modular fork geometry conflicts on left/right side.
         - Reliable input-lane reachability count (`recommended_lane_count`, never inferred solely from out_lanes).
         """
-        if prefab_ix.has_traffic_light:
+        if prefab_ix.has_traffic_light or not prefab_ix.is_topology_trusted:
+            return None
+        if entry_node_idx < 0 or exit_node_idx < 0:
             return None
         try:
             pf_u64 = int(prefab_ix.intersection_id.split("_", 1)[1])

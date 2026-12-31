@@ -51,6 +51,36 @@ class PrefabKindFlags(IntFlag):
     CROSS_OR_JUNCTION = 1 << 4
 
 
+class PrefabTrustFlags(IntFlag):
+    """Explicit Schema v2.3 trust bitmask for prefab topology and static timing integrity."""
+
+    TRUSTED = 0
+    MISSING_PREFAB_DEF = 1 << 0               # 1: model_token absent from readable prefab*.sii
+    MISSING_PPD = 1 << 1                      # 2: .ppd file unreadable / missing / parse failed
+    SHADOWED_BY_ENCRYPTED_DEF = 1 << 2        # 4: prefab def or .ppd shadowed by higher-priority encrypted file
+    PPD_NODE_COUNT_OR_GEOM_MISMATCH = 1 << 3  # 8: len(ppd.nodes)!=len(node_uids) or control-point back-projection > threshold
+    MISSING_MEMBER_NODE = 1 << 4              # 16: >=1 prefab member node missing (e.g. across missing/encrypted sector)
+    TIMING_UNTRUSTED = 1 << 5                 # 32: semaphore_profile missing or shadowed (geometry & binding remain valid!)
+
+
+# Bits 0..4 (0x1F) invalidate prefab topology/geometry/lamp-binding; bit 5 (32) affects static timing ONLY.
+PREFAB_TOPO_UNTRUSTED_MASK = int(
+    PrefabTrustFlags.MISSING_PREFAB_DEF
+    | PrefabTrustFlags.MISSING_PPD
+    | PrefabTrustFlags.SHADOWED_BY_ENCRYPTED_DEF
+    | PrefabTrustFlags.PPD_NODE_COUNT_OR_GEOM_MISMATCH
+    | PrefabTrustFlags.MISSING_MEMBER_NODE
+)
+
+
+class RoadTrustFlags(IntFlag):
+    """Explicit Schema v2.3 trust bitmask for road_attrs integrity."""
+
+    TRUSTED = 0
+    MISSING_ROAD_LOOK = 1 << 0   # 1: road_look token absent from readable road_look*.sii
+    SHADOWED_ROAD_LOOK = 1 << 1  # 2: road_look token shadowed by higher-priority encrypted road_look*.sii
+
+
 def decode_token64(val: int) -> str:
     """Decode an SCS 64-bit base-38 token into its lowercase ASCII name."""
     if val == 0:
@@ -1201,6 +1231,100 @@ def resolve_truck_speed_rule(
         return (lim_kmh, raw_val, is_imp, "speed_sign")
 
     return None
+
+
+_SECTOR_NAME_RE = re.compile(r"^sec([+-]\d+)([+-]\d+)\.base$", re.IGNORECASE)
+_SII_INCLUDE_RE = re.compile(r'^\s*@include\s+"([^"]+)"', re.IGNORECASE)
+
+
+def parse_sector_coords(fname: str) -> tuple[int, int] | None:
+    """Parse `(sec_x, sec_z)` integer coordinates from an ETS2 sector filename like `sec+0009+0014.base`."""
+    m = _SECTOR_NAME_RE.match(fname.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def extract_sii_includes(text: str, *, base_dir: str = "") -> list[str]:
+    """Extract normalized VFS paths referenced by `@include "..."` directives in an SII/SUI file.
+
+    Ignores commented-out lines starting with `#` or `//`.
+    """
+    includes: list[str] = []
+    norm_base = base_dir.replace("\\", "/").strip("/")
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+            continue
+        m = _SII_INCLUDE_RE.match(stripped)
+        if not m:
+            continue
+        inc = m.group(1).strip().replace("\\", "/")
+        if not inc:
+            continue
+        if inc.startswith("/"):
+            resolved = inc.lstrip("/")
+        elif norm_base:
+            resolved = f"{norm_base}/{inc}".lstrip("/")
+        else:
+            resolved = inc
+        # Normalize any redundant slashes or './'
+        parts: list[str] = []
+        for seg in resolved.split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                if parts:
+                    parts.pop()
+                continue
+            parts.append(seg)
+        if parts:
+            path_norm = "/".join(parts)
+            if path_norm not in includes:
+                includes.append(path_norm)
+    return includes
+
+
+def verify_prefab_control_nodes_geometry(
+    pf: ParsedPrefab,
+    ppd: ParsedPpd,
+    node_coords: dict[int, tuple[float, float, float, float, int]],
+    *,
+    max_err_m: float = 5.0,
+) -> tuple[bool, float, str]:
+    """Verify PPD control-node count and world back-projection congruence against `.base` member nodes.
+
+    Returns `(is_ok, max_observed_err_m, status_code)`:
+    - `status_code == "missing_member_node"` if any member node UID is absent from `node_coords`.
+    - `status_code == "node_count_mismatch"` if `len(ppd.nodes) != len(pf.node_uids)` or `origin_index` out of range.
+    - `status_code == "geom_mismatch"` if any control node deviates by `> max_err_m`.
+    - `status_code == "ok"` otherwise.
+    """
+    n_pf = len(pf.node_uids)
+    if n_pf == 0:
+        return (False, float("inf"), "missing_member_node")
+    if any(u not in node_coords for u in pf.node_uids):
+        return (False, float("inf"), "missing_member_node")
+    n_ppd = len(ppd.nodes)
+    if n_ppd != n_pf or pf.origin_index < 0 or pf.origin_index >= n_ppd:
+        return (False, float("inf"), "node_count_mismatch")
+
+    ox, oz, oqw, oqy, _ = node_coords[pf.node_uids[0]]
+    onode = ppd.nodes[pf.origin_index]
+    max_d = 0.0
+    for bi in range(1, n_pf):
+        p_idx = (bi + pf.origin_index) % n_ppd
+        pnode = ppd.nodes[p_idx]
+        wx, wz, _ = transform_ppd_point_to_world(
+            pnode.pos[0], pnode.pos[2], ox, oz, oqw, oqy, onode
+        )
+        nx, nz, _, _, _ = node_coords[pf.node_uids[bi]]
+        d = math.hypot(wx - nx, wz - nz)
+        if d > max_d:
+            max_d = d
+    if max_d > max_err_m:
+        return (False, round(max_d, 4), "geom_mismatch")
+    return (True, round(max_d, 4), "ok")
 
 
 def transform_ppd_point_to_world(

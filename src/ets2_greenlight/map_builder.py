@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import fnmatch
 import hashlib
 import json
 import logging
@@ -23,10 +24,11 @@ import traceback
 from typing import Any, Callable
 
 from .config import PROJECT_ROOT
-from .diagnostics import write_map_build_failure_report
+from .diagnostics import sanitize_path, write_map_build_failure_report
 from .geometry import semaphore_direction_xz
 from .scs_archive import LayeredScsFs, MapTopologyCompatibilityError, ScsArchive
 from .scs_map_parser import (
+    PREFAB_TOPO_UNTRUSTED_MASK,
     TRAFFIC_LIGHT_SEMAPHORE_TYPES,
     ParsedCountrySpeedInfo,
     ParsedPpd,
@@ -34,9 +36,12 @@ from .scs_map_parser import (
     ParsedSign,
     ParsedSignModel,
     ParsedTrafficRule,
+    PrefabTrustFlags,
     RoadAttrFlags,
     RoadClass,
+    RoadTrustFlags,
     classify_prefab_kind_flags,
+    extract_sii_includes,
     is_sane_traffic_light_intervals,
     parse_country_id_from_sui,
     parse_country_sui_info,
@@ -45,6 +50,7 @@ from .scs_map_parser import (
     parse_prefab_def_sii,
     parse_road_looks_sii,
     parse_sector_base,
+    parse_sector_coords,
     parse_semaphore_profiles_sii,
     parse_sign_models_sii,
     parse_traffic_rules_sii,
@@ -52,13 +58,14 @@ from .scs_map_parser import (
     resolve_semaphore_profile_timing,
     resolve_truck_speed_rule,
     transform_ppd_point_to_world,
+    verify_prefab_control_nodes_geometry,
 )
 
 
 logger = logging.getLogger(__name__)
 
-INDEX_SCHEMA_VERSION = "2.2"
-PARSER_VERSION = "ets2_v907_ppd25_v5"
+INDEX_SCHEMA_VERSION = "2.3"
+PARSER_VERSION = "ets2_v907_ppd25_v6"
 _DLC_PROBE_CACHE_VERSION = 1
 
 # Fallback prefixes used ONLY when an archive cannot be opened/probed cleanly
@@ -119,6 +126,12 @@ class MapBuildStatus:
     map_fingerprint: str = ""
     failure_report_path: str = ""
     warnings: list[str] = field(default_factory=list)
+    index_mode: str = "complete"  # complete | partial_isolated
+    untrusted_sector_count: int = 0
+    untrusted_prefab_count: int = 0
+    untrusted_road_count: int = 0
+    unknown_override_risk: str = "none"  # none | same_file_shadowed | cross_file_possible
+    speed_sign_integrity: str = "complete"  # complete | partial | untrusted
 
     @property
     def progress_pct(self) -> float:
@@ -176,19 +189,35 @@ def _find_ets2_docs_dir(configured: str = "") -> Path | None:
     return None
 
 
-def _parse_game_log_metadata(log_path: Path) -> tuple[str, str, list[str], list[str]]:
-    """Extract (game_version, active_profile, local_mod_names, workshop_mod_ids) from game.log.txt."""
+_WORKSHOP_MOD_LINE_RE = re.compile(r"\[mods\] Active workshop mod ID (\d+)")
+_LOCAL_MOD_LINE_RE = re.compile(
+    r"\[mods\] Active local mod\s+(.+?)(?:\s+\((?:name|version|author):.*|\s*$)"
+)
+_PKG_VER_BLOCK_RE = re.compile(
+    r"package_version_info\s*:\s*[^\s{]+\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_PKG_NAME_RE = re.compile(r'package_name\s*:\s*"([^"]+)"', re.IGNORECASE)
+_COMPAT_VER_RE = re.compile(r'compatible_versions\[\]\s*:\s*"([^"]+)"', re.IGNORECASE)
+
+
+def _parse_game_log_active_mods(log_path: Path) -> tuple[str, str, list[tuple[str, str]]]:
+    """Extract `(game_version, active_profile, ordered_active_mods)` preserving exact load order.
+
+    Each entry in `ordered_active_mods` is `("local", mod_name)` or `("workshop", workshop_id)`
+    ordered from lowest priority (mounted first) to highest priority (mounted last).
+    """
     game_version = ""
     active_profile = ""
-    local_mods: list[str] = []
-    workshop_ids: list[str] = []
+    ordered_mods: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     if not log_path.exists():
-        return (game_version, active_profile, local_mods, workshop_ids)
+        return (game_version, active_profile, ordered_mods)
 
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return (game_version, active_profile, local_mods, workshop_ids)
+        return (game_version, active_profile, ordered_mods)
 
     m_ver = re.search(r"Euro Truck Simulator 2 init ver\.([0-9A-Za-z._-]+)", text)
     if not m_ver:
@@ -199,17 +228,155 @@ def _parse_game_log_metadata(log_path: Path) -> tuple[str, str, list[str], list[
     for m_prof in re.finditer(r"Set profile finished:\s*'([^']+)'", text):
         active_profile = m_prof.group(1).strip()
 
-    for m_wm in re.finditer(r"\[mods\] Active workshop mod ID (\d+)", text):
-        wid = m_wm.group(1)
-        if wid not in workshop_ids:
-            workshop_ids.append(wid)
+    for line in text.splitlines():
+        if "[mods] Active " not in line:
+            continue
+        m_wm = _WORKSHOP_MOD_LINE_RE.search(line)
+        if m_wm:
+            key = ("workshop", m_wm.group(1).strip())
+            if key not in seen:
+                seen.add(key)
+                ordered_mods.append(key)
+            continue
+        m_lm = _LOCAL_MOD_LINE_RE.search(line)
+        if m_lm:
+            lname = m_lm.group(1).strip()
+            if lname:
+                key = ("local", lname)
+                if key not in seen:
+                    seen.add(key)
+                    ordered_mods.append(key)
 
-    for m_lm in re.finditer(r"\[mods\] Active local mod ([^\s(]+)", text):
-        lname = m_lm.group(1).strip()
-        if lname not in local_mods:
-            local_mods.append(lname)
+    return (game_version, active_profile, ordered_mods)
 
+
+def _parse_game_log_metadata(log_path: Path) -> tuple[str, str, list[str], list[str]]:
+    """Extract (game_version, active_profile, local_mod_names, workshop_mod_ids) from game.log.txt."""
+    game_version, active_profile, ordered_mods = _parse_game_log_active_mods(log_path)
+    local_mods = [val for kind, val in ordered_mods if kind == "local"]
+    workshop_ids = [val for kind, val in ordered_mods if kind == "workshop"]
     return (game_version, active_profile, local_mods, workshop_ids)
+
+
+def _version_matches_pattern(game_version: str, pattern: str) -> bool:
+    gv = (game_version or "").strip().lower()
+    pat = (pattern or "").strip().lower()
+    if not gv or not pat:
+        return False
+    if fnmatch.fnmatchcase(gv, pat):
+        return True
+    # Handle patterns like "1.62.*" against "1.62" or "1.62.4.2s"
+    if pat.endswith(".*"):
+        prefix = pat[:-2]
+        if gv == prefix or gv.startswith(prefix + "."):
+            return True
+    return False
+
+
+def _resolve_workshop_mod_packages(wdir: Path, game_version: str = "") -> list[Path]:
+    """Resolve active package archive(s) or unpacked package dir(s) for a Steam Workshop mod.
+
+    Honors `versions.sii` (`package_version_info`) when present, supporting `.zip`, `.scs`,
+    and unpacked package directories (such as `universal/`, `si/`, `latest/`).
+    """
+    if not wdir.is_dir():
+        return []
+
+    versions_sii = wdir / "versions.sii"
+    if versions_sii.is_file():
+        try:
+            text = versions_sii.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        version_matched: list[str] = []
+        universal_pkgs: list[str] = []
+        for m in _PKG_VER_BLOCK_RE.finditer(text):
+            body = m.group(1)
+            nm = _PKG_NAME_RE.search(body)
+            if not nm:
+                continue
+            pkg_name = nm.group(1).strip()
+            if not pkg_name:
+                continue
+            compat = [c.strip() for c in _COMPAT_VER_RE.findall(body) if c.strip()]
+            if not compat:
+                if pkg_name not in universal_pkgs:
+                    universal_pkgs.append(pkg_name)
+            elif any(_version_matches_pattern(game_version, pat) for pat in compat):
+                if pkg_name not in version_matched:
+                    version_matched.append(pkg_name)
+
+        chosen_names = version_matched or universal_pkgs
+        resolved: list[Path] = []
+        for pkg_name in chosen_names:
+            for cand in (
+                wdir / f"{pkg_name}.zip",
+                wdir / f"{pkg_name}.scs",
+                wdir / pkg_name,
+            ):
+                if cand.exists():
+                    if cand not in resolved:
+                        resolved.append(cand)
+                    break
+        if resolved:
+            return resolved
+
+    # Fallback without versions.sii (or if versions.sii referenced nothing present on disk)
+    archives = sorted(wdir.glob("*.zip")) + sorted(wdir.glob("*.scs"))
+    if archives:
+        return archives
+
+    univ = wdir / "universal"
+    if univ.is_dir():
+        return [univ]
+
+    if any((wdir / sub).is_dir() for sub in ("def", "map", "prefab")):
+        return [wdir]
+
+    sub_mods: list[Path] = []
+    for child in sorted(wdir.iterdir()):
+        if child.is_dir() and any((child / sub).is_dir() for sub in ("def", "map", "prefab")):
+            sub_mods.append(child)
+    return sub_mods
+
+
+def _fingerprint_archive_entry(p: Path) -> list[Any]:
+    """Compute a fast, deterministic fingerprint tuple for a file archive or unpacked mod directory."""
+    if p.is_dir():
+        digest = hashlib.sha256()
+        count = 0
+        # Walk top-level metadata and map/def/prefab trees deterministically
+        for top_name in ("versions.sii", "manifest.sii"):
+            tf = p / top_name
+            if tf.is_file():
+                try:
+                    st = tf.stat()
+                    digest.update(f"{top_name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+                    count += 1
+                except OSError:
+                    pass
+        for sub_name in ("def", "map", "prefab"):
+            sub_dir = p / sub_name
+            if not sub_dir.is_dir():
+                continue
+            for root_str, dirnames, filenames in os.walk(sub_dir):
+                dirnames.sort()
+                filenames.sort()
+                for fn in filenames:
+                    fp = Path(root_str) / fn
+                    try:
+                        rel = fp.relative_to(p).as_posix().lower()
+                        st = fp.stat()
+                        digest.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+                        count += 1
+                    except OSError:
+                        pass
+        return [p.name, "dir", count, digest.hexdigest()[:16]]
+    try:
+        st = p.stat()
+        return [p.name, st.st_size, int(st.st_mtime)]
+    except OSError:
+        return [p.name, -1, -1]
 
 
 def probe_dlc_has_map_content(archive_path: Path, *, map_module: str = "europe") -> bool:
@@ -320,11 +487,11 @@ def detect_ets2_environment(
 
     if env.docs_dir is not None:
         log_path = env.docs_dir / "game.log.txt"
-        ver, prof, local_mods, workshop_ids = _parse_game_log_metadata(log_path)
+        ver, prof, ordered_mods = _parse_game_log_active_mods(log_path)
         env.game_version = ver
         env.active_profile = prof
     else:
-        local_mods, workshop_ids = [], []
+        ordered_mods = []
 
     archives: list[Path] = []
     if env.game_dir is not None:
@@ -342,39 +509,48 @@ def detect_ets2_environment(
             )
         )
 
-    # Resolve active mods (highest priority, applied in load order)
-    if env.docs_dir is not None:
-        mod_dir = env.docs_dir / "mod"
-        for lname in local_mods:
-            for ext in (".scs", ".zip"):
-                mp = mod_dir / f"{lname}{ext}"
-                if mp.exists():
-                    archives.append(mp)
-                    env.active_mods.append(f"local:{mp.name}")
+    # Resolve active mods (highest priority, applied in exact game.log interleaved load order)
+    mod_dir = (env.docs_dir / "mod") if env.docs_dir is not None else None
+    ws_root = (
+        (env.game_dir.parent.parent / "workshop" / "content" / "227300")
+        if env.game_dir is not None
+        else None
+    )
+    for m_kind, m_val in ordered_mods:
+        if m_kind == "local" and mod_dir is not None:
+            mounted_local: Path | None = None
+            for cand in (
+                mod_dir / f"{m_val}.scs",
+                mod_dir / f"{m_val}.zip",
+                mod_dir / m_val,
+            ):
+                if cand.exists():
+                    mounted_local = cand
                     break
-
-    if env.game_dir is not None and workshop_ids:
-        # Steam workshop dir: <steamapps>/workshop/content/227300/<id>/
-        steamapps = env.game_dir.parent.parent
-        ws_root = steamapps / "workshop" / "content" / "227300"
-        for wid in workshop_ids:
-            wdir = ws_root / wid
+            if mounted_local is not None:
+                archives.append(mounted_local)
+                env.active_mods.append(f"local:{mounted_local.name}")
+            else:
+                env.notes.append(f"missing_local_mod:{m_val}")
+        elif m_kind == "workshop" and ws_root is not None:
+            wdir = ws_root / m_val
             if not wdir.exists():
+                env.notes.append(f"missing_workshop_mod:{m_val}")
                 continue
-            for cand in sorted(wdir.glob("*.zip")) + sorted(wdir.glob("*.scs")):
+            pkgs = _resolve_workshop_mod_packages(wdir, env.game_version)
+            if not pkgs:
+                env.notes.append(f"empty_workshop_mod:{m_val}")
+                continue
+            for cand in pkgs:
                 archives.append(cand)
-                env.active_mods.append(f"workshop:{wid}/{cand.name}")
+                env.active_mods.append(f"workshop:{m_val}/{cand.name}")
 
     env.archives = archives
 
-    # Compute deterministic fingerprint of game version + ordered archives (name, size, mtime)
+    # Compute deterministic fingerprint of game version + ordered archives (including dir mods)
     fp_items: list[Any] = [env.game_version, env.active_profile, INDEX_SCHEMA_VERSION, PARSER_VERSION]
     for p in archives:
-        try:
-            st = p.stat()
-            fp_items.append([p.name, st.st_size, int(st.st_mtime)])
-        except OSError:
-            fp_items.append([p.name, -1, -1])
+        fp_items.append(_fingerprint_archive_entry(p))
     env.map_fingerprint = hashlib.sha256(json.dumps(fp_items).encode("utf-8")).hexdigest()[:20]
     return env
 
@@ -419,7 +595,8 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             show_semaphores INTEGER NOT NULL,
             model_token TEXT NOT NULL,
             semaphores_json TEXT NOT NULL,
-            entry_exit_json TEXT NOT NULL
+            entry_exit_json TEXT NOT NULL,
+            trust_flags INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE prefab_nodes (
@@ -434,7 +611,8 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             left_class INTEGER NOT NULL,
             right_lanes INTEGER NOT NULL,
             left_lanes INTEGER NOT NULL,
-            flags INTEGER NOT NULL
+            flags INTEGER NOT NULL,
+            trust_flags INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE prefab_attrs (
@@ -469,6 +647,26 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             rule_kind TEXT NOT NULL,
             model_token TEXT NOT NULL
         );
+
+        CREATE TABLE tainted_resources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mod_name TEXT NOT NULL,
+            inner_path TEXT NOT NULL,
+            resource_kind TEXT NOT NULL,
+            fault_kind TEXT NOT NULL,
+            lower_priority_exists INTEGER NOT NULL,
+            lower_priority_archive TEXT NOT NULL DEFAULT '',
+            affected_count INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE untrusted_sectors (
+            sec_x INTEGER NOT NULL,
+            sec_z INTEGER NOT NULL,
+            fname TEXT NOT NULL,
+            mod_name TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL,
+            PRIMARY KEY (sec_x, sec_z)
+        );
         """
     )
 
@@ -481,6 +679,7 @@ def _create_sqlite_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_prefab_nodes_pf ON prefab_nodes(prefab_uid);
         CREATE INDEX idx_prefabs_tl_xz ON prefabs(has_traffic_light, x, z);
         CREATE INDEX idx_speed_signs_xz ON speed_signs(x, z);
+        CREATE INDEX idx_tainted_kind ON tainted_resources(resource_kind);
         """
     )
 
@@ -509,6 +708,7 @@ class MapIndexBuilder:
         *,
         env: DetectedEts2Env | None = None,
         sector_filter: set[str] | None = None,
+        allow_partial: bool = False,
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         before_swap: Callable[[], None] | None = None,
         on_done: Callable[[MapBuildStatus], None] | None = None,
@@ -523,6 +723,7 @@ class MapIndexBuilder:
             res = self.build_sync(
                 env=env,
                 sector_filter=sector_filter,
+                allow_partial=allow_partial,
                 on_progress=on_progress,
                 before_swap=before_swap,
             )
@@ -542,6 +743,7 @@ class MapIndexBuilder:
         env: DetectedEts2Env | None = None,
         sector_filter: set[str] | None = None,
         map_module: str = "europe",
+        allow_partial: bool = False,
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         before_swap: Callable[[], None] | None = None,
     ) -> MapBuildStatus:
@@ -620,10 +822,144 @@ class MapIndexBuilder:
 
             stage_code = "mount_archives"
             _emit("加载 SCS 虚拟文件系统", 0, 100)
-            with LayeredScsFs(detected.archives) as fs:
+            partial_policy = "partial_isolate" if allow_partial else "strict"
+            with LayeredScsFs(detected.archives, partial_policy=partial_policy) as fs:
                 active_fs = fs
                 if self._cancel_event.is_set():
                     raise InterruptedError("cancelled_by_user")
+
+                # Structured Schema v2.3 taint & integrity trackers
+                tainted_records: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+                untrusted_sectors_map: dict[tuple[int, int], tuple[str, str, str]] = {}
+                shadowed_prefab_tokens: dict[str, tuple[str, str, str, str]] = {}
+                shadowed_road_looks: dict[str, tuple[str, str, str, str]] = {}
+                shadowed_sem_profiles: dict[str, tuple[str, str, str, str]] = {}
+                sii_includes_expanded = 0
+                sii_includes_missing = 0
+                sii_includes_encrypted = 0
+                enc_topo_sii_shadowed = 0
+                enc_topo_sii_unshadowed = 0
+                enc_speed_aux_shadowed = 0
+                enc_speed_aux_unshadowed = 0
+                sectors_encrypted_shadowed = 0
+                sectors_encrypted_new = 0
+                first_encrypted_sector_issue: dict[str, Any] | None = None
+
+                def _record_taint(
+                    *,
+                    mod_name: str,
+                    inner_path: str,
+                    resource_kind: str,
+                    fault_kind: str,
+                    lower_exists: bool = False,
+                    lower_archive: str = "",
+                    affected_delta: int = 0,
+                ) -> tuple[str, str, str, str]:
+                    key = (mod_name, inner_path, resource_kind, fault_kind)
+                    rec = tainted_records.get(key)
+                    if rec is None:
+                        rec = {
+                            "mod_name": mod_name,
+                            "inner_path": inner_path,
+                            "resource_kind": resource_kind,
+                            "fault_kind": fault_kind,
+                            "lower_priority_exists": 1 if lower_exists else 0,
+                            "lower_priority_archive": lower_archive,
+                            "affected_count": int(affected_delta),
+                        }
+                        tainted_records[key] = rec
+                    else:
+                        rec["affected_count"] = int(rec["affected_count"]) + int(affected_delta)
+                        if lower_exists and not rec["lower_priority_exists"]:
+                            rec["lower_priority_exists"] = 1
+                            rec["lower_priority_archive"] = lower_archive
+                    return key
+
+                def _load_sii_with_includes(
+                    rel_path: str,
+                    *,
+                    resource_kind: str,
+                    topology_critical: bool,
+                    parse_fn: Callable[[str], dict[str, Any]],
+                    target_dict: dict[str, Any],
+                    shadowed_tokens: dict[str, tuple[str, str, str, str]] | None = None,
+                    is_speed_aux: bool = False,
+                    visited: set[str] | None = None,
+                    depth: int = 0,
+                ) -> None:
+                    nonlocal sii_includes_expanded, sii_includes_missing, sii_includes_encrypted
+                    nonlocal enc_topo_sii_shadowed, enc_topo_sii_unshadowed
+                    nonlocal enc_speed_aux_shadowed, enc_speed_aux_unshadowed
+
+                    if visited is None:
+                        visited = set()
+                    norm_rel = rel_path.replace("\\", "/").strip("/")
+                    low_rel = norm_rel.lower()
+                    if low_rel in visited or depth > 8:
+                        return
+                    visited.add(low_rel)
+
+                    rr = fs.read_with_status(norm_rel, topology_critical=topology_critical)
+                    if rr.status in ("ok", "fallback_used") and rr.data:
+                        text = rr.data.decode("utf-8", errors="replace")
+                        parsed = parse_fn(text)
+                        if parsed:
+                            target_dict.update(parsed)
+                        if depth > 0:
+                            sii_includes_expanded += 1
+                        parent_dir = norm_rel.rsplit("/", 1)[0] if "/" in norm_rel else ""
+                        for inc_path in extract_sii_includes(text, base_dir=parent_dir):
+                            _load_sii_with_includes(
+                                inc_path,
+                                resource_kind=resource_kind,
+                                topology_critical=topology_critical,
+                                parse_fn=parse_fn,
+                                target_dict=target_dict,
+                                shadowed_tokens=shadowed_tokens,
+                                is_speed_aux=is_speed_aux,
+                                visited=visited,
+                                depth=depth + 1,
+                            )
+                        return
+
+                    if rr.status == "missing":
+                        if depth > 0:
+                            sii_includes_missing += 1
+                        return
+
+                    if rr.status in ("encrypted_isolated", "encrypted_shadowed"):
+                        fault_kind = "encrypted_include" if depth > 0 else rr.status
+                        if depth > 0:
+                            sii_includes_encrypted += 1
+                        tkey = _record_taint(
+                            mod_name=rr.source_mod,
+                            inner_path=norm_rel,
+                            resource_kind=resource_kind if depth == 0 else "sii_include",
+                            fault_kind=fault_kind,
+                            lower_exists=rr.lower_priority_exists,
+                            lower_archive=rr.lower_priority_archive,
+                        )
+                        if topology_critical:
+                            if rr.lower_priority_exists:
+                                enc_topo_sii_shadowed += 1
+                            else:
+                                enc_topo_sii_unshadowed += 1
+                        if is_speed_aux:
+                            if rr.lower_priority_exists:
+                                enc_speed_aux_shadowed += 1
+                            else:
+                                enc_speed_aux_unshadowed += 1
+
+                        # Enumerate shadowed lower-priority tokens solely for taint marking (NEVER active data!)
+                        if rr.shadowed_lower_bytes and shadowed_tokens is not None:
+                            try:
+                                sh_text = rr.shadowed_lower_bytes.decode("utf-8", errors="replace")
+                                sh_parsed = parse_fn(sh_text)
+                                for tok in sh_parsed.keys():
+                                    shadowed_tokens[str(tok)] = tkey
+                                    target_dict.pop(tok, None)
+                            except Exception:
+                                pass
 
                 # 1. Load prefab_model -> .ppd path mapping, road_look defs, semaphore profiles, traffic_rules, signs, and country defs
                 stage_code = "parse_defs"
@@ -636,27 +972,59 @@ class MapIndexBuilder:
                 sign_models_map: dict[str, ParsedSignModel] = {}
                 for df in sorted(def_files):
                     if df.startswith("prefab") and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
-                        if raw:
-                            prefab_def_map.update(parse_prefab_def_sii(raw.decode("utf-8", errors="replace")))
+                        _load_sii_with_includes(
+                            f"def/world/{df}",
+                            resource_kind="prefab_def",
+                            topology_critical=True,
+                            parse_fn=parse_prefab_def_sii,
+                            target_dict=prefab_def_map,
+                            shadowed_tokens=shadowed_prefab_tokens,
+                        )
                     elif "road_look" in df and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
-                        if raw:
-                            road_look_map.update(parse_road_looks_sii(raw.decode("utf-8", errors="replace")))
+                        _load_sii_with_includes(
+                            f"def/world/{df}",
+                            resource_kind="road_look",
+                            topology_critical=True,
+                            parse_fn=parse_road_looks_sii,
+                            target_dict=road_look_map,
+                            shadowed_tokens=shadowed_road_looks,
+                        )
                     elif df.startswith("semaphore_profile") and df.endswith(".sii"):
-                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=True)
-                        if raw:
-                            semaphore_profiles.update(
-                                parse_semaphore_profiles_sii(raw.decode("utf-8", errors="replace"))
-                            )
+                        _load_sii_with_includes(
+                            f"def/world/{df}",
+                            resource_kind="semaphore_profile",
+                            topology_critical=True,
+                            parse_fn=parse_semaphore_profiles_sii,
+                            target_dict=semaphore_profiles,
+                            shadowed_tokens=shadowed_sem_profiles,
+                        )
                     elif df.startswith("traffic_rules") and (df.endswith(".sii") or df.endswith(".sui")):
-                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=False)
-                        if raw:
-                            traffic_rules_map.update(parse_traffic_rules_sii(raw.decode("utf-8", errors="replace")))
+                        _load_sii_with_includes(
+                            f"def/world/{df}",
+                            resource_kind="traffic_rule",
+                            topology_critical=False,
+                            parse_fn=parse_traffic_rules_sii,
+                            target_dict=traffic_rules_map,
+                            is_speed_aux=True,
+                        )
                     elif df.startswith("sign") and (df.endswith(".sii") or df.endswith(".sui")):
-                        raw = fs.read_bytes(f"def/world/{df}", topology_critical=False)
-                        if raw:
-                            sign_models_map.update(parse_sign_models_sii(raw.decode("utf-8", errors="replace")))
+                        _load_sii_with_includes(
+                            f"def/world/{df}",
+                            resource_kind="sign_def",
+                            topology_critical=False,
+                            parse_fn=parse_sign_models_sii,
+                            target_dict=sign_models_map,
+                            is_speed_aux=True,
+                        )
+
+                # Ensure shadowed tokens can never survive from another file in the active maps
+                for tok in shadowed_prefab_tokens:
+                    prefab_def_map.pop(tok, None)
+                for tok in shadowed_road_looks:
+                    road_look_map.pop(tok, None)
+                for tok in shadowed_sem_profiles:
+                    semaphore_profiles.pop(tok, None)
+                sem_profile_bases: set[str] = {k.split(".", 1)[0] for k in semaphore_profiles}
 
                 stage_code = "parse_countries"
                 country_id_map: dict[int, str] = {}
@@ -664,15 +1032,44 @@ class MapIndexBuilder:
                 _, c_files = fs.list_dir_merged("def/country", topology_critical=False)
                 for cf in c_files:
                     if cf.endswith(".sui"):
-                        raw_c = fs.read_bytes(f"def/country/{cf}", topology_critical=False)
+                        rr_c = fs.read_with_status(f"def/country/{cf}", topology_critical=False)
+                        if rr_c.status in ("encrypted_isolated", "encrypted_shadowed"):
+                            _record_taint(
+                                mod_name=rr_c.source_mod,
+                                inner_path=f"def/country/{cf}",
+                                resource_kind="country_def",
+                                fault_kind=rr_c.status,
+                                lower_exists=rr_c.lower_priority_exists,
+                                lower_archive=rr_c.lower_priority_archive,
+                            )
+                            if rr_c.lower_priority_exists:
+                                enc_speed_aux_shadowed += 1
+                            else:
+                                enc_speed_aux_unshadowed += 1
+                            continue
+                        raw_c = rr_c.data
                         if raw_c:
                             slug = cf[:-4].lower()
                             cid, is_imp = parse_country_sui_info(raw_c.decode("utf-8", errors="replace"))
                             if cid is not None:
                                 country_id_map[cid] = slug
-                                sl_raw = fs.read_bytes(
+                                rr_sl = fs.read_with_status(
                                     f"def/country/{slug}/speed_limits.sii", topology_critical=False
                                 )
+                                if rr_sl.status in ("encrypted_isolated", "encrypted_shadowed"):
+                                    _record_taint(
+                                        mod_name=rr_sl.source_mod,
+                                        inner_path=f"def/country/{slug}/speed_limits.sii",
+                                        resource_kind="country_def",
+                                        fault_kind=rr_sl.status,
+                                        lower_exists=rr_sl.lower_priority_exists,
+                                        lower_archive=rr_sl.lower_priority_archive,
+                                    )
+                                    if rr_sl.lower_priority_exists:
+                                        enc_speed_aux_shadowed += 1
+                                    else:
+                                        enc_speed_aux_unshadowed += 1
+                                sl_raw = rr_sl.data
                                 lims = (
                                     parse_country_truck_speed_limits_sii(sl_raw.decode("utf-8", errors="replace"))
                                     if sl_raw
@@ -700,32 +1097,78 @@ class MapIndexBuilder:
                 total_steps = len(base_files) + 20
                 _emit(f"发现 {len(base_files)} 个地图扇区，开始构建索引", 10, total_steps)
 
-                # Cache parsed PPDs by model_token so each prefab template is parsed once
-                ppd_cache: dict[str, ParsedPpd | None] = {}
+                # Cache parsed PPDs by model_token so each prefab template is parsed once:
+                # token -> (ParsedPpd | None, trust_flags_from_ppd, taint_key_or_None)
+                ppd_cache: dict[str, tuple[ParsedPpd | None, int, tuple[str, str, str, str] | None]] = {}
                 ppd_entry_exit_cache: dict[str, dict[str, dict[str, object]]] = {}
                 ppd_arms_cache: dict[str, dict[str, object]] = {}
 
-                def _get_ppd(token: str) -> ParsedPpd | None:
+                def _get_ppd(token: str) -> tuple[ParsedPpd | None, int, tuple[str, str, str, str] | None]:
                     if token in ppd_cache:
                         return ppd_cache[token]
+                    if token in shadowed_prefab_tokens:
+                        res_sh = (
+                            None,
+                            int(PrefabTrustFlags.SHADOWED_BY_ENCRYPTED_DEF),
+                            shadowed_prefab_tokens[token],
+                        )
+                        ppd_cache[token] = res_sh
+                        return res_sh
                     ppd_rel = prefab_def_map.get(token)
                     if not ppd_rel:
-                        ppd_cache[token] = None
-                        return None
-                    raw_ppd = fs.read_bytes(ppd_rel, topology_critical=True)
-                    if not raw_ppd:
-                        ppd_cache[token] = None
-                        return None
+                        tkey_m = _record_taint(
+                            mod_name="",
+                            inner_path=f"prefab.{token}",
+                            resource_kind="prefab_def",
+                            fault_kind="missing_ref",
+                        )
+                        res_m = (None, int(PrefabTrustFlags.MISSING_PREFAB_DEF), tkey_m)
+                        ppd_cache[token] = res_m
+                        return res_m
+                    rr_ppd = fs.read_with_status(ppd_rel, topology_critical=True)
+                    if rr_ppd.status in ("encrypted_isolated", "encrypted_shadowed"):
+                        tkey_p = _record_taint(
+                            mod_name=rr_ppd.source_mod,
+                            inner_path=ppd_rel,
+                            resource_kind="ppd",
+                            fault_kind=rr_ppd.status,
+                            lower_exists=rr_ppd.lower_priority_exists,
+                            lower_archive=rr_ppd.lower_priority_archive,
+                        )
+                        fl = int(PrefabTrustFlags.MISSING_PPD)
+                        if rr_ppd.status == "encrypted_shadowed":
+                            fl |= int(PrefabTrustFlags.SHADOWED_BY_ENCRYPTED_DEF)
+                        res_ep = (None, fl, tkey_p)
+                        ppd_cache[token] = res_ep
+                        return res_ep
+                    if not rr_ppd.data:
+                        tkey_mp = _record_taint(
+                            mod_name="",
+                            inner_path=ppd_rel,
+                            resource_kind="ppd",
+                            fault_kind="missing_ref",
+                        )
+                        res_mp = (None, int(PrefabTrustFlags.MISSING_PPD), tkey_mp)
+                        ppd_cache[token] = res_mp
+                        return res_mp
                     try:
-                        parsed = parse_ppd(raw_ppd)
-                        ppd_cache[token] = parsed
+                        parsed = parse_ppd(rr_ppd.data)
                         ee_info = parsed.entry_exit_info()
                         ppd_entry_exit_cache[token] = ee_info
                         ppd_arms_cache[token] = parsed.arm_topology(ee_info)
-                        return parsed
+                        res_ok = (parsed, int(PrefabTrustFlags.TRUSTED), None)
+                        ppd_cache[token] = res_ok
+                        return res_ok
                     except Exception:
-                        ppd_cache[token] = None
-                        return None
+                        tkey_pe = _record_taint(
+                            mod_name=rr_ppd.source_mod,
+                            inner_path=ppd_rel,
+                            resource_kind="ppd",
+                            fault_kind="parse_error",
+                        )
+                        res_pe = (None, int(PrefabTrustFlags.MISSING_PPD), tkey_pe)
+                        ppd_cache[token] = res_pe
+                        return res_pe
 
                 stage_code = "init_sqlite"
                 conn = sqlite3.connect(str(tmp_path))
@@ -740,6 +1183,9 @@ class MapIndexBuilder:
                     raw_prefabs = []
                     raw_signs: list[ParsedSign] = []
                     sign_node_orient: dict[int, tuple[float, float, float, int]] = {}  # node_uid -> (y, fx, fz, cid)
+                    sectors_built = 0
+                    roads_missing_look_count = 0
+                    roads_shadowed_look_count = 0
 
                     if country_speed_map:
                         cur.executemany(
@@ -764,16 +1210,66 @@ class MapIndexBuilder:
                             raise InterruptedError("cancelled_by_user")
 
                         current_sector = fname
-                        raw_sec = fs.read_bytes(f"map/{map_module}/{fname}", topology_critical=True)
+                        sec_rel = f"map/{map_module}/{fname}"
+                        rr_sec = fs.read_with_status(sec_rel, topology_critical=True)
+                        if rr_sec.status in ("encrypted_isolated", "encrypted_shadowed"):
+                            if rr_sec.status == "encrypted_shadowed":
+                                sectors_encrypted_shadowed += 1
+                            else:
+                                sectors_encrypted_new += 1
+                            if first_encrypted_sector_issue is None:
+                                first_encrypted_sector_issue = {
+                                    "mod_name": rr_sec.source_mod,
+                                    "archive_name": rr_sec.source_archive,
+                                    "inner_path": sec_rel,
+                                    "lower_priority_exists": rr_sec.lower_priority_exists,
+                                    "lower_priority_archive": rr_sec.lower_priority_archive,
+                                }
+                            coords = parse_sector_coords(fname)
+                            if coords is not None:
+                                untrusted_sectors_map[coords] = (fname, rr_sec.source_mod, rr_sec.status)
+                            _record_taint(
+                                mod_name=rr_sec.source_mod,
+                                inner_path=sec_rel,
+                                resource_kind="sector",
+                                fault_kind=rr_sec.status,
+                                lower_exists=rr_sec.lower_priority_exists,
+                                lower_archive=rr_sec.lower_priority_archive,
+                                affected_delta=1,
+                            )
+                            missing_sectors.append(f"{fname}:{rr_sec.status}")
+                            continue
+                        raw_sec = rr_sec.data
                         if not raw_sec:
+                            coords = parse_sector_coords(fname)
+                            if coords is not None:
+                                untrusted_sectors_map[coords] = (fname, "", "unreadable")
+                            _record_taint(
+                                mod_name="",
+                                inner_path=sec_rel,
+                                resource_kind="sector",
+                                fault_kind="missing_ref",
+                                affected_delta=1,
+                            )
                             missing_sectors.append(f"{fname}:unreadable")
                             continue
                         try:
                             sec = parse_sector_base(raw_sec)
                         except Exception as exc:
+                            coords = parse_sector_coords(fname)
+                            if coords is not None:
+                                untrusted_sectors_map[coords] = (fname, rr_sec.source_mod, f"parse_error:{type(exc).__name__}")
+                            _record_taint(
+                                mod_name=rr_sec.source_mod,
+                                inner_path=sec_rel,
+                                resource_kind="sector",
+                                fault_kind="parse_error",
+                                affected_delta=1,
+                            )
                             missing_sectors.append(f"{fname}:{exc}")
                             continue
 
+                        sectors_built += 1
                         node_rows = []
                         for n in sec.nodes:
                             c_id = (n.flags >> 8) & 0xFF
@@ -810,35 +1306,60 @@ class MapIndexBuilder:
                                     rd.road_look,
                                 )
                             )
-                            rl = road_look_map.get(rd.road_look)
-                            if rl is not None:
-                                r_cls = resolve_effective_road_class(rl.right_class, rd.right_lanes_variant)
-                                l_cls = resolve_effective_road_class(rl.left_class, rd.left_lanes_variant)
-                                r_lanes = rl.lanes_right_count
-                                l_lanes = rl.lanes_left_count
+                            if rd.road_look in shadowed_road_looks:
+                                # NEVER silently fall back or fake LOCAL/1-lane on shadowed road_look!
+                                r_cls = 0
+                                l_cls = 0
+                                r_lanes = 0
+                                l_lanes = 0
                                 r_flags = int(RoadAttrFlags.NONE)
-                                if rl.right_low_density or (r_lanes == 1 and "exit" in rl.name.lower()):
-                                    r_flags |= int(RoadAttrFlags.RIGHT_LOW_DENSITY)
-                                if rl.left_low_density or (l_lanes == 1 and "exit" in rl.name.lower()):
-                                    r_flags |= int(RoadAttrFlags.LEFT_LOW_DENSITY)
-                                if (r_lanes > 0) ^ (l_lanes > 0):
-                                    r_flags |= int(RoadAttrFlags.ONE_WAY)
-                                if "exit" in rd.right_template_variant or "exit" in rd.left_template_variant:
-                                    r_flags |= int(RoadAttrFlags.EXIT_TEMPLATE_HINT)
+                                r_trust = int(RoadTrustFlags.SHADOWED_ROAD_LOOK)
+                                roads_shadowed_look_count += 1
+                                sh_tkey = shadowed_road_looks[rd.road_look]
+                                tainted_records[sh_tkey]["affected_count"] = (
+                                    int(tainted_records[sh_tkey]["affected_count"]) + 1
+                                )
                             else:
-                                r_cls = resolve_effective_road_class(int(RoadClass.LOCAL), rd.right_lanes_variant)
-                                l_cls = resolve_effective_road_class(int(RoadClass.LOCAL), rd.left_lanes_variant)
-                                r_lanes = 1
-                                l_lanes = 1
-                                r_flags = int(RoadAttrFlags.NONE)
-                            road_attr_rows.append((rd_i64, r_cls, l_cls, r_lanes, l_lanes, r_flags))
+                                rl = road_look_map.get(rd.road_look)
+                                if rl is not None:
+                                    r_cls = resolve_effective_road_class(rl.right_class, rd.right_lanes_variant)
+                                    l_cls = resolve_effective_road_class(rl.left_class, rd.left_lanes_variant)
+                                    r_lanes = rl.lanes_right_count
+                                    l_lanes = rl.lanes_left_count
+                                    r_flags = int(RoadAttrFlags.NONE)
+                                    if rl.right_low_density or (r_lanes == 1 and "exit" in rl.name.lower()):
+                                        r_flags |= int(RoadAttrFlags.RIGHT_LOW_DENSITY)
+                                    if rl.left_low_density or (l_lanes == 1 and "exit" in rl.name.lower()):
+                                        r_flags |= int(RoadAttrFlags.LEFT_LOW_DENSITY)
+                                    if (r_lanes > 0) ^ (l_lanes > 0):
+                                        r_flags |= int(RoadAttrFlags.ONE_WAY)
+                                    if "exit" in rd.right_template_variant or "exit" in rd.left_template_variant:
+                                        r_flags |= int(RoadAttrFlags.EXIT_TEMPLATE_HINT)
+                                    r_trust = int(RoadTrustFlags.TRUSTED)
+                                else:
+                                    # Explicit Schema v2.3 MISSING_ROAD_LOOK mark (NEVER fake LOCAL / 1 lane!)
+                                    r_cls = 0
+                                    l_cls = 0
+                                    r_lanes = 0
+                                    l_lanes = 0
+                                    r_flags = int(RoadAttrFlags.NONE)
+                                    r_trust = int(RoadTrustFlags.MISSING_ROAD_LOOK)
+                                    roads_missing_look_count += 1
+                                    _record_taint(
+                                        mod_name="",
+                                        inner_path=f"road.{rd.road_look}",
+                                        resource_kind="road_look",
+                                        fault_kind="missing_ref",
+                                        affected_delta=1,
+                                    )
+                            road_attr_rows.append((rd_i64, r_cls, l_cls, r_lanes, l_lanes, r_flags, r_trust))
 
                         cur.executemany(
                             "INSERT OR REPLACE INTO roads VALUES (?,?,?,?,?)",
                             road_rows,
                         )
                         cur.executemany(
-                            "INSERT OR REPLACE INTO road_attrs VALUES (?,?,?,?,?,?)",
+                            "INSERT OR REPLACE INTO road_attrs VALUES (?,?,?,?,?,?,?)",
                             road_attr_rows,
                         )
 
@@ -860,6 +1381,20 @@ class MapIndexBuilder:
                         if idx % 20 == 0 or idx == len(base_files):
                             _emit(f"已解析扇区 {idx}/{len(base_files)}", 10 + idx, total_steps)
 
+                    # Viability guard: refuse to produce an empty/zero-sector index even in partial mode
+                    if sectors_built == 0:
+                        if first_encrypted_sector_issue is not None:
+                            raise MapTopologyCompatibilityError(
+                                mod_name=str(first_encrypted_sector_issue["mod_name"]),
+                                archive_name=str(first_encrypted_sector_issue["archive_name"]),
+                                archive_path="",
+                                inner_path=str(first_encrypted_sector_issue["inner_path"]),
+                                lower_priority_available=bool(first_encrypted_sector_issue["lower_priority_exists"]),
+                                lower_priority_archive=str(first_encrypted_sector_issue["lower_priority_archive"]),
+                                reason="all_sectors_encrypted_or_unreadable",
+                            )
+                        raise RuntimeError(f"no_readable_sectors_in_map/{map_module}")
+
                     # 3. Resolve prefabs & PPD semaphore coordinates using assembled node_coords
                     current_sector = ""
                     stage_code = "resolve_prefabs"
@@ -868,6 +1403,13 @@ class MapIndexBuilder:
                     prefab_attr_rows = []
                     prefab_node_rows = []
                     seen_prefab_uids: set[int] = set()
+                    geom_checked = 0
+                    geom_mismatch_count = 0
+                    geom_gt_05m_count = 0
+                    geom_max_err_m = 0.0
+                    prefabs_topo_untrusted = 0
+                    prefabs_timing_untrusted = 0
+                    prefabs_by_trust_flag: dict[str, int] = {}
 
                     for pf in raw_prefabs:
                         if self._cancel_event.is_set():
@@ -885,14 +1427,51 @@ class MapIndexBuilder:
                         else:
                             cx, cz, rad = pf.x, pf.z, 35.0
 
-                        ppd = _get_ppd(pf.model_token)
+                        ppd, ppd_flags, ppd_tkey = _get_ppd(pf.model_token)
+                        trust_flags = int(ppd_flags)
+                        if ppd_tkey is not None and ppd_tkey in tainted_records:
+                            tainted_records[ppd_tkey]["affected_count"] = (
+                                int(tainted_records[ppd_tkey]["affected_count"]) + 1
+                            )
+
+                        if len(pts) < len(pf.node_uids):
+                            trust_flags |= int(PrefabTrustFlags.MISSING_MEMBER_NODE)
+
+                        # Control-point geometric back-projection verification on readable PPDs
+                        if ppd is not None and (trust_flags & PREFAB_TOPO_UNTRUSTED_MASK) == 0:
+                            geom_ok, geom_err, geom_code = verify_prefab_control_nodes_geometry(
+                                pf, ppd, node_coords, max_err_m=5.0
+                            )
+                            geom_checked += 1
+                            if math.isfinite(geom_err):
+                                if geom_err > geom_max_err_m:
+                                    geom_max_err_m = geom_err
+                                if geom_err > 0.5:
+                                    geom_gt_05m_count += 1
+                            if not geom_ok:
+                                if geom_code == "missing_member_node":
+                                    trust_flags |= int(PrefabTrustFlags.MISSING_MEMBER_NODE)
+                                else:
+                                    trust_flags |= int(PrefabTrustFlags.PPD_NODE_COUNT_OR_GEOM_MISMATCH)
+                                    geom_mismatch_count += 1
+                                    _record_taint(
+                                        mod_name="",
+                                        inner_path=prefab_def_map.get(pf.model_token, f"prefab.{pf.model_token}"),
+                                        resource_kind="ppd",
+                                        fault_kind="geom_mismatch",
+                                        affected_delta=1,
+                                    )
+
+                        topo_trusted = (trust_flags & PREFAB_TOPO_UNTRUSTED_MASK) == 0
                         has_tl = False
                         sems_world: list[dict[str, object]] = []
                         entry_exit: dict[str, object] = {}
+                        pf_arms: dict[str, object] = {}
 
-                        if ppd is not None:
+                        if topo_trusted and ppd is not None:
                             has_tl = ppd.has_traffic_lights and (pf.show_semaphores or pf.custom_semaphores)
                             entry_exit = ppd_entry_exit_cache.get(pf.model_token, {})
+                            pf_arms = ppd_arms_cache.get(pf.model_token, {})
                             # In ETS2 `.base` prefabs, `pf.node_uids[0]` ALWAYS anchors `ppd.nodes[pf.origin_index]`,
                             # and `pf.node_uids[bi]` maps cyclically to `ppd.nodes[(bi + pf.origin_index) % N]`.
                             if (
@@ -909,6 +1488,7 @@ class MapIndexBuilder:
                                             break
                                 onode = ppd.nodes[pf.origin_index]
                                 seen_sem_pos: set[tuple[int, int, int]] = set()
+                                timing_untrusted = False
                                 for s in ppd.semaphores:
                                     if s.sem_type not in TRAFFIC_LIGHT_SEMAPHORE_TYPES:
                                         continue
@@ -921,21 +1501,71 @@ class MapIndexBuilder:
                                         continue
                                     seen_sem_pos.add(dedup_k)
 
-                                    # Resolve map signal timing: prefab override -> PPD profile -> PPD raw intervals
+                                    # Resolve map signal timing without silent ppd_raw fallback when a named profile is missing/shadowed
                                     resolved_iv: tuple[float, float, float, float] | None = None
                                     resolved_prof = ""
-                                    for prof_cand in (pf.semaphore_profile, s.profile):
-                                        if not prof_cand:
-                                            continue
-                                        hit = resolve_semaphore_profile_timing(
-                                            semaphore_profiles, prof_cand, country_slug, s.lamp_id
-                                        )
-                                        if hit is not None:
-                                            resolved_prof, resolved_iv = hit
+                                    prof_cands = [
+                                        p.strip().lower()
+                                        for p in (pf.semaphore_profile, s.profile)
+                                        if p and p.strip()
+                                    ]
+                                    shadowed_hit = False
+                                    for pc in prof_cands:
+                                        c_key = f"{pc}.{country_slug}" if country_slug else ""
+                                        if c_key and c_key in shadowed_sem_profiles:
+                                            sh_tk = shadowed_sem_profiles[c_key]
+                                            tainted_records[sh_tk]["affected_count"] = (
+                                                int(tainted_records[sh_tk]["affected_count"]) + 1
+                                            )
+                                            shadowed_hit = True
                                             break
-                                    if resolved_iv is None and is_sane_traffic_light_intervals(s.intervals):
-                                        resolved_iv = tuple(round(v, 2) for v in s.intervals)
-                                        resolved_prof = s.profile or pf.semaphore_profile or "ppd_raw"
+                                        if pc in shadowed_sem_profiles:
+                                            sh_tk = shadowed_sem_profiles[pc]
+                                            tainted_records[sh_tk]["affected_count"] = (
+                                                int(tainted_records[sh_tk]["affected_count"]) + 1
+                                            )
+                                            shadowed_hit = True
+                                            break
+                                    if shadowed_hit:
+                                        timing_untrusted = True
+                                    elif prof_cands:
+                                        any_prof_defined = False
+                                        for pc in prof_cands:
+                                            c_key = f"{pc}.{country_slug}" if country_slug else ""
+                                            if (
+                                                (c_key and c_key in semaphore_profiles)
+                                                or (pc in semaphore_profiles)
+                                                or (pc in sem_profile_bases)
+                                            ):
+                                                any_prof_defined = True
+                                            hit = resolve_semaphore_profile_timing(
+                                                semaphore_profiles, pc, country_slug, s.lamp_id
+                                            )
+                                            if hit is not None:
+                                                resolved_prof, resolved_iv = hit
+                                                break
+                                        if resolved_iv is None:
+                                            if any_prof_defined:
+                                                # Profile exists in loaded defs (e.g., toll/gas/crossing or country-only variant)
+                                                if is_sane_traffic_light_intervals(s.intervals):
+                                                    resolved_iv = tuple(round(v, 2) for v in s.intervals)
+                                                    resolved_prof = s.profile or pf.semaphore_profile or "ppd_raw"
+                                            else:
+                                                # Referenced profile is genuinely absent from loaded semaphore_profile*.sii:
+                                                # NEVER silently fall back to ppd_raw!
+                                                timing_untrusted = True
+                                                missing_p = s.profile.strip().lower() if s.profile and s.profile.strip() else prof_cands[0]
+                                                _record_taint(
+                                                    mod_name="",
+                                                    inner_path=f"tr_sem_prof.{missing_p}",
+                                                    resource_kind="semaphore_profile",
+                                                    fault_kind="missing_ref",
+                                                    affected_delta=1,
+                                                )
+                                    else:
+                                        if is_sane_traffic_light_intervals(s.intervals):
+                                            resolved_iv = tuple(round(v, 2) for v in s.intervals)
+                                            resolved_prof = "ppd_raw"
 
                                     sem_entry: dict[str, object] = {
                                         "id": s.lamp_id,
@@ -949,8 +1579,26 @@ class MapIndexBuilder:
                                             sem_entry["prof"] = resolved_prof
                                     sems_world.append(sem_entry)
 
-                        if has_tl:
-                            tl_prefab_count += 1
+                                if timing_untrusted:
+                                    trust_flags |= int(PrefabTrustFlags.TIMING_UNTRUSTED)
+                                    # Strip static timing intervals across this intersection so runtime falls back to live SDK learning
+                                    for se in sems_world:
+                                        se.pop("iv", None)
+                                        se.pop("prof", None)
+
+                        if not topo_trusted:
+                            prefabs_topo_untrusted += 1
+                            has_tl_col = -1  # Explicit UNKNOWN (NEVER silent 0!)
+                        else:
+                            if trust_flags & int(PrefabTrustFlags.TIMING_UNTRUSTED):
+                                prefabs_timing_untrusted += 1
+                            has_tl_col = 1 if has_tl else 0
+                            if has_tl:
+                                tl_prefab_count += 1
+
+                        if trust_flags != 0:
+                            tf_key = str(trust_flags)
+                            prefabs_by_trust_flag[tf_key] = prefabs_by_trust_flag.get(tf_key, 0) + 1
 
                         pf_i64 = u64_to_i64(pf.uid)
                         prefab_rows.append(
@@ -959,11 +1607,12 @@ class MapIndexBuilder:
                                 round(cx, 2),
                                 round(cz, 2),
                                 round(rad, 1),
-                                1 if has_tl else 0,
+                                has_tl_col,
                                 1 if pf.show_semaphores else 0,
                                 pf.model_token,
                                 json.dumps(sems_world, separators=(",", ":")),
                                 json.dumps(entry_exit, separators=(",", ":")),
+                                trust_flags,
                             )
                         )
                         pf_ppd_path = prefab_def_map.get(pf.model_token, "")
@@ -976,7 +1625,6 @@ class MapIndexBuilder:
                                 if p_pt[4] > 0:
                                     pf_cid = p_pt[4]
                                     break
-                        pf_arms = ppd_arms_cache.get(pf.model_token, {})
                         prefab_attr_rows.append(
                             (
                                 pf_i64,
@@ -986,21 +1634,18 @@ class MapIndexBuilder:
                                 pf_ppd_path,
                             )
                         )
-                        ppd_node_count = (
-                            len(ppd.nodes)
-                            if (
-                                ppd is not None
-                                and len(ppd.nodes) == len(pf.node_uids)
-                                and pf.origin_index < len(ppd.nodes)
-                            )
-                            else 0
-                        )
-                        for n_idx, n_uid in enumerate(pf.node_uids):
-                            mapped_idx = (n_idx + pf.origin_index) % ppd_node_count if ppd_node_count > 0 else n_idx
-                            prefab_node_rows.append((u64_to_i64(n_uid), pf_i64, mapped_idx))
+                        if topo_trusted and ppd is not None:
+                            ppd_node_count = len(ppd.nodes)
+                            for n_idx, n_uid in enumerate(pf.node_uids):
+                                mapped_idx = (n_idx + pf.origin_index) % ppd_node_count
+                                prefab_node_rows.append((u64_to_i64(n_uid), pf_i64, mapped_idx))
+                        else:
+                            # Explicit -1 node_idx for untrusted prefabs (NEVER unrotated n_idx!)
+                            for n_uid in pf.node_uids:
+                                prefab_node_rows.append((u64_to_i64(n_uid), pf_i64, -1))
 
                     cur.executemany(
-                        "INSERT OR REPLACE INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO prefabs VALUES (?,?,?,?,?,?,?,?,?,?)",
                         prefab_rows,
                     )
                     cur.executemany(
@@ -1011,6 +1656,32 @@ class MapIndexBuilder:
                         "INSERT OR REPLACE INTO prefab_nodes VALUES (?,?,?)",
                         prefab_node_rows,
                     )
+                    if tainted_records:
+                        cur.executemany(
+                            "INSERT INTO tainted_resources "
+                            "(mod_name, inner_path, resource_kind, fault_kind, lower_priority_exists, lower_priority_archive, affected_count) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            [
+                                (
+                                    r["mod_name"],
+                                    r["inner_path"],
+                                    r["resource_kind"],
+                                    r["fault_kind"],
+                                    r["lower_priority_exists"],
+                                    r["lower_priority_archive"],
+                                    r["affected_count"],
+                                )
+                                for r in tainted_records.values()
+                            ],
+                        )
+                    if untrusted_sectors_map:
+                        cur.executemany(
+                            "INSERT OR REPLACE INTO untrusted_sectors VALUES (?,?,?,?,?)",
+                            [
+                                (sx, sz, s_fn, s_mod, s_rsn)
+                                for (sx, sz), (s_fn, s_mod, s_rsn) in sorted(untrusted_sectors_map.items())
+                            ],
+                        )
 
                     # 3b. Resolve directional speed limit signs (including city_start urban limits & imperial conversion)
                     stage_code = "resolve_signs"
@@ -1074,6 +1745,33 @@ class MapIndexBuilder:
                     road_count = cur.execute("SELECT COUNT(*) FROM roads").fetchone()[0]
                     prefab_count = cur.execute("SELECT COUNT(*) FROM prefabs").fetchone()[0]
                     speed_sign_count = cur.execute("SELECT COUNT(*) FROM speed_signs").fetchone()[0]
+                    untrusted_road_count = roads_missing_look_count + roads_shadowed_look_count
+                    untrusted_sector_count = len(untrusted_sectors_map)
+
+                    # Compute Schema v2.3 integrity classification
+                    if enc_topo_sii_unshadowed > 0:
+                        unknown_override_risk = "cross_file_possible"
+                    elif enc_topo_sii_shadowed > 0:
+                        unknown_override_risk = "same_file_shadowed"
+                    else:
+                        unknown_override_risk = "none"
+
+                    if enc_speed_aux_shadowed > 0:
+                        speed_sign_integrity = "untrusted"
+                    elif enc_speed_aux_unshadowed > 0:
+                        speed_sign_integrity = "partial"
+                    else:
+                        speed_sign_integrity = "complete"
+
+                    has_partial_taint = bool(
+                        untrusted_sector_count > 0
+                        or prefabs_topo_untrusted > 0
+                        or prefabs_timing_untrusted > 0
+                        or untrusted_road_count > 0
+                        or tainted_records
+                        or unknown_override_risk != "none"
+                    )
+                    index_mode = "partial_isolated" if has_partial_taint else "complete"
 
                     build_warnings: list[str] = []
                     for iss in fs.issues:
@@ -1085,6 +1783,52 @@ class MapIndexBuilder:
                             build_warnings.append(
                                 f"加密辅助文件 [{iss.mod_name}]/{iss.inner_path} 已隔离（无低优先级同名文件，不影响核心路网拓扑）"
                             )
+                    if index_mode == "partial_isolated":
+                        build_warnings.append(
+                            f"已生成部分隔离索引（可信扇区 {sectors_built}/{len(base_files)}，隔离扇区 {untrusted_sector_count}，"
+                            f"不可信路口 {prefabs_topo_untrusted}，配时不可信 {prefabs_timing_untrusted}，不可信道路 {untrusted_road_count}，"
+                            f"覆盖风险={unknown_override_risk}）"
+                        )
+
+                    integrity_summary = {
+                        "index_mode": index_mode,
+                        "partial_policy": partial_policy,
+                        "unknown_override_risk": unknown_override_risk,
+                        "speed_sign_integrity": speed_sign_integrity,
+                        "encrypted_archives_count": len(fs.encrypted_archives_detected),
+                        "encrypted_archives": [
+                            {
+                                "mod_name": str(e.get("mod_name", "")),
+                                "archive_name": str(e.get("archive_name", "")),
+                                "archive_path_redacted": sanitize_path(str(e.get("archive_path", ""))),
+                                "encrypted_entry_count": int(e.get("encrypted_entry_count", 0) or 0),
+                            }
+                            for e in fs.encrypted_archives_detected
+                        ],
+                        "sectors_total_discovered": len(base_files),
+                        "sectors_built": sectors_built,
+                        "sectors_untrusted": untrusted_sector_count,
+                        "sectors_encrypted_shadowed": sectors_encrypted_shadowed,
+                        "sectors_encrypted_new": sectors_encrypted_new,
+                        "prefabs_total": prefab_count,
+                        "prefabs_trusted": max(0, prefab_count - prefabs_topo_untrusted - prefabs_timing_untrusted),
+                        "prefabs_topo_untrusted": prefabs_topo_untrusted,
+                        "prefabs_timing_untrusted": prefabs_timing_untrusted,
+                        "prefabs_by_trust_flag": prefabs_by_trust_flag,
+                        "roads_total": road_count,
+                        "roads_trusted": max(0, road_count - untrusted_road_count),
+                        "roads_untrusted": untrusted_road_count,
+                        "roads_missing_look": roads_missing_look_count,
+                        "roads_shadowed_look": roads_shadowed_look_count,
+                        "geom_checked": geom_checked,
+                        "geom_mismatch_count": geom_mismatch_count,
+                        "geom_gt_05m_count": geom_gt_05m_count,
+                        "geom_max_err_m": round(geom_max_err_m, 4),
+                        "tainted_resources_count": len(tainted_records),
+                        "sii_includes_expanded": sii_includes_expanded,
+                        "sii_includes_missing": sii_includes_missing,
+                        "sii_includes_encrypted": sii_includes_encrypted,
+                    }
 
                     build_sec = round(time.monotonic() - t0, 3)
                     meta_items = {
@@ -1094,11 +1838,17 @@ class MapIndexBuilder:
                         "active_profile": detected.active_profile,
                         "map_module": map_module,
                         "map_fingerprint": detected.map_fingerprint,
+                        "index_mode": index_mode,
+                        "speed_sign_integrity": speed_sign_integrity,
+                        "unknown_override_risk": unknown_override_risk,
+                        "integrity_summary_json": json.dumps(integrity_summary, ensure_ascii=False, separators=(",", ":")),
                         "archives_json": json.dumps([p.name for p in detected.archives], ensure_ascii=False),
                         "active_mods_json": json.dumps(detected.active_mods, ensure_ascii=False),
                         "missing_sectors_json": json.dumps(missing_sectors, ensure_ascii=False),
                         "build_warnings_json": json.dumps(build_warnings, ensure_ascii=False),
                         "sector_count": str(len(base_files)),
+                        "sectors_built_count": str(sectors_built),
+                        "untrusted_sector_count": str(untrusted_sector_count),
                         "node_count": str(node_count),
                         "road_count": str(road_count),
                         "prefab_count": str(prefab_count),
@@ -1159,6 +1909,12 @@ class MapIndexBuilder:
                     game_version=detected.game_version,
                     map_fingerprint=detected.map_fingerprint,
                     warnings=build_warnings,
+                    index_mode=index_mode,
+                    untrusted_sector_count=untrusted_sector_count,
+                    untrusted_prefab_count=prefabs_topo_untrusted,
+                    untrusted_road_count=untrusted_road_count,
+                    unknown_override_risk=unknown_override_risk,
+                    speed_sign_integrity=speed_sign_integrity,
                 )
                 snap = MapBuildStatus(**self._status.__dict__)
             if on_progress is not None:

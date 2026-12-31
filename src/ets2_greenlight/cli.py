@@ -142,13 +142,14 @@ def _safe_print(msg: str) -> None:
             pass
 
 
-def _cmd_build_map(cfg: AppConfig) -> int:
+def _cmd_build_map(cfg: AppConfig, *, allow_partial: bool = False) -> int:
     env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
     _safe_print(f"检测到 ETS2 {env.game_version} (档案: {env.active_profile})，共 {len(env.archives)} 个档案。")
     logger.info(
-        "CLI build-map start: game_version=%s archives=%d",
+        "CLI build-map start: game_version=%s archives=%d allow_partial=%s",
         env.game_version or "unknown",
         len(env.archives),
+        allow_partial,
     )
     db_path = cfg.resolve_path(cfg.map_index_path)
     builder = MapIndexBuilder(db_path)
@@ -156,11 +157,11 @@ def _cmd_build_map(cfg: AppConfig) -> int:
     def _prog(st) -> None:
         _safe_print(f"  [{st.progress_pct:5.1f}%] {st.stage}")
 
-    st = builder.build_sync(env=env, on_progress=_prog)
+    st = builder.build_sync(env=env, allow_partial=allow_partial, on_progress=_prog)
     summary = (
-        f"构建结果: {st.state} | 耗时 {st.build_sec:.2f}s | 大小 {st.db_size_bytes / 1024 / 1024:.2f} MB | "
+        f"构建结果: {st.state} ({st.index_mode}) | 耗时 {st.build_sec:.2f}s | 大小 {st.db_size_bytes / 1024 / 1024:.2f} MB | "
         f"节点={st.node_count} 道路={st.road_count} Prefab={st.prefab_count} 信号灯路口={st.traffic_light_prefab_count} "
-        f"缺失扇区={len(st.missing_sectors)}"
+        f"缺失/隔离扇区={len(st.missing_sectors)} 不可信路口={st.untrusted_prefab_count} 不可信道路={st.untrusted_road_count}"
     )
     _safe_print(summary)
     logger.info("CLI build-map finished: %s", summary)
@@ -376,6 +377,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kmh", type=int, default=40, help="test-audio 绿波时速示例 (如 40 或 45)")
     parser.add_argument("--speech-mode", default=None, choices=("auto", "full_only", "stitch_only"), help="test-audio 报数方式")
     parser.add_argument("--report-file", default=None, help="selfcheck 模式将自检报告写入指定文本文件")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="build-map 模式允许隔离受保护/缺失资源并生成 Schema v2.3 部分索引（默认严格模式）",
+    )
     parser.add_argument("--mutex-name", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--verbose", action="store_true", help="启用调试日志")
 
@@ -393,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "selfcheck":
         return _cmd_selfcheck(cfg, report_file=args.report_file)
     if args.mode == "build-map":
-        return _cmd_build_map(cfg)
+        return _cmd_build_map(cfg, allow_partial=bool(args.allow_partial))
     if args.mode == "export-diagnostics":
         return _cmd_export_diagnostics(cfg, out_path=args.out)
     if args.mode == "test-audio":

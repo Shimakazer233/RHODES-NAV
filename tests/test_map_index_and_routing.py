@@ -124,7 +124,7 @@ def _create_fixture_sqlite(
     ee_b = json.dumps({"0->1": {"curve_len_m": 40.0, "semaphore_ids": [0]}})
 
     cur.executemany(
-        "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
         [
             (u64_to_i64(9001), -10.0, -110.0, 35.0, 1, 1, "cross_a", sems_a, ee_a),
             (u64_to_i64(9002), -240.0, -120.0, 35.0, 1, 1, "cross_b", sems_b, ee_b),
@@ -346,7 +346,7 @@ class TestMapIndexAndRouting(unittest.TestCase):
                 }
             )
             cur.execute(
-                "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
                 (u64_to_i64(3106725047844077569), 52049.96, 32850.55, 62.1, 1, 1, "dlc_blke_114", sems_json, ee_json),
             )
             # Rotated PPD node indices: base[0]->ppd[1], base[1]->ppd[2]
@@ -437,7 +437,7 @@ class TestMapIndexAndRouting(unittest.TestCase):
             )
             # Deliberately wrong binding (simulating unverified mod prefab binding id=[0] to straight 0->1)
             cur2.execute(
-                "INSERT INTO prefabs VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO prefabs (uid, x, z, radius_m, has_traffic_light, show_semaphores, model_token, semaphores_json, entry_exit_json) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     u64_to_i64(3106725047844077569),
                     52049.96,

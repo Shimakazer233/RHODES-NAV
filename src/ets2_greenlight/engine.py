@@ -23,6 +23,7 @@ import uuid
 from .audio import (
     PRIORITY_GREENWAVE,
     PRIORITY_NAV_EXIT,
+    PRIORITY_SPEED_LIMIT,
     PRIORITY_STOP,
     AudioPlaybackResult,
     VoiceAnnouncer,
@@ -42,6 +43,8 @@ from .readers.route_reader import RouteReader
 from .readers.semaphore_reader import SemaphoreReader
 from .readers.telemetry_reader import TelemetryReader
 from .recorder import SessionRecorder
+from .speed_assist import SpeedAssistController
+from .speed_assist_logger import SpeedAssistDebugLogger
 from .state_machine import AnnouncementStateMachine
 from .timing import TimingEstimator
 from .voice_pack import VoicePackManager
@@ -121,6 +124,7 @@ class CoreEngine:
         self.preview = IntersectionPreviewEngine(self.cfg, map_index=self.map_index)
         self.green_wave = GreenWaveController(self.cfg)
         self.highway_exit = HighwayExitController(self.cfg, map_index=self.map_index)
+        self.speed_assist = SpeedAssistController(self.cfg, map_index=self.map_index)
 
         rec_enabled = self.cfg.recording_enabled if enable_recording is None else enable_recording
         self.recorder = SessionRecorder(
@@ -142,6 +146,12 @@ class CoreEngine:
             self.cfg.resolve_path(self.cfg.greenwave_debug_log_dir),
             session_id=self.session_id,
             enabled=bool(self.cfg.greenwave_debug_log_enabled),
+            max_files=self.cfg.max_session_files,
+        )
+        self.speed_assist_logger = SpeedAssistDebugLogger(
+            self.cfg.resolve_path(self.cfg.speed_assist_debug_log_dir),
+            session_id=self.session_id,
+            enabled=bool(self.cfg.speed_assist_debug_log_enabled),
             max_files=self.cfg.max_session_files,
         )
 
@@ -197,6 +207,14 @@ class CoreEngine:
         active_voice_pack: str | None = None,
         voice_missing_fallback: str | None = None,
         greenwave_speech_mode: str | None = None,
+        speed_assist_enabled: bool | None = None,
+        road_limit_notice_enabled: bool | None = None,
+        road_limit_voice_enabled: bool | None = None,
+        overspeed_visual_enabled: bool | None = None,
+        overspeed_tolerance_kmh: float | None = None,
+        road_limit_display_sec: float | None = None,
+        overspeed_display_sec: float | None = None,
+        speed_assist_debug_log_enabled: bool | None = None,
     ) -> None:
         with self._lock:
             if voice_enabled is not None:
@@ -257,6 +275,33 @@ class CoreEngine:
             if greenwave_speech_mode is not None:
                 self.cfg.greenwave_speech_mode = greenwave_speech_mode
                 self.voice_manager.speech_mode = greenwave_speech_mode
+            if speed_assist_enabled is not None:
+                self.cfg.speed_assist_enabled = bool(speed_assist_enabled)
+                if not self.cfg.speed_assist_enabled:
+                    # Clear ONLY speed_assist queued/active audio; never flush other modules' queues!
+                    self.speed_assist.notify_voice_disabled()
+                    self.announcer.cancel_by_tag("speed_assist", reason="speed_assist_disabled", abort_active=True)
+            if road_limit_notice_enabled is not None:
+                self.cfg.road_limit_notice_enabled = bool(road_limit_notice_enabled)
+                if not self.cfg.road_limit_notice_enabled:
+                    self.speed_assist.notify_voice_disabled()
+                    self.announcer.cancel_by_tag("speed_assist", reason="road_limit_notice_disabled", abort_active=True)
+            if road_limit_voice_enabled is not None:
+                self.cfg.road_limit_voice_enabled = bool(road_limit_voice_enabled)
+                if not self.cfg.road_limit_voice_enabled:
+                    self.speed_assist.notify_voice_disabled()
+                    self.announcer.cancel_by_tag("speed_assist", reason="road_limit_voice_disabled", abort_active=True)
+            if overspeed_visual_enabled is not None:
+                self.cfg.overspeed_visual_enabled = bool(overspeed_visual_enabled)
+            if overspeed_tolerance_kmh is not None:
+                self.cfg.overspeed_tolerance_kmh = max(0.0, min(20.0, float(overspeed_tolerance_kmh)))
+            if road_limit_display_sec is not None:
+                self.cfg.road_limit_display_sec = max(2.0, min(10.0, float(road_limit_display_sec)))
+            if overspeed_display_sec is not None:
+                self.cfg.overspeed_display_sec = max(3.0, min(15.0, float(overspeed_display_sec)))
+            if speed_assist_debug_log_enabled is not None:
+                self.cfg.speed_assist_debug_log_enabled = bool(speed_assist_debug_log_enabled)
+                self.speed_assist_logger.set_enabled(self.cfg.speed_assist_debug_log_enabled)
 
     def refresh_voice_packs(self) -> None:
         with self._lock:
@@ -310,6 +355,7 @@ class CoreEngine:
                 self.map_index = MapIndex(load_error="rebuilding_swap")
                 self.preview.set_map_index(self.map_index)
                 self.highway_exit.set_map_index(self.map_index)
+                self.speed_assist.set_map_index(self.map_index)
 
         def _after(st: MapBuildStatus) -> None:
             if st.state == "ready":
@@ -323,6 +369,7 @@ class CoreEngine:
                     self.map_index = new_idx
                     self.preview.set_map_index(new_idx)
                     self.highway_exit.set_map_index(new_idx)
+                    self.speed_assist.set_map_index(new_idx)
                     self.green_wave.reset(clear_spoken=True)
                     old.close()
             else:
@@ -336,6 +383,7 @@ class CoreEngine:
                     self.map_index = reopened
                     self.preview.set_map_index(reopened)
                     self.highway_exit.set_map_index(reopened)
+                    self.speed_assist.set_map_index(reopened)
             if on_done is not None:
                 on_done(st)
 
@@ -415,6 +463,40 @@ class CoreEngine:
                 return False
             return True
 
+    def _can_still_play_speed_limit_now(
+        self,
+        expected_event: str,
+        expected_limit_kmh: int,
+        expected_approach_id: str,
+    ) -> bool:
+        with self._lock:
+            if (
+                not self.cfg.voice_enabled
+                or not self.cfg.speed_assist_enabled
+                or not self.cfg.road_limit_notice_enabled
+                or not self.cfg.road_limit_voice_enabled
+            ):
+                return False
+            fr = self._latest_frame
+            if fr is None or not fr.telemetry.is_valid_driving_data:
+                return False
+            if fr.telemetry.is_reversing:
+                return False
+            sa = fr.speed_assist
+            if expected_event == "speed_limit_ahead":
+                if not sa.ahead_active or sa.ahead_approach_id != expected_approach_id:
+                    return False
+                if sa.ahead_limit_kmh != expected_limit_kmh:
+                    return False
+                if sa.current_limit_kmh is not None and sa.current_limit_kmh <= expected_limit_kmh:
+                    return False
+                return True
+            if expected_event == "speed_limit_current":
+                if not sa.current_limit_trusted or sa.current_limit_kmh != expected_limit_kmh:
+                    return False
+                return True
+            return False
+
     def step_once(self, now_mono: float | None = None) -> EngineFrame:
         ts = time.monotonic() if now_mono is None else now_mono
         with self._lock:
@@ -481,11 +563,28 @@ class CoreEngine:
             )
             self.highway_exit_logger.observe_frame(ts, tel, route, hw_advice)
 
+            # Independent Speed Limit Assist (does NOT alter Green Wave solver or other modules)
+            sa_snap = self.speed_assist.step(ts, tel, route)
+            self.speed_assist_logger.observe_frame(ts, tel, route, sa_snap)
+
             if decision.cancel_pending_audio:
                 self.announcer.cancel_pending(max_priority=PRIORITY_STOP)
             else:
                 if hw_advice.cancel_pending_audio:
                     self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
+                if sa_snap.cancel_pending_audio:
+                    self.announcer.cancel_by_tag(
+                        "speed_assist",
+                        reason=sa_snap.suppress_reason or "speed_assist_state_cleared",
+                        abort_active=sa_snap.cancel_abort_active,
+                    )
+                if sa_snap.cancel_conflicting_greenwave:
+                    # Cancel conflicting queued/active Green Wave cue (e.g. "accelerate" right before a speed drop)
+                    self.announcer.cancel_pending(
+                        max_priority=PRIORITY_GREENWAVE,
+                        reason="suppressed_by_speed_limit_drop",
+                        abort_active=True,
+                    )
                 if gw_advice.cancel_pending_audio:
                     # Only hard-abort an already playing green wave clip on urgent safety/state interruptions;
                     # normal approach completions or state shifts only drop queued-not-yet-started clips so
@@ -618,6 +717,99 @@ class CoreEngine:
                         "request_mono": round(ts, 4),
                         "world_distance_m": hw_advice.world_distance_m,
                     }
+            elif (
+                sa_snap.should_speak
+                and self.cfg.voice_enabled
+                and self.cfg.road_limit_voice_enabled
+                and sa_snap.voice_event in ("speed_limit_ahead", "speed_limit_current")
+                and sa_snap.voice_limit_kmh is not None
+            ):
+                sa_clip = self.voice_manager.resolve_event(sa_snap.voice_event, kmh=sa_snap.voice_limit_kmh)
+                if sa_clip is not None:
+                    exp_sa_ev = sa_snap.voice_event
+                    exp_sa_lim = int(sa_snap.voice_limit_kmh)
+                    exp_sa_aid = sa_snap.voice_approach_id
+
+                    def _on_sa_audio_start(start_mono: float, clip_lbl: str) -> None:
+                        with self._lock:
+                            self.speed_assist.on_audio_lifecycle(
+                                exp_sa_aid, "started", limit_kmh=exp_sa_lim, now_mono=start_mono
+                            )
+                        self.speed_assist_logger.log_audio_event(
+                            "started",
+                            approach_id=exp_sa_aid,
+                            voice_event=exp_sa_ev,
+                            limit_kmh=exp_sa_lim,
+                            event_mono=start_mono,
+                            extra={"clip_label": clip_lbl},
+                        )
+
+                    def _on_sa_audio_done(res: AudioPlaybackResult) -> None:
+                        fin_state = "completed" if res.played else "cancelled"
+                        with self._lock:
+                            self.speed_assist.on_audio_lifecycle(
+                                exp_sa_aid,
+                                fin_state,
+                                limit_kmh=exp_sa_lim,
+                                now_mono=res.audio_start_mono or res.request_mono,
+                            )
+                            ev = {
+                                "event_kind": exp_sa_ev,
+                                "approach_id": exp_sa_aid,
+                                "limit_kmh": exp_sa_lim,
+                                "played": res.played,
+                                "preempted": res.preempted,
+                                "reason": res.reason,
+                                "clip_label": res.clip_label,
+                                "request_mono": round(res.request_mono, 4),
+                                "audio_start_mono": round(res.audio_start_mono, 4) if res.audio_start_mono else None,
+                                "dispatch_latency_ms": res.dispatch_latency_ms,
+                            }
+                            self._last_audio_event = ev
+                        self.recorder.write_event("audio_playback", ev)
+                        self.speed_assist_logger.log_audio_event(
+                            fin_state,
+                            approach_id=exp_sa_aid,
+                            voice_event=exp_sa_ev,
+                            limit_kmh=exp_sa_lim,
+                            event_mono=time.monotonic(),
+                            extra={
+                                "played": res.played,
+                                "preempted": res.preempted,
+                                "reason": res.reason,
+                                "clip_label": res.clip_label,
+                                "duration_ms": res.duration_ms,
+                            },
+                        )
+
+                    self.speed_assist.on_audio_lifecycle(exp_sa_aid, "pending", limit_kmh=exp_sa_lim, now_mono=ts)
+                    queued = self.announcer.trigger_async(
+                        request_mono=ts,
+                        clip=sa_clip,
+                        priority=PRIORITY_SPEED_LIMIT,
+                        tag="speed_assist",
+                        recheck_fn=lambda: self._can_still_play_speed_limit_now(exp_sa_ev, exp_sa_lim, exp_sa_aid),
+                        on_start=_on_sa_audio_start,
+                        on_done=_on_sa_audio_done,
+                    )
+                    if not queued:
+                        self.speed_assist.on_audio_lifecycle(exp_sa_aid, "cancelled", limit_kmh=exp_sa_lim, now_mono=ts)
+                    self.speed_assist_logger.log_audio_event(
+                        "pending" if queued else "queue_rejected",
+                        approach_id=exp_sa_aid,
+                        voice_event=exp_sa_ev,
+                        limit_kmh=exp_sa_lim,
+                        event_mono=ts,
+                        extra={"queued": queued, "clip_label": sa_clip.resolved_label},
+                    )
+                    audio_event = {
+                        "event_kind": exp_sa_ev,
+                        "approach_id": exp_sa_aid,
+                        "limit_kmh": exp_sa_lim,
+                        "clip_label": sa_clip.resolved_label,
+                        "queued": queued,
+                        "request_mono": round(ts, 4),
+                    }
             elif gw_advice.should_speak and gw_advice.voice_event in (
                 "hold_speed",
                 "greenwave_hold",
@@ -672,6 +864,7 @@ class CoreEngine:
                 decision=decision,
                 green_wave=gw_advice,
                 highway_exit=hw_advice,
+                speed_assist=sa_snap,
                 audio_event=audio_event,
             )
             self._latest_frame = frame
@@ -754,6 +947,7 @@ class CoreEngine:
         self.recorder.close()
         self.highway_exit_logger.close()
         self.green_wave_logger.close()
+        self.speed_assist_logger.close()
         self.map_index.close()
         self.telemetry_reader.close()
         self.semaphore_reader.close()

@@ -520,6 +520,72 @@ class HighwayExitAdvice:
 
 
 @dataclass
+class SpeedAssistSnapshot:
+    enabled: bool = False
+    road_notice_enabled: bool = False
+    road_voice_enabled: bool = False
+    overspeed_enabled: bool = False
+
+    # Current speed limit state
+    raw_speed_limit_mps: float = 0.0
+    current_limit_kmh: int | None = None
+    current_limit_trusted: bool = False
+    last_valid_limit_kmh: int | None = None
+    current_limit_source: str = "none"  # telemetry | missing_gap | baseline | none
+    is_imperial_road: bool = False
+    country_id: int = 0
+
+    # Ahead lower speed limit preview state
+    ahead_active: bool = False
+    ahead_limit_kmh: int | None = None
+    ahead_distance_m: float | None = None
+    ahead_trigger_distance_m: float | None = None
+    ahead_zone_key: str = ""
+    ahead_approach_id: str = ""
+    ahead_source: str = "none"  # map_speed_sign | map_city_start | unavailable | none
+    ahead_model_token: str = ""
+    ahead_heading_diff_deg: float | None = None
+    ahead_confirmed: bool = False
+    ahead_available_capability: bool = False  # True when map index v2.2 speed_signs loaded
+
+    # Road limit event state
+    road_event_kind: str = "none"  # none | baseline_show | ahead_drop | entry_drop | entry_raise | gap_hold
+    road_event_reason: str = ""
+    road_display_active: bool = False
+    road_display_remaining_sec: float = 0.0
+
+    # Overspeed visual state machine (strictly silent)
+    overspeed_state: str = "normal"  # normal | confirming | alerting | suppressed_locked
+    overspeed_visual_active: bool = False
+    overspeed_display_remaining_sec: float = 0.0
+    overspeed_confirm_elapsed_sec: float = 0.0
+    overspeed_recover_elapsed_sec: float = 0.0
+    overspeed_threshold_kmh: float | None = None
+    overspeed_reason: str = ""
+
+    # Unified HUD arbitration output (single component, never stacks extra signs)
+    hud_mode: str = "hidden"  # hidden | ahead | current | overspeed
+    hud_primary_limit_kmh: int | None = None  # current limit (or new limit on entry)
+    hud_ahead_limit_kmh: int | None = None    # target lower limit in ahead mode
+    hud_ahead_distance_m: float | None = None
+    hud_overspeed_emphasis: bool = False
+
+    # Audio command (ONLY road_limit_notice can ever request audio; overspeed NEVER creates audio)
+    should_speak: bool = False
+    voice_event: str = ""       # "" | "speed_limit_ahead" | "speed_limit_current"
+    voice_limit_kmh: int | None = None
+    voice_approach_id: str = ""
+    voice_audio_state: str = "idle"  # idle | pending | started | completed | cancelled
+    cancel_pending_audio: bool = False
+    cancel_abort_active: bool = False
+    cancel_conflicting_greenwave: bool = False
+    suppress_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class EngineFrame:
     timestamp_mono: float
     session_id: str
@@ -533,6 +599,7 @@ class EngineFrame:
     decision: AnnounceDecision
     green_wave: GreenWaveAdvice = field(default_factory=GreenWaveAdvice)
     highway_exit: HighwayExitAdvice = field(default_factory=HighwayExitAdvice)
+    speed_assist: SpeedAssistSnapshot = field(default_factory=SpeedAssistSnapshot)
     audio_event: dict[str, Any] | None = None
 
     def to_dict(self, *, compact: bool = False, include_route_snapshot: bool = False) -> dict[str, Any]:
@@ -549,5 +616,6 @@ class EngineFrame:
             "decision": self.decision.to_dict(),
             "green_wave": self.green_wave.to_dict(),
             "highway_exit": self.highway_exit.to_dict(),
+            "speed_assist": self.speed_assist.to_dict(),
             "audio_event": self.audio_event,
         }

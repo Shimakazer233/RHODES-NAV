@@ -134,12 +134,50 @@ class ParsedPrefab:
     z: float
 
 
+@dataclass(frozen=True)
+class ParsedSign:
+    uid: int
+    x: float
+    y: float
+    z: float
+    node_uid: int
+    model_token: str
+
+
+@dataclass(frozen=True)
+class ParsedTrafficRule:
+    rule_id: str
+    rule: str
+    nums: tuple[float, ...] = ()
+    strs: tuple[str, ...] = ()
+    additional_rules: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ParsedSignModel:
+    token: str
+    name: str
+    traffic_rule: str
+
+
+@dataclass(frozen=True)
+class ParsedCountrySpeedInfo:
+    country_id: int
+    slug: str
+    imperial_units: bool = False
+    truck_local_limit: int = 0
+    truck_local_urban: int = 0
+    truck_expressway_limit: int = 0
+    truck_motorway_limit: int = 0
+
+
 @dataclass
 class ParsedSector:
     version: int
     nodes: list[ParsedNode] = field(default_factory=list)
     roads: list[ParsedRoad] = field(default_factory=list)
     prefabs: list[ParsedPrefab] = field(default_factory=list)
+    signs: list[ParsedSign] = field(default_factory=list)
 
 
 class _BinReader:
@@ -256,6 +294,7 @@ def _parse_item(
     nodes_out: list[ParsedNode],
     *,
     allow_compound: bool,
+    signs_out: list[ParsedSign] | None = None,
 ) -> None:
     itype = r.u32()
     # Common header: uid(8) + pos(12) + posR(12) + rot(12) + pad(4) + flags(4) + viewDistance(1) = 53 bytes
@@ -384,6 +423,7 @@ def _parse_item(
         r.pos += 16
         r.skip_u64_array()
     elif itype == 36:  # Sign
+        s_model_raw, s_node_uid = struct.unpack_from("<QQ", r.buf, r.pos)
         r.pos += 32
         boards_n = r.u8()
         r.pos += boards_n * 24
@@ -414,6 +454,19 @@ def _parse_item(
                         r.pos += 8
                     else:
                         raise ValueError(f"Unknown Sign override attr type {av}")
+        if signs_out is not None:
+            s_tok = decode_token64(s_model_raw)
+            if s_tok:
+                signs_out.append(
+                    ParsedSign(
+                        uid=uid,
+                        x=float(px),
+                        y=float(_py),
+                        z=float(pz),
+                        node_uid=int(s_node_uid),
+                        model_token=s_tok,
+                    )
+                )
     elif itype == 37:  # BusStop
         r.pos += 24
     elif itype == 38:  # TrafficRule
@@ -428,7 +481,7 @@ def _parse_item(
         r.pos += 8  # nodeUid
         child_items_n = r.u32()
         for _ in range(child_items_n):
-            _parse_item(r, roads_out, prefabs_out, nodes_out, allow_compound=False)
+            _parse_item(r, roads_out, prefabs_out, nodes_out, allow_compound=False, signs_out=signs_out)
         child_nodes_n = r.u32()
         for _ in range(child_nodes_n):
             nodes_out.append(_read_sector_node(r))
@@ -506,10 +559,11 @@ def parse_sector_base(raw: bytes) -> ParsedSector:
     roads: list[ParsedRoad] = []
     prefabs: list[ParsedPrefab] = []
     nodes: list[ParsedNode] = []
+    signs: list[ParsedSign] = []
 
     item_count = r.u32()
     for _ in range(item_count):
-        _parse_item(r, roads, prefabs, nodes, allow_compound=True)
+        _parse_item(r, roads, prefabs, nodes, allow_compound=True, signs_out=signs)
 
     node_count = r.u32()
     for _ in range(node_count):
@@ -522,7 +576,7 @@ def parse_sector_base(raw: bytes) -> ParsedSector:
     if r.pos != r.length:
         raise ValueError(f"Sector parse length mismatch: parsed {r.pos} of {r.length} bytes")
 
-    return ParsedSector(version=version, nodes=nodes, roads=roads, prefabs=prefabs)
+    return ParsedSector(version=version, nodes=nodes, roads=roads, prefabs=prefabs, signs=signs)
 
 
 @dataclass(frozen=True)
@@ -987,6 +1041,166 @@ def resolve_semaphore_profile_timing(
 def parse_country_id_from_sui(text: str) -> int | None:
     m = _COUNTRY_ID_RE.search(text)
     return int(m.group(1)) if m else None
+
+
+_IMPERIAL_UNITS_RE = re.compile(r"imperial_units\s*:\s*(true|false)", re.IGNORECASE)
+_TRAFFIC_RULE_BLOCK_RE = re.compile(
+    r"traffic_rule_data\s*:\s*traffic_rule\.([0-9a-zA-Z_]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_SIGN_MODEL_BLOCK_RE = re.compile(
+    r"sign_model\s*:\s*sign\.([0-9a-zA-Z_]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+_COUNTRY_SPEED_BLOCK_RE = re.compile(
+    r"country_speed_limit\s*:\s*([0-9a-zA-Z_.]+)\s*\{([^}]*)\}",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_country_sui_info(text: str) -> tuple[int | None, bool]:
+    """Return `(country_id, imperial_units)` from `def/country/<slug>.sui`."""
+    cid = parse_country_id_from_sui(text)
+    im = _IMPERIAL_UNITS_RE.search(text)
+    is_imp = bool(im and im.group(1).lower() == "true")
+    return (cid, is_imp)
+
+
+def parse_country_truck_speed_limits_sii(text: str) -> dict[str, int]:
+    """Parse `.speed_limit.truck` block in `def/country/<slug>/speed_limits.sii`.
+
+    Returns dict with keys: `local_limit`, `local_urban`, `expressway_limit`, `motorway_limit` (raw country units).
+    """
+    out = {"local_limit": 0, "local_urban": 0, "expressway_limit": 0, "motorway_limit": 0}
+    for m in _COUNTRY_SPEED_BLOCK_RE.finditer(text):
+        body = m.group(2)
+        vm = re.search(r"vehicle_speed_class\s*:\s*([0-9a-zA-Z_]+)", body, re.IGNORECASE)
+        if not vm or vm.group(1).lower() != "truck":
+            continue
+        cur_lane = ""
+        for raw_ln in body.splitlines():
+            ln = raw_ln.split("#", 1)[0].strip()
+            if not ln:
+                continue
+            lm = re.match(r"lane_speed_class\[\]\s*:\s*([0-9a-zA-Z_]+)", ln, re.IGNORECASE)
+            if lm:
+                cur_lane = lm.group(1).lower()
+                continue
+            vm_lim = re.match(r"limit\[\]\s*:\s*(\d+)", ln, re.IGNORECASE)
+            if vm_lim and cur_lane:
+                val = int(vm_lim.group(1))
+                if cur_lane == "local_road":
+                    out["local_limit"] = val
+                elif cur_lane == "expressway":
+                    out["expressway_limit"] = val
+                elif cur_lane == "motorway":
+                    out["motorway_limit"] = val
+                continue
+            vm_urb = re.match(r"urban_limit\[\]\s*:\s*(\d+)", ln, re.IGNORECASE)
+            if vm_urb and cur_lane == "local_road":
+                out["local_urban"] = int(vm_urb.group(1))
+        break
+    return out
+
+
+def parse_traffic_rules_sii(text: str) -> dict[str, ParsedTrafficRule]:
+    """Parse `def/world/traffic_rules*.sii` into `{rule_id: ParsedTrafficRule}`."""
+    out: dict[str, ParsedTrafficRule] = {}
+    for m in _TRAFFIC_RULE_BLOCK_RE.finditer(text):
+        tid = m.group(1).lower()
+        body = m.group(2)
+        rm = re.search(r'rule\s*:\s*"([^"]+)"', body, re.IGNORECASE)
+        nums = tuple(float(x) for x in re.findall(r"num_params\[\]\s*:\s*([0-9.+-]+)", body))
+        strs = tuple(re.findall(r'str_params\[\]\s*:\s*"([^"]+)"', body))
+        adds = tuple(x.lower() for x in re.findall(r"additional_rules\[\]\s*:\s*traffic_rule\.([0-9a-zA-Z_]+)", body))
+        out[tid] = ParsedTrafficRule(
+            rule_id=tid,
+            rule=rm.group(1).lower() if rm else "",
+            nums=nums,
+            strs=strs,
+            additional_rules=adds,
+        )
+    return out
+
+
+def parse_sign_models_sii(text: str) -> dict[str, ParsedSignModel]:
+    """Parse `def/world/sign*.sii` returning models that reference a `traffic_rule`."""
+    out: dict[str, ParsedSignModel] = {}
+    for m in _SIGN_MODEL_BLOCK_RE.finditer(text):
+        tok = m.group(1).lower()
+        body = m.group(2)
+        tr_m = re.search(r"traffic_rule\s*:\s*traffic_rule\.([0-9a-zA-Z_]+)", body, re.IGNORECASE)
+        if not tr_m:
+            continue
+        nm_m = re.search(r'sign_name\s*:\s*"([^"]*)"', body, re.IGNORECASE)
+        out[tok] = ParsedSignModel(
+            token=tok,
+            name=nm_m.group(1) if nm_m else "",
+            traffic_rule=tr_m.group(1).lower(),
+        )
+    return out
+
+
+def resolve_truck_speed_rule(
+    rule_id: str,
+    traffic_rules: dict[str, ParsedTrafficRule],
+    *,
+    country_info: ParsedCountrySpeedInfo | None = None,
+) -> tuple[int, int, bool, str] | None:
+    """Resolve a sign's `traffic_rule` to `(limit_kmh, raw_limit, is_imperial, rule_kind)` for trucks.
+
+    Returns `None` for non-speed rules, resets/limit_end (0), or speed bumps.
+    Handles:
+    - Direct `speed_limit` rules (e.g. `limit_60`, `limit_60_t`)
+    - Combined car/truck rules (e.g. `limit_80_60` -> prefers truck-specific `limit_60_t`)
+    - `city_start` rules -> uses country's `truck_local_urban` when available
+    - Imperial countries (e.g. UK `imperial_units=True`) -> converts mph to km/h (`round(mph * 1.609344)`)
+    """
+    rid = (rule_id or "").strip().lower()
+    if not rid:
+        return None
+    rdef = traffic_rules.get(rid)
+    if rdef is None:
+        return None
+
+    is_imp = bool(country_info and country_info.imperial_units)
+
+    if rid == "city_start":
+        if country_info is None or country_info.truck_local_urban <= 0:
+            return None
+        raw_val = int(country_info.truck_local_urban)
+        lim_kmh = int(round(raw_val * 1.609344)) if is_imp else raw_val
+        return (lim_kmh, raw_val, is_imp, "city_start")
+
+    if rid in ("speed_bump", "speed_bump2"):
+        return None
+
+    # Check truck-specific additional rule first (e.g. limit_80_60 -> limit_60_t)
+    truck_specific_val: float | None = None
+    for add_id in rdef.additional_rules:
+        ad = traffic_rules.get(add_id)
+        if ad and ad.rule == "speed_limit" and ad.nums and ad.nums[0] > 0:
+            if any("truck" in s.lower() for s in ad.strs):
+                truck_specific_val = ad.nums[0]
+                break
+
+    if truck_specific_val is not None:
+        raw_val = int(round(truck_specific_val))
+        lim_kmh = int(round(raw_val * 1.609344)) if is_imp else raw_val
+        return (lim_kmh, raw_val, is_imp, "speed_sign_truck")
+
+    if rdef.rule == "speed_limit" and rdef.nums and rdef.nums[0] > 0:
+        # Ignore car-only/bus-only rules that explicitly exclude trucks (if any)
+        strs_low = [s.lower() for s in rdef.strs]
+        if strs_low and not any("truck" in s for s in strs_low):
+            # If str_params restricts to specific vehicle classes without truck, skip
+            if any(k in s for s in strs_low for k in ("car", "bus", "train", "tram")):
+                return None
+        raw_val = int(round(rdef.nums[0]))
+        lim_kmh = int(round(raw_val * 1.609344)) if is_imp else raw_val
+        return (lim_kmh, raw_val, is_imp, "speed_sign")
+
+    return None
 
 
 def transform_ppd_point_to_world(

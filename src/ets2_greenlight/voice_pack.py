@@ -38,7 +38,7 @@ TARGET_SAMPLE_RATE = 22050
 TARGET_CHANNELS = 1
 TARGET_SAMPLE_WIDTH = 2
 
-MAX_ZIP_FILES = 64
+MAX_ZIP_FILES = 96
 MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_ZIP_RATIO = 100.0
 MAX_CLIP_DURATION_SEC = 15.0
@@ -74,7 +74,21 @@ CLIP_SCRIPTS_ZH: dict[str, str] = {
     "highway_straight_then_exit_left": "前方沿主路直行，随后从左侧出口驶离高速",
     "highway_straight_then_split_right": "前方沿主路直行，随后右侧高速分流",
     "highway_straight_then_split_left": "前方沿主路直行，随后左侧高速分流",
+    "speed_limit_ahead_10": "前方限速十。",
+    "speed_limit_ahead_20": "前方限速二十。",
+    "speed_limit_ahead_30": "前方限速三十。",
+    "speed_limit_ahead_40": "前方限速四十。",
+    "speed_limit_ahead_50": "前方限速五十。",
+    "speed_limit_ahead_60": "前方限速六十。",
+    "speed_limit_ahead_70": "前方限速七十。",
+    "speed_limit_ahead_80": "前方限速八十。",
+    "speed_limit_ahead_90": "前方限速九十。",
+    "speed_limit_ahead_100": "前方限速一百。",
+    "speed_limit_ahead_110": "前方限速一百一十。",
+    "speed_limit_ahead_120": "前方限速一百二十。",
     "parts/prefix": "绿波建议时速",
+    "parts/ahead_speed_limit": "前方限速",
+    "parts/current_speed_limit": "当前限速",
     "parts/0": "零",
     "parts/1": "一",
     "parts/2": "二",
@@ -86,8 +100,18 @@ CLIP_SCRIPTS_ZH: dict[str, str] = {
     "parts/8": "八",
     "parts/9": "九",
     "parts/10": "十",
+    "parts/100": "百",
     "parts/suffix": "公里",
 }
+
+SPEED_LIMIT_AHEAD_TIERS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120)
+SPEED_LIMIT_AHEAD_CLIP_KEYS = tuple(f"speed_limit_ahead_{v}" for v in SPEED_LIMIT_AHEAD_TIERS)
+SPEED_LIMIT_STITCH_EXTRA_KEYS = (
+    "parts/ahead_speed_limit",
+    "parts/current_speed_limit",
+    "parts/100",
+)
+SPEED_LIMIT_CLIP_KEYS = SPEED_LIMIT_AHEAD_CLIP_KEYS + SPEED_LIMIT_STITCH_EXTRA_KEYS
 
 HIGHWAY_CLIP_KEYS = (
     "highway_exit_right",
@@ -138,7 +162,8 @@ _CLIP_KEY_RE = re.compile(
     r"|highway_(?:exit|split)_(?:second_)?(?:right|left)"
     r"|highway_straight(?:_then_(?:exit|split)_(?:right|left))?"
     r"|highway_keep_(?:left|right)"
-    r"|parts/(prefix|suffix|10|[0-9]))$"
+    r"|speed_limit_(?:ahead|current)_\d{1,3}"
+    r"|parts/(prefix|suffix|ahead_speed_limit|current_speed_limit|100|10|[0-9]))$"
 )
 
 
@@ -183,6 +208,9 @@ class VoicePackInfo:
     def missing_greenwave_action_keys(self) -> list[str]:
         return [k for k in GREENWAVE_ACTION_CLIP_KEYS if k not in self.clips]
 
+    def missing_speed_limit_keys(self) -> list[str]:
+        return [k for k in SPEED_LIMIT_CLIP_KEYS if k not in self.clips]
+
     def missing_stitch_keys(self) -> list[str]:
         return [k for k in STITCH_PART_KEYS if k not in self.clips]
 
@@ -226,6 +254,36 @@ def mandarin_number_tokens(n: int) -> list[str] | None:
     if ones == 0:
         return [str(tens), "10"]
     return [str(tens), "10", str(ones)]
+
+
+def mandarin_speed_limit_tokens(n: int) -> list[str] | None:
+    """Convert integer 1..199 into natural Mandarin speed-limit number tokens.
+
+    Examples:
+      35  -> ['3', '10', '5']           ('三十五')
+      60  -> ['6', '10']                ('六十')
+      100 -> ['1', '100']               ('一百')
+      105 -> ['1', '100', '0', '5']     ('一百零五')
+      110 -> ['1', '100', '1', '10']    ('一百一十')
+      115 -> ['1', '100', '1', '10', '5'] ('一百一十五')
+      120 -> ['1', '100', '2', '10']    ('一百二十')
+      130 -> ['1', '100', '3', '10']    ('一百三十')
+    Out of [1, 199] returns None (never approximates or reads digit-by-digit).
+    """
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > 199:
+        return None
+    if n < 100:
+        return mandarin_number_tokens(n)
+    rem = n - 100
+    if rem == 0:
+        return ["1", "100"]
+    if rem < 10:
+        return ["1", "100", "0", str(rem)]
+    tens = rem // 10
+    ones = rem % 10
+    if ones == 0:
+        return ["1", "100", str(tens), "10"]
+    return ["1", "100", str(tens), "10", str(ones)]
 
 
 def _normalize_clip_key(rel_path_or_stem: str) -> str | None:
@@ -543,6 +601,7 @@ class VoicePackManager:
         self._packs: dict[str, VoicePackInfo] = {}
         self._pcm_cache: dict[tuple[str, str], PcmClip] = {}
         self._stitch_cache: dict[tuple[str, int], PcmClip] = {}
+        self._speed_limit_stitch_cache: dict[tuple[str, str, int], PcmClip] = {}
 
         self.reload_all()
         if auto_bootstrap_builtin:
@@ -560,11 +619,14 @@ class VoicePackManager:
         if pack_id is None:
             self._pcm_cache.clear()
             self._stitch_cache.clear()
+            self._speed_limit_stitch_cache.clear()
         else:
             for k in [k for k in self._pcm_cache if k[0] == pack_id]:
                 del self._pcm_cache[k]
             for k in [k for k in self._stitch_cache if k[0] == pack_id]:
                 del self._stitch_cache[k]
+            for k in [k for k in self._speed_limit_stitch_cache if k[0] == pack_id]:
+                del self._speed_limit_stitch_cache[k]
 
     def reload_all(self) -> None:
         self._packs.clear()
@@ -620,8 +682,9 @@ class VoicePackManager:
         existing = self._packs.get(BUILTIN_PACK_ID)
         if existing is not None:
             # Preserve existing preset voice pack tone homogeneity; do NOT inject mismatched SAPI clips
-            # for optional V2 action phrases (missing new phrases stay cleanly silent until recorded/imported).
-            required_keys = [k for k in CLIP_SCRIPTS_ZH if k not in GREENWAVE_V2_OPTIONAL_ACTION_KEYS]
+            # for optional V2 action phrases or new speed-limit phrases.
+            optional_new = set(GREENWAVE_V2_OPTIONAL_ACTION_KEYS) | set(SPEED_LIMIT_CLIP_KEYS)
+            required_keys = [k for k in CLIP_SCRIPTS_ZH if k not in optional_new]
             needed = [k for k in required_keys if k not in existing.clips]
         else:
             needed = list(CLIP_SCRIPTS_ZH.keys())
@@ -1055,11 +1118,28 @@ class VoicePackManager:
             "    highway_straight_then_split_right.wav-> 前方沿主路直行，随后右侧高速分流",
             "    highway_straight_then_split_left.wav -> 前方沿主路直行，随后左侧高速分流",
             "",
-            "  [数字片段拼接（支持 1~99 自动普通话拼接，如 45=四十五、15=十五、20=二十）]",
-            "    parts/prefix.wav         -> 绿波建议时速",
-            "    parts/0.wav ~ parts/9.wav -> 零、一、二、三、四、五、六、七、八、九",
-            "    parts/10.wav             -> 十",
-            "    parts/suffix.wav         -> 公里",
+            "  [限速辅助提前预告整句（12 档优先独立整句，不念距离/原限速/单位）]",
+            "    speed_limit_ahead_10.wav   -> 前方限速十。",
+            "    speed_limit_ahead_20.wav   -> 前方限速二十。",
+            "    speed_limit_ahead_30.wav   -> 前方限速三十。",
+            "    speed_limit_ahead_40.wav   -> 前方限速四十。",
+            "    speed_limit_ahead_50.wav   -> 前方限速五十。",
+            "    speed_limit_ahead_60.wav   -> 前方限速六十。",
+            "    speed_limit_ahead_70.wav   -> 前方限速七十。",
+            "    speed_limit_ahead_80.wav   -> 前方限速八十。",
+            "    speed_limit_ahead_90.wav   -> 前方限速九十。",
+            "    speed_limit_ahead_100.wav  -> 前方限速一百。",
+            "    speed_limit_ahead_110.wav  -> 前方限速一百一十。",
+            "    speed_limit_ahead_120.wav  -> 前方限速一百二十。",
+            "",
+            "  [数字片段拼接（支持绿波 1~99 及限速 1~199 自动普通话拼接，如 35=三十五、130=一百三十）]",
+            "    parts/prefix.wav              -> 绿波建议时速",
+            "    parts/ahead_speed_limit.wav   -> 前方限速",
+            "    parts/current_speed_limit.wav -> 当前限速",
+            "    parts/0.wav ~ parts/9.wav     -> 零、一、二、三、四、五、六、七、八、九",
+            "    parts/10.wav                  -> 十",
+            "    parts/100.wav                 -> 百",
+            "    parts/suffix.wav              -> 公里",
             "",
             "注意：",
             "  - 支持 WAV / MP3，导入时会自动转为 22050Hz 单声道 16-bit PCM 并统一响度、保留首尾余量。",
@@ -1131,6 +1211,43 @@ class VoicePackManager:
             resolved_label=f"{info.name}:stitch({kmh}={'+'.join(tokens)})",
         )
         self._stitch_cache[cache_key] = clip
+        return clip
+
+    def _stitch_speed_limit_in_pack(self, pack_id: str, prefix_kind: str, kmh: int) -> PcmClip | None:
+        """Stitch `前方限速/当前限速 + 1..199` as a single atomic PCM clip from ONE pack only (never partial prefix)."""
+        tokens = mandarin_speed_limit_tokens(kmh)
+        if tokens is None:
+            return None
+        prefix_key = "parts/ahead_speed_limit" if prefix_kind == "ahead" else "parts/current_speed_limit"
+        cache_key = (pack_id, prefix_kind, kmh)
+        if cache_key in self._speed_limit_stitch_cache:
+            return self._speed_limit_stitch_cache[cache_key]
+        info = self._packs.get(pack_id)
+        if info is None:
+            return None
+        needed_keys = [prefix_key] + [f"parts/{t}" for t in tokens]
+        if not all(k in info.clips for k in needed_keys):
+            return None
+        segments: list[bytes] = []
+        for k in needed_keys:
+            c = self._load_clip_from_pack(pack_id, k)
+            if c is None:
+                return None
+            segments.append(c.pcm_bytes)
+        stitched_pcm = stitch_pcm16_segments(segments, gap_ms=20, fade_ms=6)
+        dur_ms = round((len(stitched_pcm) / 2.0) * 1000.0 / TARGET_SAMPLE_RATE, 1)
+        clip = PcmClip(
+            clip_id=f"speed_limit_{prefix_kind}_{kmh}_stitched",
+            pack_id=pack_id,
+            sample_rate=TARGET_SAMPLE_RATE,
+            channels=TARGET_CHANNELS,
+            sample_width=TARGET_SAMPLE_WIDTH,
+            pcm_bytes=stitched_pcm,
+            duration_ms=dur_ms,
+            source_kind="stitched",
+            resolved_label=f"{info.name}:speed_limit_{prefix_kind}_stitch({kmh}={'+'.join(tokens)})",
+        )
+        self._speed_limit_stitch_cache[cache_key] = clip
         return clip
 
     def available_greenwave_capabilities(self, pack_id: str | None = None) -> tuple[list[int], bool]:
@@ -1230,6 +1347,56 @@ class VoicePackManager:
             elif self.missing_fallback == "same_pack_generic":
                 # Never fabricate a wrong number; only keep visual if speed-specific clip is absent
                 return None
+            return None
+
+        if event == "speed_limit_ahead" and kmh is not None:
+            exact_key = f"speed_limit_ahead_{kmh}"
+            # 1. Active pack exact full sentence (10, 20, ..., 120)
+            clip = self._load_clip_from_pack(pid, exact_key)
+            if clip is not None:
+                return clip
+            # 2. Active pack atomic stitch (1..199, same single voice only, never partial prefix)
+            stitched = self._stitch_speed_limit_in_pack(pid, "ahead", kmh)
+            if stitched is not None:
+                return stitched
+            # 3. Configured fallback to builtin_default
+            if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
+                fb_full = self._load_clip_from_pack(BUILTIN_PACK_ID, exact_key)
+                if fb_full is not None:
+                    return PcmClip(**{**fb_full.__dict__, "source_kind": "fallback"})
+                fb_stitch = self._stitch_speed_limit_in_pack(BUILTIN_PACK_ID, "ahead", kmh)
+                if fb_stitch is not None:
+                    return PcmClip(**{**fb_stitch.__dict__, "source_kind": "fallback"})
+            return None
+
+        if event == "speed_limit_current" and kmh is not None:
+            exact_key = f"speed_limit_current_{kmh}"
+            # 1. Optional exact custom override clip in active pack
+            clip = self._load_clip_from_pack(pid, exact_key)
+            if clip is not None:
+                return clip
+            # 2. Active pack atomic stitch ("当前限速" + 1..199)
+            stitched = self._stitch_speed_limit_in_pack(pid, "current", kmh)
+            if stitched is not None:
+                return stitched
+            # 3. Configured fallback to builtin_default
+            if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
+                fb_full = self._load_clip_from_pack(BUILTIN_PACK_ID, exact_key)
+                if fb_full is not None:
+                    return PcmClip(**{**fb_full.__dict__, "source_kind": "fallback"})
+                fb_stitch = self._stitch_speed_limit_in_pack(BUILTIN_PACK_ID, "current", kmh)
+                if fb_stitch is not None:
+                    return PcmClip(**{**fb_stitch.__dict__, "source_kind": "fallback"})
+            return None
+
+        if event in SPEED_LIMIT_AHEAD_CLIP_KEYS:
+            clip = self._load_clip_from_pack(pid, event)
+            if clip is not None:
+                return clip
+            if self.missing_fallback == "default_voice" and pid != BUILTIN_PACK_ID:
+                fb = self._load_clip_from_pack(BUILTIN_PACK_ID, event)
+                if fb is not None:
+                    return PcmClip(**{**fb.__dict__, "source_kind": "fallback"})
             return None
 
         if event in HIGHWAY_CLIP_KEYS:

@@ -33,6 +33,7 @@ from .voice_pack import PcmClip
 logger = logging.getLogger(__name__)
 
 PRIORITY_GREENWAVE = 5
+PRIORITY_SPEED_LIMIT = 6
 PRIORITY_NAV_EXIT = 7
 PRIORITY_STOP = 10
 
@@ -68,6 +69,7 @@ class _PlayRequest:
     recheck_fn: Callable[[], bool] | None
     on_done: Callable[[AudioPlaybackResult], None] | None
     on_start: Callable[[float, str], None] | None = None
+    tag: str = ""
     cancel_evt: threading.Event = field(default_factory=threading.Event)
 
 
@@ -162,6 +164,7 @@ class VoiceAnnouncer:
         self._stop_event = threading.Event()
         self._active_hwo: ctypes.c_void_p | None = None
         self._active_priority: int = 0
+        self._active_tag: str = ""
         self._active_cancel_evt: threading.Event | None = None
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
@@ -291,6 +294,61 @@ class VoiceAnnouncer:
                 except Exception:
                     pass
 
+    def cancel_by_tag(
+        self,
+        tag: str,
+        *,
+        reason: str = "cancelled_by_tag",
+        abort_active: bool = True,
+    ) -> int:
+        """Cancel ONLY queued (and optionally active) audio requests matching `tag`, never touching other features."""
+        if not tag:
+            return 0
+        dropped: list[_PlayRequest] = []
+        with self._lock:
+            kept: list[_PlayRequest] = []
+            while True:
+                try:
+                    req = self._queue.get_nowait()
+                    if req.tag == tag:
+                        req.cancel_evt.set()
+                        dropped.append(req)
+                    else:
+                        kept.append(req)
+                except queue.Empty:
+                    break
+            for req in kept:
+                try:
+                    self._queue.put_nowait(req)
+                except queue.Full:
+                    break
+
+            if abort_active and self._active_priority > 0 and self._active_tag == tag:
+                if self._active_cancel_evt is not None:
+                    self._active_cancel_evt.set()
+                if _winmm is not None and self._active_hwo is not None:
+                    try:
+                        _winmm.waveOutReset(self._active_hwo)
+                    except Exception:
+                        pass
+
+        for req in dropped:
+            res = AudioPlaybackResult(
+                played=False,
+                reason=reason,
+                request_mono=req.request_mono,
+                clip_label=req.wav.label,
+                priority=req.priority,
+                preempted=False,
+            )
+            self.last_result = res
+            if req.on_done:
+                try:
+                    req.on_done(res)
+                except Exception:
+                    pass
+        return len(dropped)
+
     def trigger_async(
         self,
         *,
@@ -300,6 +358,7 @@ class VoiceAnnouncer:
         on_start: Callable[[float, str], None] | None = None,
         clip: PcmClip | None = None,
         priority: int = PRIORITY_STOP,
+        tag: str = "",
     ) -> bool:
         req_ts = time.monotonic() if request_mono is None else request_mono
         wav_obj = _wav_from_pcm_clip(clip) if clip is not None else self._wav
@@ -395,6 +454,7 @@ class VoiceAnnouncer:
             recheck_fn=recheck_fn,
             on_done=on_done,
             on_start=on_start,
+            tag=tag,
         )
         try:
             self._queue.put_nowait(new_req)
@@ -461,6 +521,7 @@ class VoiceAnnouncer:
                 priority=req.priority,
                 cancel_evt=req.cancel_evt,
                 on_start=req.on_start,
+                tag=req.tag,
             )
             self.last_result = res
             if req.on_done:
@@ -474,10 +535,12 @@ class VoiceAnnouncer:
         priority: int,
         cancel_evt: threading.Event,
         on_start: Callable[[float, str], None] | None,
+        tag: str = "",
     ) -> AudioPlaybackResult:
         if self._dry_run or _winmm is None:
             with self._lock:
                 self._active_priority = priority
+                self._active_tag = tag
                 self._active_cancel_evt = cancel_evt
             try:
                 start_mono = time.monotonic()
@@ -509,6 +572,7 @@ class VoiceAnnouncer:
                 with self._lock:
                     if self._active_cancel_evt is cancel_evt:
                         self._active_priority = 0
+                        self._active_tag = ""
                         self._active_cancel_evt = None
 
         wfx = _WAVEFORMATEX()
@@ -539,6 +603,7 @@ class VoiceAnnouncer:
         with self._lock:
             self._active_hwo = hwo
             self._active_priority = priority
+            self._active_tag = tag
             self._active_cancel_evt = cancel_evt
 
         try:
@@ -609,5 +674,6 @@ class VoiceAnnouncer:
                 if self._active_cancel_evt is cancel_evt:
                     self._active_hwo = None
                     self._active_priority = 0
+                    self._active_tag = ""
                     self._active_cancel_evt = None
             _winmm.waveOutClose(hwo)

@@ -52,7 +52,8 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
     _emit(f"程序根目录: {PROJECT_ROOT}")
     _emit(
         f"配置校验: 通过 (lead={cfg.lead_time_sec}s, latency_comp={cfg.audio_latency_sec}s, "
-        f"stop<{cfg.stop_speed_kmh}km/h for {cfg.stop_hold_sec}s, greenwave={cfg.greenwave_enabled})"
+        f"stop<{cfg.stop_speed_kmh}km/h for {cfg.stop_hold_sec}s, greenwave={cfg.greenwave_enabled}, "
+        f"speed_assist={cfg.speed_assist_enabled}[road={cfg.road_limit_notice_enabled},voice={cfg.road_limit_voice_enabled},overspeed={cfg.overspeed_visual_enabled}])"
     )
     _emit(f"ETS2 进程运行中: {'是' if is_process_running('eurotrucks2.exe') else '否'}")
 
@@ -72,7 +73,9 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
         _emit(
             f"本地地图索引: 就绪 ({idx.index_version_tag}) | "
             f"节点={idx.meta.get('node_count')} 道路={idx.meta.get('road_count')} "
-            f"信号灯路口={idx.meta.get('traffic_light_prefab_count')}"
+            f"信号灯路口={idx.meta.get('traffic_light_prefab_count')} "
+            f"限速标志={idx.meta.get('speed_sign_count', '0')} "
+            f"(提前预警={'可用' if idx.has_speed_signs else '需重建索引'})"
         )
     else:
         _emit(f"本地地图索引: 未就绪 ({idx.load_error}) -> 可运行 --mode build-map 或在界面点击「重建地图索引」")
@@ -91,6 +94,7 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
         _emit(
             f"当前语音包: {pack.name} ({pack.pack_id}) | 片段={len(pack.clips)} | "
             f"绿波动作缺失={pack.missing_greenwave_action_keys()} | "
+            f"限速语音缺失={pack.missing_speed_limit_keys()} | "
             f"缺失核心={pack.missing_core_keys()}"
         )
     else:
@@ -160,25 +164,36 @@ def _cmd_test_audio(cfg: AppConfig, *, event: str = "ready", kmh: int | None = N
         speech_mode=cfg.greenwave_speech_mode,
         legacy_ready_wav=cfg.resolve_path(cfg.audio_path),
     )
-    events_to_play = (
-        ["greenwave_accelerate", "greenwave_hold", "greenwave_decelerate"]
-        if event == "greenwave_v2_all"
-        else [event]
-    )
+    items_to_play: list[tuple[str, int | None]]
+    if event == "greenwave_v2_all":
+        items_to_play = [
+            ("greenwave_accelerate", None),
+            ("greenwave_hold", None),
+            ("greenwave_decelerate", None),
+        ]
+    elif event == "speed_limit_all":
+        items_to_play = [(f"speed_limit_ahead", v) for v in (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120)] + [
+            ("speed_limit_ahead", 35),
+            ("speed_limit_ahead", 130),
+            ("speed_limit_current", 60),
+            ("speed_limit_current", 35),
+        ]
+    else:
+        items_to_play = [(event, kmh if event in ("greenwave_speed", "speed_limit_ahead", "speed_limit_current") else None)]
     announcer = VoiceAnnouncer(cfg.resolve_path(cfg.audio_path), dry_run=False)
     all_ok = True
-    for idx, ev in enumerate(events_to_play):
-        clip = vm.resolve_event(ev, kmh=kmh if ev == "greenwave_speed" else None, speech_mode=speech_mode)
+    for idx, (ev, ev_kmh) in enumerate(items_to_play):
+        clip = vm.resolve_event(ev, kmh=ev_kmh, speech_mode=speech_mode)
         if clip is None:
-            print(f"无可用音频素材: event={ev} kmh={kmh} mode={speech_mode}")
+            print(f"无可用音频素材: event={ev} kmh={ev_kmh} mode={speech_mode}")
             all_ok = False
             continue
-        print(f"正在试听 [{idx + 1}/{len(events_to_play)}]: {clip.resolved_label} ({clip.source_kind}, {clip.duration_ms:.1f} ms)")
+        print(f"正在试听 [{idx + 1}/{len(items_to_play)}]: {clip.resolved_label} ({clip.source_kind}, {clip.duration_ms:.1f} ms)")
         res = announcer.play_blocking_test(clip=clip)
         print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
         if not res.played:
             all_ok = False
-        if idx < len(events_to_play) - 1:
+        if idx < len(items_to_play) - 1:
             time.sleep(0.35)
     return 0 if all_ok else 1
 
@@ -320,6 +335,9 @@ def main(argv: list[str] | None = None) -> int:
             "greenwave_decelerate",
             "greenwave_v2_all",
             "greenwave_speed",
+            "speed_limit_ahead",
+            "speed_limit_current",
+            "speed_limit_all",
         ),
         help="test-audio 试听事件",
     )

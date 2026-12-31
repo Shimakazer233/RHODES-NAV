@@ -145,6 +145,51 @@ class HighwayExitProjectionDiagnostics:
     current_one_way: bool = False
 
 
+@dataclass(frozen=True)
+class MapSpeedSign:
+    uid: int
+    x: float
+    y: float
+    z: float
+    fx: float
+    fz: float
+    limit_kmh: int
+    raw_limit: int = 0
+    is_imperial: bool = False
+    country_id: int = 0
+    rule_kind: str = "speed_sign"
+    model_token: str = ""
+
+
+@dataclass(frozen=True)
+class SpeedLimitProjection:
+    zone_key: str
+    limit_kmh: int
+    raw_limit: int
+    is_imperial: bool
+    country_id: int
+    distance_along_route_m: float
+    world_x: float
+    world_y: float
+    world_z: float
+    lateral_m: float
+    heading_diff_deg: float
+    rule_kind: str
+    model_token: str
+    source: str = "map_speed_sign"
+
+
+@dataclass
+class SpeedLimitProjectionDiagnostics:
+    candidates: list[SpeedLimitProjection]
+    on_route: bool = False
+    matched_segment_index: int | None = None
+    lateral_error_m: float | None = None
+    heading_error_deg: float | None = None
+    discard_reason: str = ""
+    speed_signs_available: bool = False
+
+
 class MapIndex:
     """Fast read-only map topology index backed by SQLite or in-memory fixtures."""
 
@@ -161,6 +206,9 @@ class MapIndex:
         sqlite_path: Path | None = None,
         meta: dict[str, str] | None = None,
         load_error: str = "",
+        speed_signs: list[MapSpeedSign] | None = None,
+        node_ys: dict[int, float] | None = None,
+        country_speed_limits: dict[int, dict[str, Any]] | None = None,
     ) -> None:
         self.game_version = game_version
         self.map_fingerprint = map_fingerprint
@@ -171,6 +219,9 @@ class MapIndex:
 
         # In-memory tables (used for JSON/test fixtures)
         self.nodes: dict[int, tuple[float, float]] = dict(nodes or {})
+        self._node_ys: dict[int, float] = dict(node_ys or {})
+        self._mem_speed_signs: list[MapSpeedSign] = list(speed_signs or [])
+        self._country_speed_limits: dict[int, dict[str, Any]] = dict(country_speed_limits or {})
         self.intersections: list[MapIntersection] = list(intersections or [])
         self._road_lengths: dict[tuple[int, int], float] = dict(road_lengths or {})
         self._uid_to_intersection: dict[int, tuple[MapIntersection, int]] = {}
@@ -190,6 +241,7 @@ class MapIndex:
 
         # Small bounded per-instance caches for SQLite lookups (microsecond per-frame updates!)
         self._node_cache: dict[int, tuple[float, float] | None] = {}
+        self._node_xyz_cache: dict[int, tuple[float, float, float] | None] = {}
         self._prefab_by_node_cache: dict[int, tuple[MapIntersection, int] | None] = {}
         self._road_len_cache: dict[tuple[int, int], float | None] = {}
         self._road_dir_cache: dict[tuple[int, int], tuple[int, int, int, float, int] | None] = {}
@@ -199,17 +251,36 @@ class MapIndex:
         self._nearby_tl_cache: dict[tuple[int, int, int], int] = {}
         self._upstream_ctx_cache: dict[int, tuple[int, float, int]] = {}
         self._has_v21_tables: bool = False
+        self._has_speed_signs: bool = bool(self._mem_speed_signs)
         if self._conn is not None:
             try:
                 tbls = {
                     r[0]
                     for r in self._conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('road_attrs','prefab_attrs')"
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('road_attrs','prefab_attrs','speed_signs','country_speed_limits')"
                     ).fetchall()
                 }
                 self._has_v21_tables = ("road_attrs" in tbls) and ("prefab_attrs" in tbls)
+                self._has_speed_signs = "speed_signs" in tbls
+                if "country_speed_limits" in tbls:
+                    for crow in self._conn.execute(
+                        "SELECT country_id, slug, imperial_units, truck_local_limit, "
+                        "truck_local_urban, truck_expressway_limit, truck_motorway_limit "
+                        "FROM country_speed_limits"
+                    ).fetchall():
+                        self._country_speed_limits[int(crow[0])] = {
+                            "country_id": int(crow[0]),
+                            "slug": str(crow[1]),
+                            "imperial_units": bool(crow[2]),
+                            "truck_local_limit": int(crow[3]),
+                            "truck_local_urban": int(crow[4]),
+                            "truck_expressway_limit": int(crow[5]),
+                            "truck_motorway_limit": int(crow[6]),
+                        }
             except Exception:
                 self._has_v21_tables = False
+                self._has_speed_signs = False
 
         # Per-consumer route continuity tracking (for parallel roads / ramps / overpasses / switchbacks)
         # Maps track_key -> (last_route_hash, last_abs_route_idx)
@@ -221,7 +292,11 @@ class MapIndex:
     def is_loaded(self) -> bool:
         if self._conn is not None and not self.load_error:
             return int(self.meta.get("node_count", "0")) > 0
-        return bool(self.nodes and self.intersections)
+        return bool(self.nodes and (self.intersections or self._mem_speed_signs))
+
+    @property
+    def has_speed_signs(self) -> bool:
+        return bool(self._has_speed_signs)
 
     @property
     def backend_kind(self) -> str:
@@ -285,13 +360,13 @@ class MapIndex:
         game_v = meta.get("game_version", "")
         fp = meta.get("map_fingerprint", "")
 
-        if schema_v != INDEX_SCHEMA_VERSION:
+        if schema_v not in (INDEX_SCHEMA_VERSION, "2.1"):
             return cls(meta=meta, load_error=f"schema_mismatch:{schema_v}!={INDEX_SCHEMA_VERSION}")
-        if parser_v != PARSER_VERSION:
+        if parser_v not in (PARSER_VERSION, "ets2_v907_ppd25_v4"):
             return cls(meta=meta, load_error=f"parser_mismatch:{parser_v}!={PARSER_VERSION}")
         if expected_version and game_v and game_v != expected_version:
             return cls(meta=meta, load_error=f"game_version_mismatch:{game_v}!={expected_version}")
-        if expected_fingerprint and fp and fp != expected_fingerprint:
+        if expected_fingerprint and fp and fp != expected_fingerprint and schema_v == INDEX_SCHEMA_VERSION:
             return cls(meta=meta, load_error=f"map_fingerprint_mismatch:{fp}!={expected_fingerprint}")
 
         return cls(
@@ -395,6 +470,218 @@ class MapIndex:
             self._node_cache.clear()
         self._node_cache[uid] = res
         return res
+
+    def get_node_xyz(self, uid: int) -> tuple[float, float, float] | None:
+        if self._conn is None:
+            xy = self.nodes.get(uid)
+            if xy is None:
+                return None
+            return (xy[0], float(self._node_ys.get(uid, 0.0)), xy[1])
+        if uid in self._node_xyz_cache:
+            return self._node_xyz_cache[uid]
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT x, y, z FROM nodes WHERE uid = ?", (u64_to_i64(uid),)
+            ).fetchone()
+        res = (float(row[0]), float(row[1]), float(row[2])) if row else None
+        if len(self._node_xyz_cache) > 24000:
+            self._node_xyz_cache.clear()
+        self._node_xyz_cache[uid] = res
+        return res
+
+    def get_country_speed_info(self, country_id: int) -> dict[str, Any] | None:
+        return self._country_speed_limits.get(int(country_id))
+
+    def _query_speed_signs_bbox(
+        self,
+        min_x: float,
+        max_x: float,
+        min_z: float,
+        max_z: float,
+    ) -> list[MapSpeedSign]:
+        if self._conn is not None:
+            if not self._has_speed_signs:
+                return []
+            with self._db_lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT uid, x, y, z, fx, fz, limit_kmh, raw_limit, is_imperial,
+                           country_id, rule_kind, model_token
+                    FROM speed_signs
+                    WHERE x BETWEEN ? AND ? AND z BETWEEN ? AND ?
+                    """,
+                    (min_x, max_x, min_z, max_z),
+                ).fetchall()
+            return [
+                MapSpeedSign(
+                    uid=i64_to_u64(int(r[0])),
+                    x=float(r[1]),
+                    y=float(r[2]),
+                    z=float(r[3]),
+                    fx=float(r[4]),
+                    fz=float(r[5]),
+                    limit_kmh=int(r[6]),
+                    raw_limit=int(r[7]),
+                    is_imperial=bool(r[8]),
+                    country_id=int(r[9]),
+                    rule_kind=str(r[10]),
+                    model_token=str(r[11]),
+                )
+                for r in rows
+            ]
+        return [
+            s
+            for s in self._mem_speed_signs
+            if min_x <= s.x <= max_x and min_z <= s.z <= max_z
+        ]
+
+    def project_ahead_speed_limits(
+        self,
+        route_nodes: list[RouteNode],
+        truck_x: float,
+        truck_y: float,
+        truck_z: float,
+        forward_x: float,
+        forward_z: float,
+        *,
+        route_hash: str = "",
+        max_distance_m: float = 380.0,
+        max_lateral_m: float = 15.0,
+        max_heading_diff_deg: float = 35.0,
+        max_height_diff_m: float = 4.5,
+    ) -> SpeedLimitProjectionDiagnostics:
+        """Project directional speed-limit signs strictly along the active navigation route.
+
+        Excludes parallel frontage roads/ramps (lateral > 15m), opposite carriageways
+        (sign heading diff > 35 deg), and overpass/underpass layers (|dy| > 4.5m).
+        """
+        if not self.is_loaded or not self._has_speed_signs:
+            return SpeedLimitProjectionDiagnostics(
+                candidates=[],
+                on_route=False,
+                discard_reason="speed_signs_unavailable",
+                speed_signs_available=False,
+            )
+        if len(route_nodes) < 2:
+            return SpeedLimitProjectionDiagnostics(
+                candidates=[],
+                on_route=False,
+                discard_reason="no_active_route",
+                speed_signs_available=True,
+            )
+
+        coords, best_local_i, best_abs_i, proj_t, best_lat, best_ang, _hit_ratio, err = (
+            self._project_truck_route_window(
+                route_nodes,
+                truck_x,
+                truck_z,
+                forward_x,
+                forward_z,
+                route_hash=route_hash,
+                track_key="speed_assist",
+                lookahead_nodes=120,
+            )
+        )
+        if err or best_lat > 18.0 or best_ang > 50.0 or len(coords) < 2:
+            return SpeedLimitProjectionDiagnostics(
+                candidates=[],
+                on_route=False,
+                matched_segment_index=best_abs_i if not err else None,
+                lateral_error_m=round(best_lat, 2) if math.isfinite(best_lat) else None,
+                heading_error_deg=round(best_ang, 1) if math.isfinite(best_ang) else None,
+                discard_reason=err or "off_route_or_heading_mismatch",
+                speed_signs_available=True,
+            )
+
+        raw_hits: list[SpeedLimitProjection] = []
+        acc_dist = 0.0
+
+        for i in range(best_local_i, len(coords) - 1):
+            _, uid1, x1, z1, _ = coords[i]
+            _, uid2, x2, z2, _ = coords[i + 1]
+            dx, dz = x2 - x1, z2 - z1
+            chord = math.hypot(dx, dz)
+            if chord < 0.5:
+                continue
+            arc_len, _ = self._segment_arc_length(uid1, x1, z1, uid2, x2, z2)
+            p1_xyz = self.get_node_xyz(uid1)
+            p2_xyz = self.get_node_xyz(uid2)
+            y1 = p1_xyz[1] if p1_xyz is not None else truck_y
+            y2 = p2_xyz[1] if p2_xyz is not None else truck_y
+
+            seg_start_s = acc_dist - (proj_t * arc_len if i == best_local_i else 0.0)
+            pad = max_lateral_m + 3.0
+            min_x, max_x = min(x1, x2) - pad, max(x1, x2) + pad
+            min_z, max_z = min(z1, z2) - pad, max(z1, z2) + pad
+            signs = self._query_speed_signs_bbox(min_x, max_x, min_z, max_z)
+
+            ux_seg, uz_seg = dx / chord, dz / chord
+            for sg in signs:
+                if sg.limit_kmh <= 0:
+                    continue
+                u = ((sg.x - x1) * dx + (sg.z - z1) * dz) / (chord * chord)
+                if u < -0.05 or u > 1.05:
+                    continue
+                u_c = max(0.0, min(1.0, u))
+                px, pz = x1 + u_c * dx, z1 + u_c * dz
+                py = y1 + u_c * (y2 - y1)
+                if abs(sg.y - py) > max_height_diff_m:
+                    continue
+                lat = math.hypot(sg.x - px, sg.z - pz)
+                if lat > max_lateral_m:
+                    continue
+                ang = angle_between_xz_deg(sg.fx, sg.fz, ux_seg, uz_seg)
+                if ang > max_heading_diff_deg:
+                    continue
+                dist_along = seg_start_s + u_c * arc_len
+                if dist_along <= 1.0 or dist_along > max_distance_m:
+                    continue
+                dir_bucket = int(round((math.atan2(sg.fx, sg.fz) + math.pi) / (math.pi / 4.0))) % 8
+                zkey = f"{sg.rule_kind}:{int(round(px / 18.0))}:{int(round(pz / 18.0))}:d{dir_bucket}:l{sg.limit_kmh}"
+                raw_hits.append(
+                    SpeedLimitProjection(
+                        zone_key=zkey,
+                        limit_kmh=sg.limit_kmh,
+                        raw_limit=sg.raw_limit or sg.limit_kmh,
+                        is_imperial=sg.is_imperial,
+                        country_id=sg.country_id,
+                        distance_along_route_m=round(dist_along, 2),
+                        world_x=sg.x,
+                        world_y=sg.y,
+                        world_z=sg.z,
+                        lateral_m=round(lat, 2),
+                        heading_diff_deg=round(ang, 1),
+                        rule_kind=sg.rule_kind,
+                        model_token=sg.model_token,
+                        source="map_city_start" if sg.rule_kind == "city_start" else "map_speed_sign",
+                    )
+                )
+
+            acc_dist += arc_len * (1.0 - proj_t if i == best_local_i else 1.0)
+            if acc_dist > max_distance_m + 30.0:
+                break
+
+        # Merge paired left/right signs placed side-by-side for the same limit (< 15m apart)
+        raw_hits.sort(key=lambda c: c.distance_along_route_m)
+        merged: list[SpeedLimitProjection] = []
+        for cand in raw_hits:
+            if (
+                merged
+                and merged[-1].limit_kmh == cand.limit_kmh
+                and abs(cand.distance_along_route_m - merged[-1].distance_along_route_m) <= 15.0
+            ):
+                continue
+            merged.append(cand)
+
+        return SpeedLimitProjectionDiagnostics(
+            candidates=merged,
+            on_route=True,
+            matched_segment_index=best_abs_i,
+            lateral_error_m=round(best_lat, 2),
+            heading_error_deg=round(best_ang, 1),
+            discard_reason="",
+            speed_signs_available=True,
+        )
 
     def get_intersection_for_node(self, uid: int) -> tuple[MapIntersection, int] | None:
         if self._conn is None:

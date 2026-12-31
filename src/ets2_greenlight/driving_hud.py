@@ -28,6 +28,7 @@ from .models import (
     EngineFrame,
     HighwayExitAdvice,
     PreviewSlot,
+    SpeedAssistSnapshot,
     TrafficLightState,
 )
 
@@ -488,6 +489,585 @@ def format_minimal_greenwave(frame: EngineFrame) -> str:
     return ""
 
 
+def format_speed_ahead_distance_zh(dist_m: float | None) -> str:
+    """Format along-route ahead distance as '前方 XXX 米' with smooth progressive rounding."""
+    if dist_m is None:
+        return ""
+    d = max(0.0, float(dist_m))
+    if d >= 100.0:
+        val = int(round(d / 10.0) * 10)
+    elif d >= 30.0:
+        val = int(round(d / 5.0) * 5)
+    else:
+        val = max(1, int(round(d)))
+    return f"前方 {val} 米"
+
+
+def _hex_to_rgb(h: str) -> tuple[int, int, int]:
+    s = h.lstrip("#")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _render_speed_sign_ring_photo(
+    diameter_px: int,
+    bg_hex: str,
+    *,
+    overspeed_ring: bool = False,
+) -> tk.PhotoImage:
+    """Render an anti-aliased circular road speed-limit sign background (zero external deps).
+
+    Uses 4x4 supersampling for crisp, true-circular geometry at any DPI:
+    - Outer subtle dark contrast border (+ optional soft overspeed halo)
+    - Continuous bold crimson-red ring (~10% of diameter)
+    - Pure white circular interior
+    """
+    d = max(36, int(round(diameter_px)))
+    pad = max(4, int(round(d * 0.11))) if overspeed_ring else max(2, int(round(d * 0.05)))
+    sz = d + pad * 2
+    cx = (sz - 1) / 2.0
+    cy = (sz - 1) / 2.0
+
+    r_outer = d / 2.0
+    ring_thick = max(3.5, d * 0.105)
+    r_inner = r_outer - ring_thick
+    r_border = r_outer + max(1.0, d * 0.025)
+    r_halo = r_border + (pad * 0.72 if overspeed_ring else 0.0)
+
+    bg_r, bg_g, bg_b = _hex_to_rgb(bg_hex)
+    red_r, red_g, red_b = (217, 30, 42)         # #D91E2A standard traffic-sign red
+    white_r, white_g, white_b = (255, 255, 255)
+    border_r, border_g, border_b = (16, 22, 30)  # subtle dark contrast rim
+    halo_r, halo_g, halo_b = (255, 90, 95)       # soft silent overspeed outer ring
+
+    img = tk.PhotoImage(width=sz, height=sz)
+    rows: list[str] = []
+    # 4x4 subpixel offsets
+    sub = (-0.375, -0.125, 0.125, 0.375)
+
+    for y in range(sz):
+        row_colors: list[str] = []
+        dy0 = y - cy
+        for x in range(sz):
+            dx0 = x - cx
+            dist_c = (dx0 * dx0 + dy0 * dy0) ** 0.5
+            # Fast interior/exterior short-circuits (keeps render < 3 ms!)
+            if dist_c <= r_inner - 1.0:
+                row_colors.append("#FFFFFF")
+                continue
+            if dist_c >= r_inner + 1.0 and dist_c <= r_outer - 1.0:
+                row_colors.append("#D91E2A")
+                continue
+            if dist_c >= (r_halo if overspeed_ring else r_border) + 1.2:
+                row_colors.append(bg_hex)
+                continue
+
+            acc_r = 0.0
+            acc_g = 0.0
+            acc_b = 0.0
+            for sy in sub:
+                dy = dy0 + sy
+                for sx in sub:
+                    dx = dx0 + sx
+                    dist = (dx * dx + dy * dy) ** 0.5
+                    if dist <= r_inner:
+                        acc_r += white_r
+                        acc_g += white_g
+                        acc_b += white_b
+                    elif dist <= r_outer:
+                        acc_r += red_r
+                        acc_g += red_g
+                        acc_b += red_b
+                    elif dist <= r_border:
+                        acc_r += border_r
+                        acc_g += border_g
+                        acc_b += border_b
+                    elif overspeed_ring and dist <= r_halo:
+                        t = max(0.0, 1.0 - (dist - r_border) / max(1e-3, r_halo - r_border))
+                        a = 0.65 * t
+                        acc_r += halo_r * a + bg_r * (1.0 - a)
+                        acc_g += halo_g * a + bg_g * (1.0 - a)
+                        acc_b += halo_b * a + bg_b * (1.0 - a)
+                    else:
+                        acc_r += bg_r
+                        acc_g += bg_g
+                        acc_b += bg_b
+            rr = int(round(acc_r / 16.0))
+            gg = int(round(acc_g / 16.0))
+            bb = int(round(acc_b / 16.0))
+            row_colors.append(f"#{rr:02x}{gg:02x}{bb:02x}")
+        rows.append("{" + " ".join(row_colors) + "}")
+    img.put(" ".join(rows))
+    return img
+
+
+def draw_speed_limit_sign_on_canvas(
+    canvas: tk.Canvas,
+    cx: float,
+    cy: float,
+    diameter_px: int,
+    limit_kmh: int,
+    bg_hex: str,
+    *,
+    overspeed_ring: bool = False,
+    photo_cache: dict[tuple[int, str, bool], tk.PhotoImage] | None = None,
+) -> tuple[int, int]:
+    """Draw a true circular speed-limit sign (red ring, white fill, bold black centered digits only).
+
+    Automatically scales font size for 2-digit vs 3-digit limits and centers by actual glyph bbox
+    so digits never touch the red ring at any DPI. Returns `(img_item_id, text_item_id)`.
+    """
+    d = max(36, int(round(diameter_px)))
+    ckey = (d, bg_hex, bool(overspeed_ring))
+    if photo_cache is not None and ckey in photo_cache:
+        photo = photo_cache[ckey]
+    else:
+        photo = _render_speed_sign_ring_photo(d, bg_hex, overspeed_ring=overspeed_ring)
+        if photo_cache is not None:
+            if len(photo_cache) > 24:
+                photo_cache.clear()
+            photo_cache[ckey] = photo
+
+    img_id = canvas.create_image(cx, cy, image=photo, anchor=tk.CENTER)
+    num_str = str(int(limit_kmh))
+    # Pixel-sized negative font ensures DPI-consistent glyph height inside the white inner circle
+    inner_d = d * 0.78
+    if len(num_str) >= 3:
+        font_px = max(12, int(round(inner_d * 0.44)))
+    elif len(num_str) == 2:
+        font_px = max(14, int(round(inner_d * 0.58)))
+    else:
+        font_px = max(15, int(round(inner_d * 0.62)))
+
+    txt_id = canvas.create_text(
+        cx,
+        cy,
+        text=num_str,
+        fill="#111418",
+        font=("Arial", -font_px, "bold"),
+        anchor=tk.CENTER,
+    )
+    # Fine-tune centering using actual rendered glyph bbox (compensates font ascent/descent)
+    bbox = canvas.bbox(txt_id)
+    if bbox is not None:
+        bx1, by1, bx2, by2 = bbox
+        # Shrink slightly if a wide 3-digit string still approaches the inner red ring
+        max_w = inner_d * 0.86
+        if (bx2 - bx1) > max_w and font_px > 11:
+            scale_down = max_w / max(1.0, float(bx2 - bx1))
+            font_px = max(11, int(font_px * scale_down))
+            canvas.itemconfig(txt_id, font=("Arial", -font_px, "bold"))
+            bbox = canvas.bbox(txt_id)
+        if bbox is not None:
+            bx1, by1, bx2, by2 = bbox
+            gcx = (bx1 + bx2) / 2.0
+            gcy = (by1 + by2) / 2.0
+            canvas.move(txt_id, cx - gcx, cy - gcy)
+    return (img_id, txt_id)
+
+
+def draw_speed_transition_arrow(
+    canvas: tk.Canvas,
+    x1: float,
+    x2: float,
+    cy: float,
+    *,
+    color: str = HUD_FG_MAIN,
+    stroke_px: float = 3.0,
+) -> None:
+    """Draw a clean horizontal right-pointing vector arrow outside the circular speed signs."""
+    head_len = max(6.0, (x2 - x1) * 0.36)
+    head_half_h = max(4.5, head_len * 0.68)
+    shaft_end = x2 - head_len * 0.72
+    canvas.create_line(x1, cy, shaft_end, cy, fill=color, width=stroke_px, capstyle=tk.ROUND)
+    canvas.create_polygon(
+        x2, cy,
+        x2 - head_len, cy - head_half_h,
+        x2 - head_len * 0.78, cy,
+        x2 - head_len, cy + head_half_h,
+        fill=color,
+        outline="",
+    )
+
+
+class SpeedLimitHudOverlay:
+    """Dedicated top-right translucent borderless HUD for road speed-limit signs and silent overspeed visual.
+
+    - Strictly hidden (withdrawn, zero residual blank panel) whenever `hud_mode == "hidden"`.
+    - Shares existing click-through, non-activating topmost, scale, opacity, and unlockable drag UX.
+    - Ahead mode: top centered '前方 XXX 米', bottom row '[current sign] → [new sign]'.
+    - Current / Overspeed mode: single circular sign in-place (with subtle red outer halo when overspeeding).
+    """
+
+    BASE_DIAMETER_PX = 56
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        cfg: AppConfig,
+        *,
+        on_config_changed: Callable[[], None] | None = None,
+        on_open_settings: Callable[[], None] | None = None,
+        on_edit_mode_changed: Callable[[bool], None] | None = None,
+    ) -> None:
+        self.root = root
+        self.cfg = cfg
+        self.on_config_changed = on_config_changed
+        self.on_open_settings = on_open_settings
+        self.on_edit_mode_changed = on_edit_mode_changed
+
+        self._active = False
+        self._edit_mode = False
+        self._target_visible = False
+        self._window_mapped = False
+        self._current_alpha = 0.0
+        self._fade_job: str | None = None
+        self._drag_origin: tuple[int, int, int, int] | None = None
+        self._last_snap: SpeedAssistSnapshot | None = None
+        self._last_render_sig: tuple[object, ...] | None = None
+        self._photo_cache: dict[tuple[int, str, bool], tk.PhotoImage] = {}
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg=HUD_BG)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.0)
+
+        self._outer = tk.Frame(
+            self.win,
+            bg=HUD_BG,
+            highlightbackground=HUD_BORDER_IDLE,
+            highlightthickness=1,
+        )
+        self._outer.pack(fill=tk.BOTH, expand=True)
+
+        self._body = tk.Frame(self._outer, bg=HUD_BG)
+        self._body.pack(fill=tk.BOTH, expand=True)
+
+        self._dist_lbl = tk.Label(
+            self._body,
+            text="",
+            bg=HUD_BG,
+            fg=HUD_FG_MAIN,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            anchor="center",
+        )
+        self._canvas = tk.Canvas(
+            self._body,
+            width=76,
+            height=76,
+            bg=HUD_BG,
+            highlightthickness=0,
+        )
+        self._canvas.pack()
+
+        self._edit_hint = tk.Label(
+            self._body,
+            text="限速牌 · 拖动定位",
+            bg="#10273D",
+            fg=HUD_CYAN,
+            font=("Microsoft YaHei UI", 7),
+            anchor="center",
+        )
+
+        self._bind_events()
+        self.win.update_idletasks()
+        apply_win32_overlay_styles(
+            self.win,
+            click_through=bool(self.cfg.hud_click_through),
+            no_activate=True,
+        )
+        self.win.withdraw()
+
+    def _s(self, px: float) -> int:
+        return max(1, int(round(px * self.cfg.hud_scale)))
+
+    def _bind_events(self) -> None:
+        for w in (self.win, self._outer, self._body, self._dist_lbl, self._canvas, self._edit_hint):
+            w.bind("<ButtonPress-1>", self._on_drag_start)
+            w.bind("<B1-Motion>", self._on_drag_motion)
+            w.bind("<ButtonRelease-1>", self._on_drag_end)
+            w.bind("<Button-3>", self._on_right_click)
+
+    def _on_drag_start(self, event: tk.Event) -> None:
+        if not self._edit_mode:
+            return
+        self._drag_origin = (event.x_root, event.y_root, self.win.winfo_x(), self.win.winfo_y())
+
+    def _on_drag_motion(self, event: tk.Event) -> None:
+        if not self._edit_mode or self._drag_origin is None:
+            return
+        ox, oy, wx, wy = self._drag_origin
+        nx = wx + (event.x_root - ox)
+        ny = wy + (event.y_root - oy)
+        self.cfg.speed_hud_x = int(nx)
+        self.cfg.speed_hud_y = int(ny)
+        self.win.geometry(f"+{int(nx)}+{int(ny)}")
+
+    def _on_drag_end(self, _event: tk.Event) -> None:
+        if not self._edit_mode or self._drag_origin is None:
+            return
+        self._drag_origin = None
+        self.cfg.save()
+        if self.on_config_changed:
+            self.on_config_changed()
+
+    def _on_right_click(self, _event: tk.Event) -> None:
+        if self._edit_mode and self.on_edit_mode_changed:
+            self.set_edit_mode(False)
+
+    def _compute_anchor_pos(self) -> tuple[int, int]:
+        self.win.update_idletasks()
+        req_w = max(80, self.win.winfo_reqwidth())
+        if int(self.cfg.speed_hud_x) >= 0:
+            return (int(self.cfg.speed_hud_x), int(self.cfg.speed_hud_y))
+        sw = max(640, self.root.winfo_screenwidth())
+        x = max(20, sw - req_w - 36)
+        y = max(16, int(self.cfg.speed_hud_y))
+        return (x, y)
+
+    def _reposition(self) -> None:
+        x, y = self._compute_anchor_pos()
+        self.win.geometry(f"+{x}+{y}")
+
+    def activate(self, *, edit_mode: bool = False) -> None:
+        self._active = True
+        self.set_edit_mode(edit_mode)
+
+    def deactivate(self) -> None:
+        self._active = False
+        self._edit_mode = False
+        self._target_visible = False
+        if self._fade_job is not None:
+            try:
+                self.root.after_cancel(self._fade_job)
+            except Exception:
+                pass
+            self._fade_job = None
+        self._current_alpha = 0.0
+        if self.win.winfo_exists():
+            self.win.attributes("-alpha", 0.0)
+            self.win.withdraw()
+        self._window_mapped = False
+
+    def set_edit_mode(self, enabled: bool) -> None:
+        self._edit_mode = bool(enabled)
+        if not self.win.winfo_exists():
+            return
+        if self._edit_mode and self.cfg.speed_assist_enabled:
+            self._outer.config(highlightbackground=HUD_BORDER_EDIT, highlightthickness=2)
+            self._edit_hint.pack(fill=tk.X, pady=(self._s(3), 0))
+            apply_win32_overlay_styles(self.win, click_through=False, no_activate=False)
+            self.render_snapshot(
+                self._last_snap
+                if (self._last_snap is not None and self._last_snap.hud_mode != "hidden")
+                else SpeedAssistSnapshot(
+                    enabled=True,
+                    road_notice_enabled=True,
+                    hud_mode="ahead",
+                    hud_primary_limit_kmh=80,
+                    hud_ahead_limit_kmh=60,
+                    hud_ahead_distance_m=300.0,
+                )
+            )
+            self._set_target_visible(True)
+        else:
+            self._outer.config(highlightbackground=HUD_BORDER_IDLE, highlightthickness=1)
+            self._edit_hint.pack_forget()
+            apply_win32_overlay_styles(
+                self.win,
+                click_through=bool(self.cfg.hud_click_through),
+                no_activate=True,
+            )
+            if self._active and self._last_snap is not None:
+                self.update_snapshot(self._last_snap)
+            else:
+                self._set_target_visible(False)
+
+    def apply_settings(self) -> None:
+        if not self.win.winfo_exists():
+            return
+        self._last_render_sig = None
+        self._photo_cache.clear()
+        if not self._edit_mode:
+            apply_win32_overlay_styles(
+                self.win,
+                click_through=bool(self.cfg.hud_click_through),
+                no_activate=True,
+            )
+        if self._last_snap is not None and self._last_snap.hud_mode != "hidden":
+            self.render_snapshot(self._last_snap)
+        if self._target_visible and self._window_mapped:
+            self._current_alpha = float(self.cfg.hud_opacity)
+            self.win.attributes("-alpha", self._current_alpha)
+
+    def reset_position(self) -> None:
+        self.cfg.speed_hud_x = -1
+        self.cfg.speed_hud_y = 40
+        self._reposition()
+
+    def render_snapshot(self, sa: SpeedAssistSnapshot) -> None:
+        """Render the circular speed-limit HUD synchronously (also used for offline preview captures)."""
+        mode = sa.hud_mode
+        if mode == "hidden" or sa.hud_primary_limit_kmh is None:
+            self._dist_lbl.pack_forget()
+            self._canvas.delete("all")
+            self._last_render_sig = ("hidden",)
+            return
+
+        d_px = self._s(self.BASE_DIAMETER_PX)
+        pad_x = self._s(10)
+        pad_y = self._s(8)
+        self._body.pack_configure(padx=pad_x, pady=pad_y)
+        self._dist_lbl.config(font=("Microsoft YaHei UI", max(9, int(round(10 * self.cfg.hud_scale))), "bold"))
+
+        dist_text = format_speed_ahead_distance_zh(sa.hud_ahead_distance_m) if mode == "ahead" else ""
+        sig = (
+            mode,
+            int(sa.hud_primary_limit_kmh),
+            int(sa.hud_ahead_limit_kmh) if sa.hud_ahead_limit_kmh is not None else None,
+            dist_text,
+            bool(sa.hud_overspeed_emphasis),
+            d_px,
+        )
+        if sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
+
+        self._canvas.delete("all")
+        sign_margin = max(6, int(round(d_px * 0.14)))
+
+        if mode == "ahead" and sa.hud_ahead_limit_kmh is not None:
+            self._dist_lbl.config(text=dist_text, fg=HUD_FG_MAIN)
+            self._dist_lbl.pack(side=tk.TOP, fill=tk.X, pady=(0, self._s(4)))
+            self._canvas.pack_forget()
+            self._canvas.pack(side=tk.TOP)
+
+            arrow_gap = max(24, int(round(d_px * 0.56)))
+            cw = d_px * 2 + arrow_gap + sign_margin * 2
+            ch = d_px + sign_margin * 2
+            self._canvas.config(width=cw, height=ch, bg=HUD_BG)
+
+            cy = ch / 2.0
+            cx1 = sign_margin + d_px / 2.0
+            cx2 = cw - sign_margin - d_px / 2.0
+            draw_speed_limit_sign_on_canvas(
+                self._canvas,
+                cx1,
+                cy,
+                d_px,
+                int(sa.hud_primary_limit_kmh),
+                HUD_BG,
+                overspeed_ring=bool(sa.hud_overspeed_emphasis),
+                photo_cache=self._photo_cache,
+            )
+            ax1 = cx1 + d_px / 2.0 + max(5.0, d_px * 0.10)
+            ax2 = cx2 - d_px / 2.0 - max(5.0, d_px * 0.10)
+            draw_speed_transition_arrow(
+                self._canvas,
+                ax1,
+                ax2,
+                cy,
+                color=HUD_FG_MAIN,
+                stroke_px=max(2.2, d_px * 0.055),
+            )
+            draw_speed_limit_sign_on_canvas(
+                self._canvas,
+                cx2,
+                cy,
+                d_px,
+                int(sa.hud_ahead_limit_kmh),
+                HUD_BG,
+                overspeed_ring=False,
+                photo_cache=self._photo_cache,
+            )
+            if not self._edit_mode:
+                self._outer.config(highlightbackground=HUD_AMBER if sa.hud_overspeed_emphasis else HUD_BORDER_IDLE)
+        else:
+            # Single sign in-place (entry / raise / overspeed)
+            self._dist_lbl.pack_forget()
+            self._canvas.pack_forget()
+            self._canvas.pack(side=tk.TOP)
+
+            cw = d_px + sign_margin * 2
+            ch = d_px + sign_margin * 2
+            self._canvas.config(width=cw, height=ch, bg=HUD_BG)
+            draw_speed_limit_sign_on_canvas(
+                self._canvas,
+                cw / 2.0,
+                ch / 2.0,
+                d_px,
+                int(sa.hud_primary_limit_kmh),
+                HUD_BG,
+                overspeed_ring=(mode == "overspeed" or bool(sa.hud_overspeed_emphasis)),
+                photo_cache=self._photo_cache,
+            )
+            if not self._edit_mode:
+                self._outer.config(highlightbackground=HUD_RED if mode == "overspeed" else HUD_BORDER_IDLE)
+
+        if self._edit_mode and self.cfg.speed_assist_enabled:
+            self._edit_hint.pack_forget()
+            self._edit_hint.pack(side=tk.TOP, fill=tk.X, pady=(self._s(3), 0))
+
+        self._reposition()
+
+    def update_snapshot(self, sa: SpeedAssistSnapshot) -> None:
+        self._last_snap = sa
+        if not self._active or not self.win.winfo_exists():
+            return
+        if self._edit_mode and self.cfg.speed_assist_enabled:
+            if sa.hud_mode != "hidden":
+                self.render_snapshot(sa)
+            self._set_target_visible(True)
+            return
+
+        visible = bool(sa.enabled and sa.hud_mode != "hidden" and sa.hud_primary_limit_kmh is not None)
+        if visible:
+            self.render_snapshot(sa)
+        self._set_target_visible(visible)
+
+    def _set_target_visible(self, visible: bool) -> None:
+        self._target_visible = visible
+        target_alpha = float(self.cfg.hud_opacity) if visible else 0.0
+        if visible and not self._window_mapped:
+            self._reposition()
+            self.win.attributes("-alpha", max(0.02, self._current_alpha))
+            show_win32_no_activate(self.win)
+            apply_win32_overlay_styles(
+                self.win,
+                click_through=(not self._edit_mode) and bool(self.cfg.hud_click_through),
+                no_activate=not self._edit_mode,
+            )
+            self._window_mapped = True
+        if abs(self._current_alpha - target_alpha) > 0.015 or (not visible and self._window_mapped):
+            if self._fade_job is None:
+                self._fade_job = self.root.after(20, self._step_fade)
+
+    def _step_fade(self) -> None:
+        self._fade_job = None
+        if not self.win.winfo_exists():
+            return
+        target = float(self.cfg.hud_opacity) if (self._active and self._target_visible) else 0.0
+        if target > self._current_alpha:
+            step = max(0.10, target / 6.0)
+            self._current_alpha = min(target, self._current_alpha + step)
+        else:
+            step = max(0.08, float(self.cfg.hud_opacity) / 8.0)
+            self._current_alpha = max(0.0, self._current_alpha - step)
+
+        self.win.attributes("-alpha", round(self._current_alpha, 3))
+        if self._current_alpha <= 0.01 and target == 0.0:
+            self.win.withdraw()
+            self._window_mapped = False
+            return
+        if abs(self._current_alpha - target) > 0.015:
+            self._fade_job = self.root.after(33, self._step_fade)
+
+    def destroy(self) -> None:
+        self.deactivate()
+        if self.win.winfo_exists():
+            self.win.destroy()
+
+
 class DrivingHudOverlay:
     """Borderless, translucent, click-through minimalist HUD for in-game driving."""
 
@@ -540,6 +1120,15 @@ class DrivingHudOverlay:
             no_activate=True,
         )
         self.win.withdraw()
+
+        # Independent top-right speed-limit sign overlay (zero overlap with TL/Highway HUD!)
+        self.speed_hud = SpeedLimitHudOverlay(
+            root,
+            cfg,
+            on_config_changed=on_config_changed,
+            on_open_settings=on_open_settings,
+            on_edit_mode_changed=on_edit_mode_changed,
+        )
 
     @property
     def is_active(self) -> bool:
@@ -900,9 +1489,11 @@ class DrivingHudOverlay:
         self.set_edit_mode(edit_mode)
         self.win.geometry(f"+{int(self.cfg.hud_x)}+{int(self.cfg.hud_y)}")
         self._render_current()
+        self.speed_hud.activate(edit_mode=edit_mode)
 
     def deactivate(self) -> None:
         """Completely disable and hide driving HUD overlay."""
+        self.speed_hud.deactivate()
         self._active = False
         self._edit_mode = False
         self._target_visible = False
@@ -938,9 +1529,11 @@ class DrivingHudOverlay:
                 self._render_current()
         if self.on_edit_mode_changed:
             self.on_edit_mode_changed(self._edit_mode)
+        self.speed_hud.set_edit_mode(self._edit_mode)
 
     def apply_settings(self) -> None:
         """Apply updated scale, opacity, position, and click-through config live."""
+        self.speed_hud.apply_settings()
         if not self.win.winfo_exists():
             return
         self._apply_scale()
@@ -959,6 +1552,7 @@ class DrivingHudOverlay:
         self.cfg.hud_x = 40
         self.cfg.hud_y = 40
         self.cfg.hud_scale = 1.0
+        self.speed_hud.reset_position()
         self.cfg.save()
         self.apply_settings()
         if self.on_config_changed:
@@ -1033,11 +1627,13 @@ class DrivingHudOverlay:
         if should_show:
             self._render_frame_content(frame)
         self._set_target_visible(should_show)
+        self.speed_hud.update_snapshot(frame.speed_assist)
 
     def render_frame_for_preview(self, frame: EngineFrame) -> None:
         """Render a frame synchronously (used for automated verification & HUD rendering captures)."""
         self._last_frame = frame
         self._render_frame_content(frame)
+        self.speed_hud.render_snapshot(frame.speed_assist)
         self.win.update_idletasks()
 
     def _render_current(self) -> None:
@@ -1309,6 +1905,7 @@ class DrivingHudOverlay:
         self._sync_notice_and_hint_packing()
 
     def destroy(self) -> None:
+        self.speed_hud.destroy()
         self.deactivate()
         if self.win.winfo_exists():
             self.win.destroy()

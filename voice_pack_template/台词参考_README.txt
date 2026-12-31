@@ -36,11 +36,28 @@ RHODES NAV · 欧卡 2 信号灯助手 —— 自定义语音包模板
     highway_straight_then_split_right.wav-> 前方沿主路直行，随后右侧高速分流
     highway_straight_then_split_left.wav -> 前方沿主路直行，随后左侧高速分流
 
-  [数字片段拼接（支持 1~99 自动普通话拼接，如 45=四十五、15=十五、20=二十）]
-    parts/prefix.wav         -> 绿波建议时速
-    parts/0.wav ~ parts/9.wav -> 零、一、二、三、四、五、六、七、八、九
-    parts/10.wav             -> 十
-    parts/suffix.wav         -> 公里
+  [限速辅助提前预告整句（12 档优先独立整句，不念距离/原限速/单位）]
+    speed_limit_ahead_10.wav   -> 前方限速十。
+    speed_limit_ahead_20.wav   -> 前方限速二十。
+    speed_limit_ahead_30.wav   -> 前方限速三十。
+    speed_limit_ahead_40.wav   -> 前方限速四十。
+    speed_limit_ahead_50.wav   -> 前方限速五十。
+    speed_limit_ahead_60.wav   -> 前方限速六十。
+    speed_limit_ahead_70.wav   -> 前方限速七十。
+    speed_limit_ahead_80.wav   -> 前方限速八十。
+    speed_limit_ahead_90.wav   -> 前方限速九十。
+    speed_limit_ahead_100.wav  -> 前方限速一百。
+    speed_limit_ahead_110.wav  -> 前方限速一百一十。
+    speed_limit_ahead_120.wav  -> 前方限速一百二十。
+
+  [数字片段拼接（支持绿波 1~99 及限速 1~199 自动普通话拼接，如 35=三十五、130=一百三十）]
+    parts/prefix.wav              -> 绿波建议时速
+    parts/ahead_speed_limit.wav   -> 前方限速
+    parts/current_speed_limit.wav -> 当前限速
+    parts/0.wav ~ parts/9.wav     -> 零、一、二、三、四、五、六、七、八、九
+    parts/10.wav                  -> 十
+    parts/100.wav                 -> 百
+    parts/suffix.wav              -> 公里
 
 注意：
   - 支持 WAV / MP3，导入时会自动转为 22050Hz 单声道 16-bit PCM 并统一响度、保留首尾余量。

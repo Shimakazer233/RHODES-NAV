@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.2.0-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.3.0-beta portable Windows x64 ZIP (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.2.0-beta_win64/`, audits cleanliness and 36-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.2.0-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.2.0-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.3.0-beta_win64/`, audits cleanliness and 51-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.3.0-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.3.0-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -21,10 +21,14 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ets2_greenlight.voice_pack import CLIP_SCRIPTS_ZH, GREENWAVE_ACTION_CLIP_KEYS
+from ets2_greenlight.voice_pack import (
+    CLIP_SCRIPTS_ZH,
+    GREENWAVE_ACTION_CLIP_KEYS,
+    SPEED_LIMIT_CLIP_KEYS,
+)
 
 
-RELEASE_VERSION = "v1.2.0-beta"
+RELEASE_VERSION = "v1.3.0-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -73,21 +77,30 @@ README_PORTABLE_ZH = f"""=======================================================
   关闭语音后仍可单独保留高速可视化 HUD。
 
 【旧版本升级与地图索引自动重建说明】
-- {RELEASE_VERSION} 将本地地图索引升级至 Schema v2.1（ets2_v907_ppd25_v4），增量写入道路等级、
-  车道数与 Prefab 分岔拓扑。
-- 如从 v1.0.1-beta / v1.0.0-beta 覆盖升级或沿用旧版 data\\map_index_v2.sqlite，程序启动时会自动
-  检测旧索引版本已更新，在主界面状态栏及极简悬浮窗弹出提示，并在后台自动重建新版地图索引（约
-  15～20 秒），全程无需手动操作，也不影响你的个人配置、自定义语音包与已安装的游戏插件。
-- 升级配置时仅自动升级旧默认参数，完整保留你主动修改过的自定义提前量或语音设置。
+- {RELEASE_VERSION} 将本地地图索引升级至 Schema v2.2（ets2_v907_ppd25_v5），在保留道路等级与
+  Prefab 分岔拓扑基础上，新增 32,571 个带方向/高度的限速标志与国家卡车/英制限速定义。
+- 如从旧版覆盖升级，软件启动兼容读取原有地图索引（旧版 v2.1 仍可使用红绿灯与高速导航），
+  如需启用限速辅助前方降限预告，在「语音与地图」点击「重建地图索引」（约 17 秒）即可升级
+  至 Schema v2.2；全程不影响你的个人配置、自定义语音包与已安装的游戏插件。
+- 升级配置时保留你主动修改过的所有自定义参数；限速辅助总开关默认关闭，需手动勾选开启。
 
 【驾驶模式快捷键】
 - Ctrl + Alt + L ：解锁 / 锁定极简悬浮窗（解锁后可拖动移动、滚轮缩放、Shift+滚轮调透明度）
 - Ctrl + Alt + S ：随时呼出 / 收起完整设置与开发窗口（也可点任务栏图标恢复）
 
+【限速辅助说明（默认关闭，需手动勾选开启）】
+- 设置入口：打开主界面「限速辅助」卡片，勾选总开关「限速辅助」后可独立选择：
+  1. 道路限速提示（前方降限预告 + 右上角双圆限速牌 + 未预告时的入段降限提示），其下包含独立的「限速语音播报」子开关（默认开启；关闭后保留全部视觉提示，仅禁用限速相关语音）
+  2. 超速视觉提醒（仅按当前已生效限速触发无声圆形限速牌，持续超速计时结束后自动隐藏并锁定静默）
+- 参数可调：超速容忍值（默认 5 km/h，0–20）、入段显示时长（默认 5 s，2–10）、超速显示时长（默认 8 s，3–15）。
+- 提前预警数据来源：基于本机游戏地图 Schema v2.2 索引中的带方向/高度限速标志与国家卡车/英制定义沿导航路线匹配；
+  首次使用或从旧索引升级时请在「语音与地图」点击「后台重建地图索引」以启用前方降限预告。
+
 【自定义语音包】
 - 打开完整设置窗口 -> 点击「语音与地图」即可「导入语音包」或「替换这一条」
 - 支持本机离线 WAV / MP3 / 文件夹 / ZIP，绝不上传个人录音，绝不删除原文件
-- 内置 36 条默认中文语音（含 3 条绿波 V2 动作短句与 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
+- 内置 51 条默认中文语音（含 12 档限速预告整句、3 条限速拼接短语、3 条绿波 V2 动作短句与 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
+- 独立试听限速辅助语音：双击本目录的 `试听限速辅助语音.bat`（或命令行运行 `RHODES_NAV.exe --mode test-audio --event speed_limit_all`）
 - 独立试听绿波 V2 三条语音：双击本目录的 `试听绿波V2语音.bat`（或命令行运行 `RHODES_NAV.exe --mode test-audio --event greenwave_v2_all`）
 
 【安全卸载与独立更新游戏插件】
@@ -99,7 +112,7 @@ README_PORTABLE_ZH = f"""=======================================================
 【合规、开源许可、语音来源与隐私说明】
 - 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
 - 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
-- 内置默认中文语音（36 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
+- 内置默认中文语音（51 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
   提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
 - 第三方组件与开源许可详见 docs\\THIRD_PARTY_LICENSES.md。
@@ -153,6 +166,12 @@ def _audit_release_dir(release_dir: Path) -> None:
         raise RuntimeError("Release audit failed: default_config.json contains hardcoded personal path")
     if cfg_data.get("highway_exit_config_version") != 2:
         raise RuntimeError("Release audit failed: default_config.json missing Phase 3 highway config v2")
+    if cfg_data.get("speed_assist_enabled") is not False:
+        raise RuntimeError("Release audit failed: default_config.json must have speed_assist_enabled=false")
+    if cfg_data.get("road_limit_notice_enabled") is not True or cfg_data.get("road_limit_voice_enabled") is not True:
+        raise RuntimeError("Release audit failed: default_config.json road limit notice/voice defaults invalid")
+    if cfg_data.get("overspeed_visual_enabled") is not True:
+        raise RuntimeError("Release audit failed: default_config.json overspeed_visual_enabled must default to true")
 
     # Verify required portable assets exist
     required = [
@@ -163,6 +182,7 @@ def _audit_release_dir(release_dir: Path) -> None:
         "data/voice_packs/builtin_default/manifest.json",
         "data/voice_packs/builtin_default/AUDIO_PROVENANCE.json",
         "试听绿波V2语音.bat",
+        "试听限速辅助语音.bat",
         "voice_pack_template/manifest.json",
         "voice_pack_template/台词参考_README.txt",
         "vendor/ets2la_sdk_1.62/ets2la_plugin.dll",
@@ -175,7 +195,7 @@ def _audit_release_dir(release_dir: Path) -> None:
         if not (release_dir / r).exists():
             raise RuntimeError(f"Release audit failed: missing required asset {r}")
 
-    # Verify ALL 36 builtin default voice clips exist in manifest AND processed/*.wav!
+    # Verify ALL 51 builtin default voice clips exist in manifest AND processed/*.wav!
     builtin_dir = release_dir / "data" / "voice_packs" / "builtin_default"
     manifest_data = json.loads((builtin_dir / "manifest.json").read_text(encoding="utf-8"))
     clips_map = manifest_data.get("clips", {})
@@ -187,6 +207,9 @@ def _audit_release_dir(release_dir: Path) -> None:
     for k in GREENWAVE_ACTION_CLIP_KEYS:
         if k not in clips_map:
             raise RuntimeError(f"Release audit failed: missing V2 green wave action clip: {k}")
+    for k in SPEED_LIMIT_CLIP_KEYS:
+        if k not in clips_map:
+            raise RuntimeError(f"Release audit failed: missing speed limit clip: {k}")
     for k, meta in clips_map.items():
         rel_p = meta.get("rel_processed", "")
         if not rel_p or not (builtin_dir / rel_p).exists():
@@ -238,7 +261,7 @@ def main() -> int:
     (RELEASE_DIR / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "config" / "config.example.json", RELEASE_DIR / "config" / "default_config.json")
 
-    # Builtin default voice pack (36 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
+    # Builtin default voice pack (51 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
     builtin_dst = RELEASE_DIR / "data" / "voice_packs" / "builtin_default"
     _copy_clean_tree(
         ROOT / "data" / "voice_packs" / "builtin_default",
@@ -287,8 +310,17 @@ def main() -> int:
         "pause\r\n",
         encoding="utf-8",
     )
+    (RELEASE_DIR / "试听限速辅助语音.bat").write_text(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "echo === 试听 RHODES NAV 限速辅助 12 档整句及拼接样例 (HachiMic kimi) ===\r\n"
+        "\"%~dp0RHODES_NAV.exe\" --mode test-audio --event speed_limit_all\r\n"
+        "pause\r\n",
+        encoding="utf-8",
+    )
 
-    # 3. Audit cleanliness & 36-clip completeness before zipping
+    # 3. Audit cleanliness & 51-clip completeness before zipping
     _audit_release_dir(RELEASE_DIR)
     print(f"发布目录合规、洁净与 {len(CLIP_SCRIPTS_ZH)} 条语音完整性检查: 通过")
 

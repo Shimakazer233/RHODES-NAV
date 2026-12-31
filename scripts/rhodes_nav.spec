@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller onedir spec for RHODES NAV v1.2.0-beta (Windows x64)."""
+"""PyInstaller onedir spec for RHODES NAV v1.3.0-beta (Windows x64)."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
@@ -91,5 +91,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="RHODES_NAV_v1.2.0-beta_win64",
+    name="RHODES_NAV_v1.3.0-beta_win64",
 )

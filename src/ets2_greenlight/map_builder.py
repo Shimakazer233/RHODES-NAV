@@ -22,31 +22,41 @@ import time
 from typing import Callable
 
 from .config import PROJECT_ROOT
+from .geometry import semaphore_direction_xz
 from .scs_archive import LayeredScsFs, ScsArchive
 from .scs_map_parser import (
     TRAFFIC_LIGHT_SEMAPHORE_TYPES,
+    ParsedCountrySpeedInfo,
     ParsedPpd,
     ParsedRoadLook,
+    ParsedSign,
+    ParsedSignModel,
+    ParsedTrafficRule,
     RoadAttrFlags,
     RoadClass,
     classify_prefab_kind_flags,
     is_sane_traffic_light_intervals,
     parse_country_id_from_sui,
+    parse_country_sui_info,
+    parse_country_truck_speed_limits_sii,
     parse_ppd,
     parse_prefab_def_sii,
     parse_road_looks_sii,
     parse_sector_base,
     parse_semaphore_profiles_sii,
+    parse_sign_models_sii,
+    parse_traffic_rules_sii,
     resolve_effective_road_class,
     resolve_semaphore_profile_timing,
+    resolve_truck_speed_rule,
     transform_ppd_point_to_world,
 )
 
 
 logger = logging.getLogger(__name__)
 
-INDEX_SCHEMA_VERSION = "2.1"
-PARSER_VERSION = "ets2_v907_ppd25_v4"
+INDEX_SCHEMA_VERSION = "2.2"
+PARSER_VERSION = "ets2_v907_ppd25_v5"
 _DLC_PROBE_CACHE_VERSION = 1
 
 # Fallback prefixes used ONLY when an archive cannot be opened/probed cleanly
@@ -430,6 +440,31 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             arms_json TEXT NOT NULL,
             ppd_path TEXT NOT NULL
         );
+
+        CREATE TABLE country_speed_limits (
+            country_id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL,
+            imperial_units INTEGER NOT NULL,
+            truck_local_limit INTEGER NOT NULL,
+            truck_local_urban INTEGER NOT NULL,
+            truck_expressway_limit INTEGER NOT NULL,
+            truck_motorway_limit INTEGER NOT NULL
+        );
+
+        CREATE TABLE speed_signs (
+            uid INTEGER PRIMARY KEY,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            z REAL NOT NULL,
+            fx REAL NOT NULL,
+            fz REAL NOT NULL,
+            limit_kmh INTEGER NOT NULL,
+            raw_limit INTEGER NOT NULL,
+            is_imperial INTEGER NOT NULL,
+            country_id INTEGER NOT NULL,
+            rule_kind TEXT NOT NULL,
+            model_token TEXT NOT NULL
+        );
         """
     )
 
@@ -441,6 +476,7 @@ def _create_sqlite_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_roads_end ON roads(end_uid);
         CREATE INDEX idx_prefab_nodes_pf ON prefab_nodes(prefab_uid);
         CREATE INDEX idx_prefabs_tl_xz ON prefabs(has_traffic_light, x, z);
+        CREATE INDEX idx_speed_signs_xz ON speed_signs(x, z);
         """
     )
 
@@ -551,12 +587,14 @@ class MapIndexBuilder:
                 if self._cancel_event.is_set():
                     raise InterruptedError("cancelled_by_user")
 
-                # 1. Load prefab_model -> .ppd path mapping, road_look defs, semaphore profiles, and country IDs
-                _emit("解析 Prefab、道路等级、国家与信号灯配时定义", 5, 100)
+                # 1. Load prefab_model -> .ppd path mapping, road_look defs, semaphore profiles, traffic_rules, signs, and country defs
+                _emit("解析 Prefab、道路等级、限速标志、国家与信号灯配时定义", 5, 100)
                 _, def_files = fs.list_dir_merged("def/world")
                 prefab_def_map: dict[str, str] = {}
                 road_look_map: dict[str, ParsedRoadLook] = {}
                 semaphore_profiles: dict[str, dict[str, object]] = {}
+                traffic_rules_map: dict[str, ParsedTrafficRule] = {}
+                sign_models_map: dict[str, ParsedSignModel] = {}
                 for df in sorted(def_files):
                     if df.startswith("prefab") and df.endswith(".sii"):
                         raw = fs.read_bytes(f"def/world/{df}")
@@ -572,16 +610,41 @@ class MapIndexBuilder:
                             semaphore_profiles.update(
                                 parse_semaphore_profiles_sii(raw.decode("utf-8", errors="replace"))
                             )
+                    elif df.startswith("traffic_rules") and (df.endswith(".sii") or df.endswith(".sui")):
+                        raw = fs.read_bytes(f"def/world/{df}")
+                        if raw:
+                            traffic_rules_map.update(parse_traffic_rules_sii(raw.decode("utf-8", errors="replace")))
+                    elif df.startswith("sign") and (df.endswith(".sii") or df.endswith(".sui")):
+                        raw = fs.read_bytes(f"def/world/{df}")
+                        if raw:
+                            sign_models_map.update(parse_sign_models_sii(raw.decode("utf-8", errors="replace")))
 
                 country_id_map: dict[int, str] = {}
+                country_speed_map: dict[int, ParsedCountrySpeedInfo] = {}
                 _, c_files = fs.list_dir_merged("def/country")
                 for cf in c_files:
                     if cf.endswith(".sui"):
                         raw_c = fs.read_bytes(f"def/country/{cf}")
                         if raw_c:
-                            cid = parse_country_id_from_sui(raw_c.decode("utf-8", errors="replace"))
+                            slug = cf[:-4].lower()
+                            cid, is_imp = parse_country_sui_info(raw_c.decode("utf-8", errors="replace"))
                             if cid is not None:
-                                country_id_map[cid] = cf[:-4].lower()
+                                country_id_map[cid] = slug
+                                sl_raw = fs.read_bytes(f"def/country/{slug}/speed_limits.sii")
+                                lims = (
+                                    parse_country_truck_speed_limits_sii(sl_raw.decode("utf-8", errors="replace"))
+                                    if sl_raw
+                                    else {"local_limit": 0, "local_urban": 0, "expressway_limit": 0, "motorway_limit": 0}
+                                )
+                                country_speed_map[cid] = ParsedCountrySpeedInfo(
+                                    country_id=cid,
+                                    slug=slug,
+                                    imperial_units=is_imp,
+                                    truck_local_limit=lims["local_limit"],
+                                    truck_local_urban=lims["local_urban"],
+                                    truck_expressway_limit=lims["expressway_limit"],
+                                    truck_motorway_limit=lims["motorway_limit"],
+                                )
 
                 # 2. Enumerate .base sectors
                 _, map_files = fs.list_dir_merged(f"map/{map_module}")
@@ -630,6 +693,25 @@ class MapIndexBuilder:
                     # (~400k nodes * ~48B tuple is ~48MB RAM, freed right after build!)
                     node_coords: dict[int, tuple[float, float, float, float, int]] = {}
                     raw_prefabs = []
+                    raw_signs: list[ParsedSign] = []
+                    sign_node_orient: dict[int, tuple[float, float, float, int]] = {}  # node_uid -> (y, fx, fz, cid)
+
+                    if country_speed_map:
+                        cur.executemany(
+                            "INSERT OR REPLACE INTO country_speed_limits VALUES (?,?,?,?,?,?,?)",
+                            [
+                                (
+                                    ci.country_id,
+                                    ci.slug,
+                                    1 if ci.imperial_units else 0,
+                                    ci.truck_local_limit,
+                                    ci.truck_local_urban,
+                                    ci.truck_expressway_limit,
+                                    ci.truck_motorway_limit,
+                                )
+                                for ci in country_speed_map.values()
+                            ],
+                        )
 
                     for idx, fname in enumerate(base_files, start=1):
                         if self._cancel_event.is_set():
@@ -714,6 +796,20 @@ class MapIndexBuilder:
                         )
 
                         raw_prefabs.extend(sec.prefabs)
+                        if sec.signs:
+                            needed_sign_nodes: set[int] = set()
+                            for sg in sec.signs:
+                                if sg.model_token in sign_models_map:
+                                    raw_signs.append(sg)
+                                    needed_sign_nodes.add(sg.node_uid)
+                            if needed_sign_nodes:
+                                for n in sec.nodes:
+                                    if n.uid in needed_sign_nodes:
+                                        c_id = (n.flags >> 8) & 0xFF
+                                        if c_id == 0:
+                                            c_id = (n.flags >> 16) & 0xFF
+                                        sfx, sfz = semaphore_direction_xz(n.qw, n.qx, n.qy, n.qz, "-z")
+                                        sign_node_orient[n.uid] = (n.y, sfx, sfz, c_id)
                         if idx % 20 == 0 or idx == len(base_files):
                             _emit(f"已解析扇区 {idx}/{len(base_files)}", 10 + idx, total_steps)
 
@@ -867,12 +963,66 @@ class MapIndexBuilder:
                         prefab_node_rows,
                     )
 
+                    # 3b. Resolve directional speed limit signs (including city_start urban limits & imperial conversion)
+                    speed_sign_rows = []
+                    seen_sign_uids: set[int] = set()
+                    for sg in raw_signs:
+                        if sg.uid in seen_sign_uids:
+                            continue
+                        seen_sign_uids.add(sg.uid)
+                        sdef = sign_models_map.get(sg.model_token)
+                        if sdef is None:
+                            continue
+                        orient = sign_node_orient.get(sg.node_uid)
+                        if orient is None:
+                            # Fallback to node_coords if sign node lives in another sector
+                            nc = node_coords.get(sg.node_uid)
+                            if nc is None:
+                                continue
+                            sfx, sfz = semaphore_direction_xz(nc[2], 0.0, nc[3], 0.0, "-z")
+                            sy, cid = sg.y, nc[4]
+                        else:
+                            sy, sfx, sfz, cid = orient
+                        if math.hypot(sfx, sfz) < 1e-4:
+                            continue
+                        cinfo = country_speed_map.get(cid)
+                        resolved = resolve_truck_speed_rule(
+                            sdef.traffic_rule,
+                            traffic_rules_map,
+                            country_info=cinfo,
+                        )
+                        if resolved is None:
+                            continue
+                        lim_kmh, raw_lim, is_imp, rkind = resolved
+                        speed_sign_rows.append(
+                            (
+                                u64_to_i64(sg.uid),
+                                round(sg.x, 2),
+                                round(sy, 2),
+                                round(sg.z, 2),
+                                round(sfx, 5),
+                                round(sfz, 5),
+                                int(lim_kmh),
+                                int(raw_lim),
+                                1 if is_imp else 0,
+                                int(cid),
+                                rkind,
+                                sg.model_token,
+                            )
+                        )
+                    if speed_sign_rows:
+                        cur.executemany(
+                            "INSERT OR REPLACE INTO speed_signs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            speed_sign_rows,
+                        )
+
                     _emit("建立 SQLite 索引并校验完整性", len(base_files) + 17, total_steps)
                     _create_sqlite_indexes(conn)
 
                     node_count = cur.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
                     road_count = cur.execute("SELECT COUNT(*) FROM roads").fetchone()[0]
                     prefab_count = cur.execute("SELECT COUNT(*) FROM prefabs").fetchone()[0]
+                    speed_sign_count = cur.execute("SELECT COUNT(*) FROM speed_signs").fetchone()[0]
 
                     build_sec = round(time.monotonic() - t0, 3)
                     meta_items = {
@@ -890,6 +1040,7 @@ class MapIndexBuilder:
                         "road_count": str(road_count),
                         "prefab_count": str(prefab_count),
                         "traffic_light_prefab_count": str(tl_prefab_count),
+                        "speed_sign_count": str(speed_sign_count),
                         "build_sec": str(build_sec),
                         "built_at_local": datetime.now().isoformat(timespec="seconds"),
                     }

@@ -50,6 +50,19 @@ class AppConfig:
     highway_straight_voice_enabled: bool = True
     always_on_top: bool = True
 
+    # Speed limit assist (independent module; master default False for safe upgrade)
+    speed_assist_enabled: bool = False
+    road_limit_notice_enabled: bool = True
+    road_limit_voice_enabled: bool = True
+    overspeed_visual_enabled: bool = True
+    overspeed_tolerance_kmh: float = 5.0
+    road_limit_display_sec: float = 5.0
+    overspeed_display_sec: float = 8.0
+    speed_assist_debug_log_enabled: bool = False
+    speed_assist_debug_log_dir: str = "logs/speed_assist"
+    speed_hud_x: int = -1
+    speed_hud_y: int = 40
+
     # Highway exit & interchange advance notice parameters (1:1 game-world meters)
     highway_exit_config_version: int = 2
     highway_exit_lead_mode: str = "dynamic"  # "dynamic" | "fixed"
@@ -232,6 +245,18 @@ class AppConfig:
         if not (300.0 <= self.highway_hud_show_distance_m <= 1800.0):
             raise ValueError(
                 f"highway_hud_show_distance_m out of range [300, 1800]: {self.highway_hud_show_distance_m}"
+            )
+        if not (0.0 <= self.overspeed_tolerance_kmh <= 20.0):
+            raise ValueError(
+                f"overspeed_tolerance_kmh out of range [0, 20]: {self.overspeed_tolerance_kmh}"
+            )
+        if not (2.0 <= self.road_limit_display_sec <= 10.0):
+            raise ValueError(
+                f"road_limit_display_sec out of range [2, 10]: {self.road_limit_display_sec}"
+            )
+        if not (3.0 <= self.overspeed_display_sec <= 15.0):
+            raise ValueError(
+                f"overspeed_display_sec out of range [3, 15]: {self.overspeed_display_sec}"
             )
 
     def to_dict(self) -> dict[str, Any]:

@@ -27,7 +27,7 @@ Operates completely independently of traffic-light matching, timing, A/B preview
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 from .config import AppConfig
 from .geometry import heading_turns_to_forward_xz
@@ -713,6 +713,7 @@ class HighwayExitController:
         route: RouteSnapshot,
         *,
         voice_available_fn: Callable[[str], bool] | None = None,
+        degradation_arbiter: Any = None,
     ) -> HighwayExitAdvice:
         """Main 10 Hz entry point called by CoreEngine."""
         if not self.cfg.highway_exit_enabled:
@@ -729,6 +730,15 @@ class HighwayExitController:
         if route.rerouted or (self._last_route_hash and route.route_hash != self._last_route_hash):
             self.reset(clear_spoken=True)
         self._last_route_hash = route.route_hash
+
+        if degradation_arbiter is not None and degradation_arbiter.is_globally_degraded:
+            rsn = degradation_arbiter.global_block_reason or "degraded_pure_sdk"
+            _deg, deg_edge, _rec = degradation_arbiter.evaluate_highway_exit_blocked(rsn)
+            # Edge-triggered cancel ONLY when transitioning from active -> degraded (NEVER repeats per frame!)
+            return self._inactive(
+                rsn if rsn == "compat_mode_pure_sdk" else f"degraded:{rsn}",
+                cancel_audio=bool(deg_edge and self._was_active),
+            )
 
         if not self.map_index.is_loaded or not self.map_index.has_highway_topology:
             reason = (
@@ -751,10 +761,24 @@ class HighwayExitController:
             route_hash=route.route_hash,
             max_lookahead_m=lookahead,
         )
+        if degradation_arbiter is not None:
+            deg_hw, deg_edge, rec_edge, deg_rsn = degradation_arbiter.evaluate_highway_exit(diag)
+            if rec_edge:
+                # Reset transient tracking on clean recovery without replaying historical exits
+                self.reset(clear_spoken=False)
+            if deg_hw:
+                # Edge-triggered cancel ONLY when actively presenting/queued on transition frame (NEVER per-frame spam!)
+                return self._inactive(
+                    f"degraded:{deg_rsn or diag.discard_reason}",
+                    cancel_audio=bool(deg_edge and self._was_active),
+                    matched_route_node_idx=diag.matched_segment_index,
+                    current_road_class=diag.current_road_class,
+                )
+
         if not diag.on_route:
             return self._inactive(
                 diag.discard_reason or "off_route",
-                cancel_audio=True,
+                cancel_audio=bool(self._was_active),
                 matched_route_node_idx=diag.matched_segment_index,
                 current_road_class=diag.current_road_class,
             )

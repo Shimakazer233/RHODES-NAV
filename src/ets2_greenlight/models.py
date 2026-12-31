@@ -586,6 +586,31 @@ class SpeedAssistSnapshot:
 
 
 @dataclass
+class DynamicDegradationSnapshot:
+    overall_mode: str = "full_map"  # forced_pure_sdk | no_map_index | degraded_pure_sdk | partial_degraded | partial_map_cautious | full_map
+    index_mode: str = "complete"  # complete | partial_isolated | unloaded | compat_mode_pure_sdk
+    unknown_override_risk: str = "none"  # none | same_file_shadowed | cross_file_possible
+    cross_file_policy: str = "conservative"  # conservative | cautious_partial
+    preview_mode: str = "full"  # forced_pure_sdk | degraded_sdk | cautious | full
+    highway_exit_mode: str = "full"  # forced_pure_sdk | degraded_sdk | truncated | cautious | full
+    speed_ahead_mode: str = "full"  # forced_pure_sdk | degraded_sdk | truncated | cautious | full
+    static_timing_allowed: bool = True
+    preview_reason: str = ""
+    highway_exit_reason: str = ""
+    speed_ahead_reason: str = ""
+    preview_safe_dist_m: float | None = None
+    highway_safe_dist_m: float | None = None
+    speed_safe_dist_m: float | None = None
+    in_untrusted_sector: bool = False
+    recovery_progress_sec: float = 0.0
+    recovery_progress_dist_m: float = 0.0
+    cross_file_risk_preserved: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class EngineFrame:
     timestamp_mono: float
     session_id: str
@@ -601,6 +626,7 @@ class EngineFrame:
     highway_exit: HighwayExitAdvice = field(default_factory=HighwayExitAdvice)
     speed_assist: SpeedAssistSnapshot = field(default_factory=SpeedAssistSnapshot)
     audio_event: dict[str, Any] | None = None
+    degradation: DynamicDegradationSnapshot = field(default_factory=DynamicDegradationSnapshot)
 
     def to_dict(self, *, compact: bool = False, include_route_snapshot: bool = False) -> dict[str, Any]:
         return {
@@ -618,4 +644,5 @@ class EngineFrame:
             "highway_exit": self.highway_exit.to_dict(),
             "speed_assist": self.speed_assist.to_dict(),
             "audio_event": self.audio_event,
+            "degradation": self.degradation.to_dict(),
         }

@@ -14,6 +14,7 @@ Completely independent of stop detection, voice toggle, and the 100m near-field 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from .config import AppConfig
 from .geometry import (
@@ -22,7 +23,7 @@ from .geometry import (
     relative_longitudinal_lateral,
     semaphore_direction_xz,
 )
-from .map_index import MapIndex, RouteIntersectionProjection
+from .map_index import MapIndex, RouteIntersectionProjection, RouteProjectionDiagnostics
 from .matcher import SpatialCluster, cluster_semaphores
 from .models import (
     ChannelStatus,
@@ -330,10 +331,26 @@ class IntersectionPreviewEngine:
         match: TargetMatchResult,
         timing_estimator: TimingEstimator,
         is_stopped: bool,
-    ) -> tuple[PreviewState | None, str, float | None]:
+        *,
+        degradation_arbiter: Any = None,
+    ) -> tuple[PreviewState | None, str, float | None, bool]:
+        if degradation_arbiter is not None and degradation_arbiter.is_globally_degraded:
+            rsn = degradation_arbiter.global_block_reason or "degraded_pure_sdk"
+            if route.status == ChannelStatus.ONLINE and len(route.nodes) >= 2:
+                degradation_arbiter.evaluate_preview(
+                    RouteProjectionDiagnostics(
+                        projections=[],
+                        discard_reason=rsn,
+                        corridor_safe_dist_m=0.0,
+                        corridor_break_reason=rsn,
+                        truncated_by_integrity=True,
+                    )
+                )
+            return (None, rsn, None, False)
+
         if not self.map_index.is_loaded or route.status != ChannelStatus.ONLINE or not route.nodes:
             reason = self.map_index.load_error or ("no_active_route" if route.status != ChannelStatus.ONLINE else "map_index_unloaded")
-            return (None, reason, None)
+            return (None, reason, None, True)
 
         fx, fz = heading_turns_to_forward_xz(telemetry.heading_turns)
         diag = self.map_index.project_ahead_intersections_detailed(
@@ -346,9 +363,18 @@ class IntersectionPreviewEngine:
             route_hash=route.route_hash,
             signalized_only=True,
         )
+        if degradation_arbiter is not None:
+            deg_sdk, _deg_edge, rec_edge, deg_rsn = degradation_arbiter.evaluate_preview(diag)
+            if rec_edge:
+                self._pinned_current_id = None
+                self._pinned_current_pos = None
+            if deg_sdk:
+                return (None, f"partial_degraded:{deg_rsn or diag.discard_reason}", diag.route_node_hit_ratio, False)
+
         if not diag.projections:
             if (
                 diag.on_route
+                and not diag.truncated_by_integrity
                 and diag.discard_reason == "no_signalized_intersections_ahead_on_route"
                 and diag.route_node_hit_ratio >= 0.8
             ):
@@ -384,8 +410,10 @@ class IntersectionPreviewEngine:
                     ),
                     "",
                     diag.route_node_hit_ratio,
+                    True,
                 )
-            return (None, diag.discard_reason or "route_projection_empty", diag.route_node_hit_ratio)
+            allow_mt = not (diag.truncated_by_integrity or diag.in_untrusted_sector)
+            return (None, diag.discard_reason or "route_projection_empty", diag.route_node_hit_ratio, allow_mt)
 
         projections = diag.projections
 
@@ -402,6 +430,8 @@ class IntersectionPreviewEngine:
 
         self._pinned_current_id = proj_a.intersection_id
         self._pinned_current_pos = (proj_a.world_x, proj_a.world_z)
+
+        cross_file_cautious = bool(degradation_arbiter is not None and degradation_arbiter.is_cross_file_cautious)
 
         # Build Slot A
         if not proj_a.has_traffic_light:
@@ -439,25 +469,27 @@ class IntersectionPreviewEngine:
                 entry_node_idx=proj_a.entry_node_idx,
                 exit_node_idx=proj_a.exit_node_idx,
                 bound_semaphore_ids=proj_a.bound_semaphore_ids,
-                bound_semaphore_timing=proj_a.bound_semaphore_timing,
-                bound_semaphore_profile=proj_a.bound_semaphore_profile,
+                bound_semaphore_timing=proj_a.bound_semaphore_timing if proj_a.timing_trusted else None,
+                bound_semaphore_profile=proj_a.bound_semaphore_profile if proj_a.timing_trusted else "",
                 map_index=self.map_index,
-                use_map_timing=self.cfg.greenwave_use_map_timing,
+                use_map_timing=bool(self.cfg.greenwave_use_map_timing and proj_a.timing_trusted),
                 match_basis=basis_a,
             )
             # Conflict check:
             # 1. If near-field matcher flagged lane_uncertain on an unverified (non-pos-bound) match,
             #    OR if a non-pos-bound route match disagrees in live state with the near-field matcher,
-            #    degrade strictly to neutral multi-phase (state=None, lane_uncertain=True) so another
-            #    direction's light is NEVER presented as the current lane's color or fed to Green Wave!
+            #    OR under cross_file_possible cautious mode even on pos-bound matches (guards against
+            #    encrypted semaphore-only overrides that preserve control-node geometry!),
+            #    degrade strictly to neutral multi-phase (state=None, lane_uncertain=True).
+            strict_live_check = cross_file_cautious or (basis_a != "ppd_pos_and_id_bound")
             near_conflict = (
                 match.target_group_id is not None
                 and proj_a.distance_along_route_m <= self.cfg.search_radius_m
+                and strict_live_check
                 and (
-                    (match.lane_uncertain and basis_a != "ppd_pos_and_id_bound")
+                    match.lane_uncertain
                     or (
                         not match.lane_uncertain
-                        and basis_a != "ppd_pos_and_id_bound"
                         and match.target_state is not None
                         and slot_a.state is not None
                         and match.target_state != slot_a.state
@@ -532,10 +564,10 @@ class IntersectionPreviewEngine:
                 entry_node_idx=proj_b.entry_node_idx,
                 exit_node_idx=proj_b.exit_node_idx,
                 bound_semaphore_ids=proj_b.bound_semaphore_ids,
-                bound_semaphore_timing=proj_b.bound_semaphore_timing,
-                bound_semaphore_profile=proj_b.bound_semaphore_profile,
+                bound_semaphore_timing=proj_b.bound_semaphore_timing if proj_b.timing_trusted else None,
+                bound_semaphore_profile=proj_b.bound_semaphore_profile if proj_b.timing_trusted else "",
                 map_index=self.map_index,
-                use_map_timing=self.cfg.greenwave_use_map_timing,
+                use_map_timing=bool(self.cfg.greenwave_use_map_timing and proj_b.timing_trusted),
                 match_basis=basis_b,
             )
 
@@ -549,7 +581,7 @@ class IntersectionPreviewEngine:
             discard_reason="",
             reason="ok",
         )
-        return (state, "", diag.route_node_hit_ratio)
+        return (state, "", diag.route_node_hit_ratio, True)
 
     def _compute_corridor_preview(
         self,
@@ -563,13 +595,19 @@ class IntersectionPreviewEngine:
         *,
         route_discard_reason: str = "",
         route_hit_ratio: float | None = None,
+        allow_map_timing: bool = True,
     ) -> PreviewState:
-        """Fallback preview when no local map index is loaded or truck is off-route."""
+        """Fallback preview when no local map index is loaded, degraded to SDK, or truck is off-route."""
         fx, fz = heading_turns_to_forward_xz(telemetry.heading_turns)
         clusters = cluster_semaphores(semaphores, radius_m=self.cfg.intersection_cluster_radius_m)
 
         if self.map_index.load_error == "compat_mode_pure_sdk":
             mode_tag = "纯SDK兼容模式"
+        elif route_discard_reason.startswith("partial_degraded:") or route_discard_reason in (
+            "in_untrusted_sector",
+            "cross_file_override_risk_conservative_degrade",
+        ):
+            mode_tag = "自动降级(纯SDK)"
         elif route.status != ChannelStatus.ONLINE:
             mode_tag = "按当前道路"
         elif not self.map_index.is_loaded:
@@ -663,6 +701,7 @@ class IntersectionPreviewEngine:
         self._pinned_current_pos = (cl_a.center_x, cl_a.center_z)
 
         dir_a = match.direction_label if match.target_group_id == cl_a.group_id else DirectionHint.STRAIGHT.value
+        use_mt_corridor = bool(self.cfg.greenwave_use_map_timing and allow_map_timing)
         slot_a = _build_slot_from_items(
             role="current",
             intersection_id=cl_a.group_id,
@@ -676,7 +715,7 @@ class IntersectionPreviewEngine:
             paused=telemetry.paused,
             mode_tag=mode_tag,
             map_index=self.map_index,
-            use_map_timing=self.cfg.greenwave_use_map_timing,
+            use_map_timing=use_mt_corridor,
             match_basis="corridor_cluster",
         )
         if match.lane_uncertain and match.target_group_id == cl_a.group_id:
@@ -699,7 +738,7 @@ class IntersectionPreviewEngine:
                 paused=telemetry.paused,
                 mode_tag=mode_tag,
                 map_index=self.map_index,
-                use_map_timing=self.cfg.greenwave_use_map_timing,
+                use_map_timing=use_mt_corridor,
                 match_basis="corridor_cluster",
             )
         else:
@@ -734,6 +773,7 @@ class IntersectionPreviewEngine:
         timing_estimator: TimingEstimator,
         *,
         is_stopped: bool = False,
+        degradation_arbiter: Any = None,
     ) -> PreviewState:
         if not self.cfg.preview_enabled:
             return PreviewState(
@@ -762,8 +802,15 @@ class IntersectionPreviewEngine:
         self._last_route_hash = route.route_hash
 
         # 1. Try route-indexed preview first when map index + live route are available
-        route_state, discard_reason, hit_ratio = self._compute_route_indexed_preview(
-            now_mono, telemetry, semaphores, route, match, timing_estimator, is_stopped
+        route_state, discard_reason, hit_ratio, allow_mt = self._compute_route_indexed_preview(
+            now_mono,
+            telemetry,
+            semaphores,
+            route,
+            match,
+            timing_estimator,
+            is_stopped,
+            degradation_arbiter=degradation_arbiter,
         )
         if route_state is not None:
             return route_state
@@ -779,4 +826,5 @@ class IntersectionPreviewEngine:
             is_stopped,
             route_discard_reason=discard_reason,
             route_hit_ratio=hit_ratio,
+            allow_map_timing=allow_mt,
         )

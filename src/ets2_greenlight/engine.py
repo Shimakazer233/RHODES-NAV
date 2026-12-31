@@ -29,6 +29,7 @@ from .audio import (
     VoiceAnnouncer,
 )
 from .config import AppConfig
+from .degradation import DynamicDegradationArbiter
 from .green_wave import GreenWaveController
 from .green_wave_logger import GreenWaveDebugLogger
 from .highway_exit import HighwayExitController
@@ -125,6 +126,7 @@ class CoreEngine:
         self.matcher = LaneTrafficLightMatcher(self.cfg)
         self.timing = TimingEstimator(self.cfg, cache_path=self.cfg.resolve_path(self.cfg.timing_cache_path))
         self.state_machine = AnnouncementStateMachine(self.cfg, session_id=self.session_id)
+        self.degradation_arbiter = DynamicDegradationArbiter(self.cfg, map_index=self.map_index)
         self.preview = IntersectionPreviewEngine(self.cfg, map_index=self.map_index)
         self.green_wave = GreenWaveController(self.cfg)
         self.highway_exit = HighwayExitController(self.cfg, map_index=self.map_index)
@@ -327,6 +329,7 @@ class CoreEngine:
                 old = self.map_index
                 isolated = MapIndex(load_error="compat_mode_pure_sdk")
                 self.map_index = isolated
+                self.degradation_arbiter.set_map_index(isolated)
                 self.preview.set_map_index(isolated)
                 self.preview.reset()
                 self.highway_exit.set_map_index(isolated)
@@ -358,6 +361,7 @@ class CoreEngine:
             self._auto_rebuild_attempted = False
             old = self.map_index
             self.map_index = validated
+            self.degradation_arbiter.set_map_index(validated)
             self.preview.set_map_index(validated)
             self.preview.reset()
             self.highway_exit.set_map_index(validated)
@@ -426,6 +430,7 @@ class CoreEngine:
                 self.map_index = MapIndex(
                     load_error="compat_mode_pure_sdk" if self.cfg.map_compat_mode else "rebuilding_swap"
                 )
+                self.degradation_arbiter.set_map_index(self.map_index)
                 self.preview.set_map_index(self.map_index)
                 self.highway_exit.set_map_index(self.map_index)
                 self.speed_assist.set_map_index(self.map_index)
@@ -437,6 +442,7 @@ class CoreEngine:
                     isolated = MapIndex(load_error="compat_mode_pure_sdk")
                     old = self.map_index
                     self.map_index = isolated
+                    self.degradation_arbiter.set_map_index(isolated)
                     self.preview.set_map_index(isolated)
                     self.highway_exit.set_map_index(isolated)
                     self.speed_assist.set_map_index(isolated)
@@ -458,6 +464,7 @@ class CoreEngine:
                         else:
                             old = self.map_index
                             self.map_index = new_idx
+                            self.degradation_arbiter.set_map_index(new_idx)
                             self.preview.set_map_index(new_idx)
                             self.highway_exit.set_map_index(new_idx)
                             self.speed_assist.set_map_index(new_idx)
@@ -475,6 +482,7 @@ class CoreEngine:
                             reopened.close()
                         else:
                             self.map_index = reopened
+                            self.degradation_arbiter.set_map_index(reopened)
                             self.preview.set_map_index(reopened)
                             self.highway_exit.set_map_index(reopened)
                             self.speed_assist.set_map_index(reopened)
@@ -627,6 +635,14 @@ class CoreEngine:
 
             decision = self.state_machine.step(ts, tel, match, target_timing)
 
+            # Phase 3B: Per-feature corridor integrity & dynamic degradation arbiter
+            self.degradation_arbiter.begin_frame(
+                ts,
+                tel,
+                route,
+                is_stopped=self.state_machine.is_stopped_locked,
+            )
+
             # Independent ahead-intersection live preview (unaffected by voice toggle or 100m stop filter)
             prev_state = self.preview.update(
                 ts,
@@ -636,6 +652,7 @@ class CoreEngine:
                 match,
                 self.timing,
                 is_stopped=self.state_machine.is_stopped_locked,
+                degradation_arbiter=self.degradation_arbiter,
             )
 
             # Green Wave V2 speed-interval advisory (100% decoupled from voice-pack tiers/stitching!)
@@ -654,12 +671,20 @@ class CoreEngine:
                 tel,
                 route,
                 voice_available_fn=self.voice_manager.has_event_clip,
+                degradation_arbiter=self.degradation_arbiter,
             )
             self.highway_exit_logger.observe_frame(ts, tel, route, hw_advice)
 
             # Independent Speed Limit Assist (does NOT alter Green Wave solver or other modules)
-            sa_snap = self.speed_assist.step(ts, tel, route)
+            sa_snap = self.speed_assist.step(
+                ts,
+                tel,
+                route,
+                degradation_arbiter=self.degradation_arbiter,
+            )
             self.speed_assist_logger.observe_frame(ts, tel, route, sa_snap)
+
+            deg_snap = self.degradation_arbiter.finalize_frame()
 
             if decision.cancel_pending_audio:
                 self.announcer.cancel_pending(max_priority=PRIORITY_STOP, include_audition=False)
@@ -962,6 +987,7 @@ class CoreEngine:
                 highway_exit=hw_advice,
                 speed_assist=sa_snap,
                 audio_event=audio_event,
+                degradation=deg_snap,
             )
             self._latest_frame = frame
             self.recorder.write_frame(frame)

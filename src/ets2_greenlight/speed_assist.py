@@ -15,7 +15,7 @@ Architecture (strictly decoupled from traffic-light matcher, Green Wave solver, 
 from __future__ import annotations
 
 import math
-from typing import Callable
+from typing import Any, Callable
 
 from .config import AppConfig
 from .geometry import heading_turns_to_forward_xz
@@ -310,6 +310,7 @@ class SpeedAssistController:
         *,
         ahead_override: list[SpeedLimitProjection] | None = None,
         voice_available_fn: Callable[[str, int], bool] | None = None,
+        degradation_arbiter: Any = None,
     ) -> SpeedAssistSnapshot:
         """Advance speed limit assist by one frame using a single timestamp snapshot."""
         cancel_from_toggle, abort_from_toggle = self._handle_toggle_transitions(tel)
@@ -554,6 +555,7 @@ class SpeedAssistController:
                 snap,
                 road_voice_en=road_voice_en,
                 ahead_override=ahead_override,
+                degradation_arbiter=degradation_arbiter,
             )
         else:
             if self._active_ahead_limit_kmh is not None:
@@ -590,6 +592,7 @@ class SpeedAssistController:
         *,
         road_voice_en: bool = True,
         ahead_override: list[SpeedLimitProjection] | None = None,
+        degradation_arbiter: Any = None,
     ) -> None:
         spd_mps = max(0.0, float(tel.speed_mps))
         spd_kmh = abs(float(tel.speed_kmh))
@@ -606,10 +609,34 @@ class SpeedAssistController:
                 snap.cancel_abort_active = False
             return
 
+        def _degrade_ahead_edge(deg_edge: bool, reason: str) -> None:
+            # Cancel speed_assist audio ONLY on the transition edge when an AHEAD clip was actually pending/active,
+            # NEVER interrupting an unrelated SDK `speed_limit_current` entry-drop cue and NEVER spamming per frame!
+            if deg_edge and self._active_ahead_limit_kmh is not None:
+                aid = self._active_approach_id
+                if aid and self.get_audio_state(aid) in ("pending", "started"):
+                    snap.cancel_pending_audio = True
+                    snap.cancel_abort_active = False
+            if self._active_ahead_limit_kmh is not None:
+                self._clear_ahead_state(keep_recent_announced=False)
+            snap.ahead_available_capability = False
+            snap.ahead_source = "unavailable"
+            snap.road_event_reason = f"degraded:{reason}" if reason else "degraded_ahead"
+
         candidates: list[SpeedLimitProjection] = []
         if ahead_override is not None:
             candidates = list(ahead_override)
             snap.ahead_available_capability = True
+        elif (
+            degradation_arbiter is not None
+            and degradation_arbiter.is_globally_degraded
+            and route.status == ChannelStatus.ONLINE
+            and len(route.nodes) >= 2
+        ):
+            rsn = degradation_arbiter.global_block_reason or "degraded_pure_sdk"
+            _deg, deg_edge, _rec = degradation_arbiter.evaluate_speed_ahead_blocked(rsn)
+            _degrade_ahead_edge(deg_edge, rsn)
+            return
         elif self.map_index is not None and self.map_index.has_speed_signs and route.status == ChannelStatus.ONLINE and len(route.nodes) >= 2:
             fx, fz = heading_turns_to_forward_xz(tel.heading_turns)
             diag = self.map_index.project_ahead_speed_limits(
@@ -623,10 +650,19 @@ class SpeedAssistController:
                 max_distance_m=max(360.0, trigger_dist_m + 60.0),
             )
             snap.ahead_available_capability = diag.speed_signs_available
+            if degradation_arbiter is not None:
+                deg_sp, deg_edge, rec_edge, deg_rsn = degradation_arbiter.evaluate_speed_ahead(diag)
+                if rec_edge:
+                    self._clear_ahead_state(keep_recent_announced=False)
+                if deg_sp:
+                    _degrade_ahead_edge(deg_edge, deg_rsn or diag.discard_reason)
+                    return
             if not diag.on_route:
                 if self._active_ahead_limit_kmh is not None:
-                    snap.cancel_pending_audio = True
-                    snap.cancel_abort_active = True
+                    aid = self._active_approach_id
+                    if aid and self.get_audio_state(aid) in ("pending", "started"):
+                        snap.cancel_pending_audio = True
+                        snap.cancel_abort_active = True
                     self._clear_ahead_state(keep_recent_announced=False)
                 snap.ahead_source = "none"
                 snap.road_event_reason = diag.discard_reason or "off_route"

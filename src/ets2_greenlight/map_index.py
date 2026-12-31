@@ -82,6 +82,8 @@ class RouteIntersectionProjection:
     bound_semaphore_profile: str = ""
     route_node_hit_ratio: float = 1.0
     match_reason: str = "route_indexed"
+    timing_trusted: bool = True
+    trust_flags: int = 0
 
 
 @dataclass
@@ -94,6 +96,10 @@ class RouteProjectionDiagnostics:
     discard_reason: str = ""
     on_route: bool = False
     skipped_non_signalized_count: int = 0
+    corridor_safe_dist_m: float | None = None
+    corridor_break_reason: str = ""
+    truncated_by_integrity: bool = False
+    in_untrusted_sector: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +165,10 @@ class HighwayExitProjectionDiagnostics:
     current_road_class: int = 0
     current_road_lanes: int = 0
     current_one_way: bool = False
+    corridor_safe_dist_m: float | None = None
+    corridor_break_reason: str = ""
+    truncated_by_integrity: bool = False
+    in_untrusted_sector: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +214,25 @@ class SpeedLimitProjectionDiagnostics:
     heading_error_deg: float | None = None
     discard_reason: str = ""
     speed_signs_available: bool = False
+    corridor_safe_dist_m: float | None = None
+    corridor_break_reason: str = ""
+    truncated_by_integrity: bool = False
+    in_untrusted_sector: bool = False
+
+
+@dataclass(frozen=True)
+class _ProjectedCorridor:
+    coords: list[tuple[int, int, float, float, float]]
+    best_local_i: int
+    best_abs_idx: int
+    proj_t: float
+    best_lat: float
+    best_ang: float
+    hit_ratio: float
+    error_reason: str
+    safe_end_dist_m: float | None = None
+    break_reason: str = ""
+    in_untrusted_sector: bool = False
 
 
 class MapIndex:
@@ -261,6 +290,8 @@ class MapIndex:
         self._prefab_by_node_cache: dict[int, tuple[MapIntersection, int] | None] = {}
         self._road_len_cache: dict[tuple[int, int], float | None] = {}
         self._road_dir_cache: dict[tuple[int, int], tuple[int, int, int, float, int] | None] = {}
+        self._road_trust_cache: dict[tuple[int, int], int] = {}
+        self._node_untrusted_out_cache: dict[int, bool] = {}
         self._prefab_attrs_cache: dict[int, tuple[int, int, dict[str, Any], str] | None] = {}
         self._prefab_members_cache: dict[int, dict[int, int]] = {}
         self._sem_timing_cache: dict[tuple[int, int, int], tuple[tuple[float, float, float, float], str] | None] = {}
@@ -632,6 +663,16 @@ class MapIndex:
                 discard_reason="speed_signs_unavailable",
                 speed_signs_available=False,
             )
+        if self.speed_sign_integrity == "untrusted":
+            return SpeedLimitProjectionDiagnostics(
+                candidates=[],
+                on_route=False,
+                discard_reason="speed_sign_integrity_untrusted",
+                speed_signs_available=False,
+                corridor_safe_dist_m=0.0,
+                corridor_break_reason="speed_sign_integrity_untrusted",
+                truncated_by_integrity=True,
+            )
         if len(route_nodes) < 2:
             return SpeedLimitProjectionDiagnostics(
                 candidates=[],
@@ -640,18 +681,23 @@ class MapIndex:
                 speed_signs_available=True,
             )
 
-        coords, best_local_i, best_abs_i, proj_t, best_lat, best_ang, _hit_ratio, err = (
-            self._project_truck_route_window(
-                route_nodes,
-                truck_x,
-                truck_z,
-                forward_x,
-                forward_z,
-                route_hash=route_hash,
-                track_key="speed_assist",
-                lookahead_nodes=120,
-            )
+        corr = self._project_truck_route_window(
+            route_nodes,
+            truck_x,
+            truck_z,
+            forward_x,
+            forward_z,
+            route_hash=route_hash,
+            track_key="speed_assist",
+            lookahead_nodes=120,
         )
+        coords = corr.coords
+        best_local_i = corr.best_local_i
+        best_abs_i = corr.best_abs_idx
+        proj_t = corr.proj_t
+        best_lat = corr.best_lat
+        best_ang = corr.best_ang
+        err = corr.error_reason
         if err or best_lat > 18.0 or best_ang > 50.0 or len(coords) < 2:
             return SpeedLimitProjectionDiagnostics(
                 candidates=[],
@@ -661,14 +707,27 @@ class MapIndex:
                 heading_error_deg=round(best_ang, 1) if math.isfinite(best_ang) else None,
                 discard_reason=err or "off_route_or_heading_mismatch",
                 speed_signs_available=True,
+                corridor_safe_dist_m=0.0 if corr.in_untrusted_sector else corr.safe_end_dist_m,
+                corridor_break_reason=corr.break_reason or (err if corr.in_untrusted_sector else ""),
+                truncated_by_integrity=bool(corr.in_untrusted_sector or corr.break_reason),
+                in_untrusted_sector=corr.in_untrusted_sector,
             )
 
         raw_hits: list[SpeedLimitProjection] = []
         acc_dist = 0.0
+        safe_dist = corr.safe_end_dist_m
+        break_reason = corr.break_reason
 
         for i in range(best_local_i, len(coords) - 1):
             _, uid1, x1, z1, _ = coords[i]
             _, uid2, x2, z2, _ = coords[i + 1]
+            # Do NOT project ahead speed limits across or past untrusted road segments!
+            if self.has_untrusted_road_between(uid1, uid2):
+                cur_break_d = round(max(0.0, acc_dist), 2)
+                if safe_dist is None or cur_break_d < safe_dist:
+                    safe_dist = cur_break_d
+                    break_reason = "untrusted_road_attrs"
+                break
             dx, dz = x2 - x1, z2 - z1
             chord = math.hypot(dx, dz)
             if chord < 0.5:
@@ -743,14 +802,19 @@ class MapIndex:
                 continue
             merged.append(cand)
 
+        trunc = bool(break_reason) and (safe_dist is not None and safe_dist <= max_distance_m)
         return SpeedLimitProjectionDiagnostics(
             candidates=merged,
             on_route=True,
             matched_segment_index=best_abs_i,
             lateral_error_m=round(best_lat, 2),
             heading_error_deg=round(best_ang, 1),
-            discard_reason="",
+            discard_reason="" if merged or not trunc else f"corridor_truncated:{break_reason}",
             speed_signs_available=True,
+            corridor_safe_dist_m=round(safe_dist, 2) if safe_dist is not None else None,
+            corridor_break_reason=break_reason,
+            truncated_by_integrity=trunc,
+            in_untrusted_sector=False,
         )
 
     def get_intersection_for_node(self, uid: int) -> tuple[MapIntersection, int] | None:
@@ -907,17 +971,75 @@ class MapIndex:
             return (rd_len, True)
         return (chord, False)
 
-    def _resolve_route_slice(
+    def get_road_trust_flags_between(self, uid_a: int, uid_b: int) -> int:
+        """Return Schema v2.3 `road_attrs.trust_flags` for the road connecting `(uid_a, uid_b)` (0 if trusted or not a road)."""
+        if self._conn is None or not self._has_v23_trust:
+            return 0
+        key = (uid_a, uid_b) if uid_a <= uid_b else (uid_b, uid_a)
+        if key in self._road_trust_cache:
+            return self._road_trust_cache[key]
+        ia, ib = u64_to_i64(uid_a), u64_to_i64(uid_b)
+        with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT a.trust_flags
+                FROM roads r
+                JOIN road_attrs a ON a.road_uid = r.uid
+                WHERE (r.start_uid = ? AND r.end_uid = ?) OR (r.start_uid = ? AND r.end_uid = ?)
+                LIMIT 1
+                """,
+                (ia, ib, ib, ia),
+            ).fetchone()
+        res = int(row[0]) if row else 0
+        if len(self._road_trust_cache) > 16000:
+            self._road_trust_cache.clear()
+        self._road_trust_cache[key] = res
+        return res
+
+    def has_untrusted_road_between(self, uid_a: int, uid_b: int) -> bool:
+        return self.get_road_trust_flags_between(uid_a, uid_b) != 0
+
+    def has_untrusted_outgoing_road_from_node(self, node_uid: int) -> bool:
+        """Return True if ANY road incident to `node_uid` has `road_attrs.trust_flags != 0`."""
+        if self._conn is None or not self._has_v23_trust:
+            return False
+        if node_uid in self._node_untrusted_out_cache:
+            return self._node_untrusted_out_cache[node_uid]
+        iu = u64_to_i64(node_uid)
+        with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM roads r
+                JOIN road_attrs a ON a.road_uid = r.uid
+                WHERE (r.start_uid = ? OR r.end_uid = ?) AND a.trust_flags != 0
+                LIMIT 1
+                """,
+                (iu, iu),
+            ).fetchone()
+        res = row is not None
+        if len(self._node_untrusted_out_cache) > 16000:
+            self._node_untrusted_out_cache.clear()
+        self._node_untrusted_out_cache[node_uid] = res
+        return res
+
+    def _resolve_route_slots(
         self,
         route_nodes: list[RouteNode],
         start_idx: int,
         end_idx: int,
-    ) -> tuple[list[tuple[int, int, float, float, float]], int]:
-        """Resolve `(route_idx, uid, x, z, dist_to_end)` for `route_nodes[start_idx:end_idx]`, deduplicating adjacent UIDs."""
+    ) -> tuple[list[tuple[int, int, tuple[float, float] | None, float]], int, int]:
+        """Resolve `(route_idx, uid, xy_or_None, dist_to_end)` WITHOUT skipping missing nodes.
+
+        Preserving `None` slots guarantees missing sectors/nodes can NEVER be silently bridged
+        by a synthetic straight chord connecting upstream and downstream endpoints.
+        Returns `(slots, checked_count, resolved_count)`.
+        """
         s = max(0, start_idx)
         e = min(len(route_nodes), end_idx)
-        coords: list[tuple[int, int, float, float, float]] = []
+        slots: list[tuple[int, int, tuple[float, float] | None, float]] = []
         checked = 0
+        resolved = 0
         prev_uid: int | None = None
         for idx in range(s, e):
             rn = route_nodes[idx]
@@ -927,29 +1049,73 @@ class MapIndex:
             checked += 1
             xy = self.get_node_xy(rn.node_uid)
             if xy is not None:
-                coords.append((idx, rn.node_uid, xy[0], xy[1], rn.distance_to_end_m))
-        return (coords, checked)
+                resolved += 1
+            slots.append((idx, rn.node_uid, xy, rn.distance_to_end_m))
+        return (slots, checked, resolved)
 
-    @staticmethod
-    def _match_truck_in_coords(
-        coords: list[tuple[int, int, float, float, float]],
+    def _is_valid_contiguous_step(
+        self,
+        uid1: int,
+        x1: float,
+        z1: float,
+        uid2: int,
+        x2: float,
+        z2: float,
+    ) -> tuple[bool, str]:
+        """Verify that consecutive resolved route nodes `(uid1 -> uid2)` do not jump across an untrusted sector or disconnected gap."""
+        if self.is_world_point_in_untrusted_sector(x2, z2):
+            return (False, "entered_untrusted_sector")
+        if self.is_world_point_in_untrusted_sector(0.5 * (x1 + x2), 0.5 * (z1 + z2)):
+            return (False, "crossed_untrusted_sector")
+        # On SQLite indices (where all map roads are indexed), reject long synthetic chords (>250m)
+        # that have neither a connecting road nor shared prefab membership.
+        if self._conn is not None:
+            chord = math.hypot(x2 - x1, z2 - z1)
+            if chord > 250.0 and self.get_road_length_between(uid1, uid2) is None:
+                pf1 = self.get_intersection_for_node(uid1)
+                pf2 = self.get_intersection_for_node(uid2)
+                same_pf = (
+                    pf1 is not None
+                    and pf2 is not None
+                    and pf1[0].intersection_id == pf2[0].intersection_id
+                )
+                if not same_pf:
+                    return (False, "disconnected_route_gap")
+        return (True, "")
+
+    def _match_truck_in_slots(
+        self,
+        slots: list[tuple[int, int, tuple[float, float] | None, float]],
         truck_x: float,
         truck_z: float,
         forward_x: float,
         forward_z: float,
         last_abs_idx: int | None,
     ) -> tuple[int, int, float, float, float, float]:
-        """Return `(local_seg_i, abs_route_idx, proj_t, lateral_m, heading_err_deg, score)`."""
-        best_local_i = 0
-        best_abs_idx = coords[0][0] if coords else 0
+        """Match truck strictly onto contiguous valid slot pairs `(slots[i], slots[i+1])`.
+
+        Returns `(best_slot_i, best_abs_idx, proj_t, lateral_m, heading_err_deg, score)`.
+        `best_slot_i == -1` when no valid contiguous segment exists.
+        """
+        best_slot_i = -1
+        best_abs_idx = 0
         best_score = float("inf")
         best_proj_t = 0.0
         best_lat = float("inf")
         best_ang = 180.0
 
-        for i in range(len(coords) - 1):
-            abs_i, _, x1, z1, _ = coords[i]
-            _, _, x2, z2, _ = coords[i + 1]
+        for i in range(len(slots) - 1):
+            abs_i, u1, xy1, _ = slots[i]
+            _, u2, xy2, _ = slots[i + 1]
+            if xy1 is None or xy2 is None:
+                continue
+            x1, z1 = xy1
+            x2, z2 = xy2
+            if self.is_world_point_in_untrusted_sector(x1, z1):
+                continue
+            step_ok, _ = self._is_valid_contiguous_step(u1, x1, z1, u2, x2, z2)
+            if not step_ok:
+                continue
             sx, sz = x2 - x1, z2 - z1
             seg_len = math.hypot(sx, sz)
             if seg_len < 1e-3:
@@ -974,13 +1140,74 @@ class MapIndex:
             score = lateral_dist + dir_penalty + cont_penalty
             if score < best_score:
                 best_score = score
-                best_local_i = i
+                best_slot_i = i
                 best_abs_idx = abs_i
                 best_proj_t = t
                 best_lat = lateral_dist
                 best_ang = ang
 
-        return (best_local_i, best_abs_idx, best_proj_t, best_lat, best_ang, best_score)
+        return (best_slot_i, best_abs_idx, best_proj_t, best_lat, best_ang, best_score)
+
+    def _extract_contiguous_corridor(
+        self,
+        slots: list[tuple[int, int, tuple[float, float] | None, float]],
+        best_slot_i: int,
+        proj_t: float,
+    ) -> tuple[list[tuple[int, int, float, float, float]], int, float | None, str]:
+        """Extract strictly unbroken corridor around `best_slot_i`, hard-truncating at the first missing node or gap.
+
+        Returns `(coords, new_local_seg_i, safe_end_dist_m, break_reason)`.
+        """
+        # Keep up to 6 contiguous backward slots behind `best_slot_i` (for entry tangent & inside-prefab backtrack)
+        back_coords: list[tuple[int, int, float, float, float]] = []
+        b_cur = best_slot_i
+        for _ in range(6):
+            if b_cur <= 0:
+                break
+            p_abs, pu, pxy, pd = slots[b_cur - 1]
+            _, cu, cxy, _ = slots[b_cur]
+            if pxy is None or cxy is None:
+                break
+            if self.is_world_point_in_untrusted_sector(pxy[0], pxy[1]):
+                break
+            ok_b, _ = self._is_valid_contiguous_step(pu, pxy[0], pxy[1], cu, cxy[0], cxy[1])
+            if not ok_b:
+                break
+            back_coords.append((p_abs, pu, pxy[0], pxy[1], pd))
+            b_cur -= 1
+        back_coords.reverse()
+
+        a0, u0, xy0, d0 = slots[best_slot_i]
+        a1, u1, xy1, d1 = slots[best_slot_i + 1]
+        assert xy0 is not None and xy1 is not None
+        coords: list[tuple[int, int, float, float, float]] = list(back_coords)
+        new_local_seg_i = len(coords)
+        coords.append((a0, u0, xy0[0], xy0[1], d0))
+        coords.append((a1, u1, xy1[0], xy1[1], d1))
+
+        seg0_arc, _ = self._segment_arc_length(u0, xy0[0], xy0[1], u1, xy1[0], xy1[1])
+        acc_dist = (1.0 - proj_t) * seg0_arc
+        safe_end_dist_m: float | None = None
+        break_reason = ""
+
+        prev_u, prev_x, prev_z = u1, xy1[0], xy1[1]
+        for k in range(best_slot_i + 2, len(slots)):
+            ak, uk, xyk, dk = slots[k]
+            if xyk is None:
+                safe_end_dist_m = round(max(0.0, acc_dist), 2)
+                break_reason = "missing_route_node"
+                break
+            step_ok, step_err = self._is_valid_contiguous_step(prev_u, prev_x, prev_z, uk, xyk[0], xyk[1])
+            if not step_ok:
+                safe_end_dist_m = round(max(0.0, acc_dist), 2)
+                break_reason = step_err
+                break
+            arc_k, _ = self._segment_arc_length(prev_u, prev_x, prev_z, uk, xyk[0], xyk[1])
+            acc_dist += arc_k
+            coords.append((ak, uk, xyk[0], xyk[1], dk))
+            prev_u, prev_x, prev_z = uk, xyk[0], xyk[1]
+
+        return (coords, new_local_seg_i, safe_end_dist_m, break_reason)
 
     def _project_truck_route_window(
         self,
@@ -993,20 +1220,8 @@ class MapIndex:
         route_hash: str = "",
         track_key: str = "preview",
         lookahead_nodes: int = 240,
-    ) -> tuple[
-        list[tuple[int, int, float, float, float]],
-        int,
-        int,
-        float,
-        float,
-        float,
-        float,
-        str,
-    ]:
-        """Match truck onto an arbitrarily long route (up to 6000 nodes) via sliding window + coarse global search.
-
-        Returns `(coords, best_local_i, best_abs_idx, proj_t, best_lat, best_ang, hit_ratio, error_reason)`.
-        """
+    ) -> _ProjectedCorridor:
+        """Match truck onto an arbitrarily long route (up to 6000 nodes) with slot-preserving hard-break truncation."""
         n_total = len(route_nodes)
         prev_hash, last_abs_idx = self._route_tracks.get(track_key, ("", None))
         if route_hash and route_hash != prev_hash:
@@ -1017,49 +1232,78 @@ class MapIndex:
                 self._last_route_hash = route_hash
                 self._last_seg_idx = None
 
-        # Fast path for short/medium routes (<= 400 nodes): resolve entire route directly
-        if n_total <= 400:
-            coords, checked = self._resolve_route_slice(route_nodes, 0, n_total)
-            hit_ratio = len(coords) / float(max(1, checked))
-            if len(coords) < 2:
-                return ([], 0, 0, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index")
-            loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
-                coords, truck_x, truck_z, forward_x, forward_z, last_abs_idx
+        if self.is_world_point_in_untrusted_sector(truck_x, truck_z):
+            return _ProjectedCorridor(
+                coords=[],
+                best_local_i=0,
+                best_abs_idx=0,
+                proj_t=0.0,
+                best_lat=float("inf"),
+                best_ang=180.0,
+                hit_ratio=0.0,
+                error_reason="in_untrusted_sector",
+                safe_end_dist_m=0.0,
+                break_reason="in_untrusted_sector",
+                in_untrusted_sector=True,
             )
+
+        # Fast path for short/medium routes (<= 400 nodes): resolve entire route preserving missing-node slots
+        if n_total <= 400:
+            slots, checked, resolved = self._resolve_route_slots(route_nodes, 0, n_total)
+            hit_ratio = resolved / float(max(1, checked))
+            if resolved < 2:
+                return _ProjectedCorridor(
+                    [], 0, 0, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index",
+                    safe_end_dist_m=0.0, break_reason="missing_route_node",
+                )
+            slot_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_slots(
+                slots, truck_x, truck_z, forward_x, forward_z, last_abs_idx
+            )
+            if slot_i < 0:
+                return _ProjectedCorridor(
+                    [], 0, 0, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index",
+                    safe_end_dist_m=0.0, break_reason="missing_route_node",
+                )
             if lat > 65.0 or ang > 95.0:
-                return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading")
+                return _ProjectedCorridor(
+                    [], 0, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading"
+                )
+            coords, loc_i, safe_d, b_rsn = self._extract_contiguous_corridor(slots, slot_i, proj_t)
             self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
             if track_key == "preview":
                 self._last_seg_idx = abs_i
-            return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+            return _ProjectedCorridor(coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "", safe_d, b_rsn)
 
         # Long-haul route (> 400 nodes):
-        # 1. If we have a warm tracking anchor, try local sliding window first (O(1), preserves overpass continuity)
+        # 1. Warm tracking anchor sliding window
         if last_abs_idx is not None:
             win_start = max(0, last_abs_idx - 25)
             win_end = min(n_total, last_abs_idx + max(lookahead_nodes, 200))
-            coords, checked = self._resolve_route_slice(route_nodes, win_start, win_end)
-            hit_ratio = len(coords) / float(max(1, checked))
-            if len(coords) >= 2:
-                loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
-                    coords, truck_x, truck_z, forward_x, forward_z, last_abs_idx
+            slots, checked, resolved = self._resolve_route_slots(route_nodes, win_start, win_end)
+            hit_ratio = resolved / float(max(1, checked))
+            if resolved >= 2:
+                slot_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_slots(
+                    slots, truck_x, truck_z, forward_x, forward_z, last_abs_idx
                 )
-                if lat <= 65.0 and ang <= 95.0:
-                    # Ensure full lookahead buffer beyond matched index
+                if slot_i >= 0 and lat <= 65.0 and ang <= 95.0:
                     tail_needed_end = min(n_total, abs_i + lookahead_nodes)
                     if tail_needed_end > win_end:
-                        extra_coords, extra_checked = self._resolve_route_slice(route_nodes, win_end, tail_needed_end)
-                        if extra_coords and coords and extra_coords[0][1] == coords[-1][1]:
-                            extra_coords = extra_coords[1:]
-                        coords.extend(extra_coords)
+                        extra_slots, extra_checked, extra_resolved = self._resolve_route_slots(
+                            route_nodes, win_end, tail_needed_end
+                        )
+                        if extra_slots and slots and extra_slots[0][1] == slots[-1][1]:
+                            extra_slots = extra_slots[1:]
+                        slots.extend(extra_slots)
                         checked += extra_checked
-                        hit_ratio = len(coords) / float(max(1, checked))
+                        resolved += extra_resolved
+                        hit_ratio = resolved / float(max(1, checked))
+                    coords, loc_i, safe_d, b_rsn = self._extract_contiguous_corridor(slots, slot_i, proj_t)
                     self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
                     if track_key == "preview":
                         self._last_seg_idx = abs_i
-                    return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+                    return _ProjectedCorridor(coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "", safe_d, b_rsn)
 
-        # 2. Cold start (mid-route load) or jump/re-acquire: coarse global stride scan + multi-candidate refinement
+        # 2. Cold start or re-acquire: coarse global stride scan + multi-candidate refinement
         stride = 8
         coarse_samples: list[tuple[float, int]] = []
         coarse_checked = 0
@@ -1070,15 +1314,17 @@ class MapIndex:
         for idx in probe_indices:
             coarse_checked += 1
             xy = self.get_node_xy(route_nodes[idx].node_uid)
-            if xy is not None:
+            if xy is not None and not self.is_world_point_in_untrusted_sector(xy[0], xy[1]):
                 coarse_hits += 1
                 coarse_samples.append((math.hypot(truck_x - xy[0], truck_z - xy[1]), idx))
 
         coarse_hit_ratio = coarse_hits / float(max(1, coarse_checked))
         if len(coarse_samples) < 2:
-            return ([], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index")
+            return _ProjectedCorridor(
+                [], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index",
+                safe_end_dist_m=0.0, break_reason="missing_route_node",
+            )
 
-        # Select up to 6 well-separated closest coarse anchors so overlapping interchanges/loops are all evaluated
         coarse_samples.sort(key=lambda item: item[0])
         anchors: list[int] = []
         for _d, c_idx in coarse_samples:
@@ -1087,43 +1333,57 @@ class MapIndex:
                 if len(anchors) >= 6:
                     break
 
-        best_global: tuple[float, int, float, float, float] | None = None  # (score, abs_i, proj_t, lat, ang)
+        best_global: tuple[float, int, float, float, float] | None = None
         for anc in anchors:
-            sub_coords, _ = self._resolve_route_slice(route_nodes, max(0, anc - 20), min(n_total, anc + 21))
-            if len(sub_coords) < 2:
+            sub_slots, _, sub_res = self._resolve_route_slots(route_nodes, max(0, anc - 20), min(n_total, anc + 21))
+            if sub_res < 2:
                 continue
-            _, abs_i, proj_t, lat, ang, score = self._match_truck_in_coords(
-                sub_coords, truck_x, truck_z, forward_x, forward_z, None
+            si, abs_i, proj_t, lat, ang, score = self._match_truck_in_slots(
+                sub_slots, truck_x, truck_z, forward_x, forward_z, None
             )
-            if best_global is None or score < best_global[0]:
+            if si >= 0 and (best_global is None or score < best_global[0]):
                 best_global = (score, abs_i, proj_t, lat, ang)
 
         if best_global is None:
-            return ([], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index")
+            return _ProjectedCorridor(
+                [], 0, 0, 0.0, float("inf"), 180.0, coarse_hit_ratio, "route_nodes_not_in_map_index",
+                safe_end_dist_m=0.0, break_reason="missing_route_node",
+            )
 
         _, best_abs_i, best_proj_t, best_lat, best_ang = best_global
         if best_lat > 65.0 or best_ang > 95.0:
-            return ([], 0, best_abs_i, best_proj_t, best_lat, best_ang, coarse_hit_ratio, "off_route_or_opposite_heading")
+            return _ProjectedCorridor(
+                [], 0, best_abs_i, best_proj_t, best_lat, best_ang, coarse_hit_ratio, "off_route_or_opposite_heading"
+            )
 
-        # Build clean dense forward window starting right behind best_abs_i for downstream traversal
         fin_start = max(0, best_abs_i - 5)
         fin_end = min(n_total, best_abs_i + lookahead_nodes)
-        coords, checked = self._resolve_route_slice(route_nodes, fin_start, fin_end)
-        hit_ratio = len(coords) / float(max(1, checked))
-        if len(coords) < 2:
-            return ([], 0, best_abs_i, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index")
+        slots, checked, resolved = self._resolve_route_slots(route_nodes, fin_start, fin_end)
+        hit_ratio = resolved / float(max(1, checked))
+        if resolved < 2:
+            return _ProjectedCorridor(
+                [], 0, best_abs_i, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index",
+                safe_end_dist_m=0.0, break_reason="missing_route_node",
+            )
 
-        # Locate exact local index matching best_abs_i (with continuity anchored to best_abs_i)
-        loc_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_coords(
-            coords, truck_x, truck_z, forward_x, forward_z, best_abs_i
+        slot_i, abs_i, proj_t, lat, ang, _ = self._match_truck_in_slots(
+            slots, truck_x, truck_z, forward_x, forward_z, best_abs_i
         )
+        if slot_i < 0:
+            return _ProjectedCorridor(
+                [], 0, best_abs_i, 0.0, float("inf"), 180.0, hit_ratio, "route_nodes_not_in_map_index",
+                safe_end_dist_m=0.0, break_reason="missing_route_node",
+            )
         if lat > 65.0 or ang > 95.0:
-            return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading")
+            return _ProjectedCorridor(
+                [], 0, abs_i, proj_t, lat, ang, hit_ratio, "off_route_or_opposite_heading"
+            )
 
+        coords, loc_i, safe_d, b_rsn = self._extract_contiguous_corridor(slots, slot_i, proj_t)
         self._route_tracks[track_key] = (route_hash or prev_hash, abs_i)
         if track_key == "preview":
             self._last_seg_idx = abs_i
-        return (coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "")
+        return _ProjectedCorridor(coords, loc_i, abs_i, proj_t, lat, ang, hit_ratio, "", safe_d, b_rsn)
 
     def project_ahead_intersections_detailed(
         self,
@@ -1144,18 +1404,24 @@ class MapIndex:
         if len(route_nodes) < 2:
             return RouteProjectionDiagnostics(projections=[], discard_reason="route_too_short")
 
-        coords, best_seg_i, best_abs_idx, best_proj_t, best_lat, best_ang, hit_ratio, err_reason = (
-            self._project_truck_route_window(
-                route_nodes,
-                truck_x,
-                truck_z,
-                forward_x,
-                forward_z,
-                route_hash=route_hash,
-                track_key="preview",
-                lookahead_nodes=240,
-            )
+        corr = self._project_truck_route_window(
+            route_nodes,
+            truck_x,
+            truck_z,
+            forward_x,
+            forward_z,
+            route_hash=route_hash,
+            track_key="preview",
+            lookahead_nodes=240,
         )
+        coords = corr.coords
+        best_seg_i = corr.best_local_i
+        best_abs_idx = corr.best_abs_idx
+        best_proj_t = corr.proj_t
+        best_lat = corr.best_lat
+        best_ang = corr.best_ang
+        hit_ratio = corr.hit_ratio
+        err_reason = corr.error_reason
         if err_reason:
             return RouteProjectionDiagnostics(
                 projections=[],
@@ -1164,6 +1430,10 @@ class MapIndex:
                 heading_error_deg=round(best_ang, 1) if best_ang < 180.0 else None,
                 route_node_hit_ratio=round(hit_ratio, 3),
                 discard_reason=err_reason,
+                corridor_safe_dist_m=0.0 if corr.in_untrusted_sector else corr.safe_end_dist_m,
+                corridor_break_reason=corr.break_reason,
+                truncated_by_integrity=bool(corr.in_untrusted_sector or corr.break_reason),
+                in_untrusted_sector=corr.in_untrusted_sector,
             )
 
         # Compute cumulative along-road arc distance from truck's projection point
@@ -1247,7 +1517,7 @@ class MapIndex:
                         iv_candidates.append(
                             ((float(iv[0]), float(iv[1]), float(iv[2]), float(iv[3])), str(sm.get("prof", "")))
                         )
-                if iv_candidates:
+                if iv_candidates and ix.is_timing_trusted:
                     unique_ivs = {c[0] for c in iv_candidates}
                     if len(unique_ivs) == 1:
                         bound_timing, bound_prof = iv_candidates[0]
@@ -1283,14 +1553,19 @@ class MapIndex:
                 exit_node_idx=exit_node_idx,
                 bound_semaphore_ids=bound_ids,
                 bound_semaphore_positions=tuple(bound_pos),
-                bound_semaphore_timing=bound_timing,
-                bound_semaphore_profile=bound_prof,
+                bound_semaphore_timing=bound_timing if ix.is_timing_trusted else None,
+                bound_semaphore_profile=bound_prof if ix.is_timing_trusted else "",
                 route_node_hit_ratio=round(hit_ratio, 3),
                 match_reason="ppd_bound" if bound_ids else "route_prefab",
+                timing_trusted=ix.is_timing_trusted,
+                trust_flags=ix.trust_flags,
             )
             return (proj, raw_stop_dist)
 
         ci = best_seg_i + 1
+        safe_dist = corr.safe_end_dist_m
+        break_reason = corr.break_reason
+        stop_scanning_untrusted = False
 
         # Handle case where truck is currently traveling INSIDE a prefab's internal segment (entry -> exit):
         # NEVER treat the exit node as a fresh entry with `exit_node_idx=None`!
@@ -1304,64 +1579,71 @@ class MapIndex:
             and cur_start_hit[0].intersection_id == cur_end_hit[0].intersection_id
         ):
             cur_ix, cur_entry_idx = cur_start_hit
-            # Walk back to the first contiguous node of cur_ix (in case prefab spans >2 nodes)
-            entry_ci = best_seg_i
-            dist_traveled_in_pf = best_proj_t * seg0_arc
-            while entry_ci > 0:
-                prev_hit = self.get_intersection_for_node(coords[entry_ci - 1][1])
-                if prev_hit is not None and prev_hit[0].intersection_id == cur_ix.intersection_id:
-                    _, pu, px, pz, _ = coords[entry_ci - 1]
-                    _, cu, cx2, cz2, _ = coords[entry_ci]
-                    parc, _ = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
-                    dist_traveled_in_pf += parc
-                    entry_ci -= 1
-                    cur_entry_idx = prev_hit[1]
-                else:
-                    break
-
-            # Walk forward to the last contiguous node of cur_ix
-            cur_exit_idx: int | None = cur_end_hit[1]
-            last_same_ci = best_seg_i + 1
-            scan_ci = best_seg_i + 2
-            while scan_ci < len(coords):
-                sub_hit = self.get_intersection_for_node(coords[scan_ci][1])
-                if sub_hit is not None and sub_hit[0].intersection_id == cur_ix.intersection_id:
-                    cur_exit_idx = sub_hit[1]
-                    last_same_ci = scan_ci
-                    scan_ci += 1
-                else:
-                    break
-
-            seen_ix.add(cur_ix.intersection_id)
-            if signalized_only and not cur_ix.has_traffic_light:
-                skipped_non_signalized += 1
+            if not cur_ix.is_topology_trusted or cur_entry_idx < 0:
+                # Currently inside an untrusted prefab: truncate route-indexed preview immediately (0 m)
+                # so preview degrades cleanly to live SDK corridor matching!
+                safe_dist = 0.0
+                break_reason = "untrusted_prefab_topology"
+                stop_scanning_untrusted = True
             else:
-                proj_in, raw_stop_dist = _build_projection(
-                    cur_ix,
-                    entry_ci,
-                    cur_entry_idx,
-                    last_same_ci,
-                    cur_exit_idx,
-                    scan_ci,
-                    -dist_traveled_in_pf,
-                    any_chord_approx,
-                )
-                # Keep cur_ix only while truck has NOT yet passed its stop line (-3.0m grace)
-                if raw_stop_dist >= -3.0:
-                    results.append(proj_in)
+                # Walk back to the first contiguous node of cur_ix (in case prefab spans >2 nodes)
+                entry_ci = best_seg_i
+                dist_traveled_in_pf = best_proj_t * seg0_arc
+                while entry_ci > 0:
+                    prev_hit = self.get_intersection_for_node(coords[entry_ci - 1][1])
+                    if prev_hit is not None and prev_hit[0].intersection_id == cur_ix.intersection_id:
+                        _, pu, px, pz, _ = coords[entry_ci - 1]
+                        _, cu, cx2, cz2, _ = coords[entry_ci]
+                        parc, _ = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                        dist_traveled_in_pf += parc
+                        entry_ci -= 1
+                        cur_entry_idx = prev_hit[1]
+                    else:
+                        break
 
-            # Advance ci past all remaining internal nodes of cur_ix while preserving exact cumulative distance
-            while ci < last_same_ci:
-                _, pu, px, pz, _ = coords[ci]
-                _, cu, cx2, cz2, _ = coords[ci + 1]
-                arc, exact = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
-                cum_dist += arc
-                if not exact:
-                    any_chord_approx = True
+                # Walk forward to the last contiguous node of cur_ix
+                cur_exit_idx: int | None = cur_end_hit[1]
+                last_same_ci = best_seg_i + 1
+                scan_ci = best_seg_i + 2
+                while scan_ci < len(coords):
+                    sub_hit = self.get_intersection_for_node(coords[scan_ci][1])
+                    if sub_hit is not None and sub_hit[0].intersection_id == cur_ix.intersection_id:
+                        cur_exit_idx = sub_hit[1]
+                        last_same_ci = scan_ci
+                        scan_ci += 1
+                    else:
+                        break
+
+                seen_ix.add(cur_ix.intersection_id)
+                if signalized_only and not cur_ix.has_traffic_light:
+                    skipped_non_signalized += 1
+                else:
+                    proj_in, raw_stop_dist = _build_projection(
+                        cur_ix,
+                        entry_ci,
+                        cur_entry_idx,
+                        last_same_ci,
+                        cur_exit_idx,
+                        scan_ci,
+                        -dist_traveled_in_pf,
+                        any_chord_approx,
+                    )
+                    # Keep cur_ix only while truck has NOT yet passed its stop line (-3.0m grace)
+                    if raw_stop_dist >= -3.0:
+                        results.append(proj_in)
+
+                # Advance ci past all remaining internal nodes of cur_ix while preserving exact cumulative distance
+                while ci < last_same_ci:
+                    _, pu, px, pz, _ = coords[ci]
+                    _, cu, cx2, cz2, _ = coords[ci + 1]
+                    arc, exact = self._segment_arc_length(pu, px, pz, cu, cx2, cz2)
+                    cum_dist += arc
+                    if not exact:
+                        any_chord_approx = True
+                    ci += 1
                 ci += 1
-            ci += 1
 
-        while ci < len(coords) and len(results) < max_count:
+        while not stop_scanning_untrusted and ci < len(coords) and len(results) < max_count:
             if ci > best_seg_i + 1:
                 _, pu, px, pz, _ = coords[ci - 1]
                 _, cu, cx, cz, _ = coords[ci]
@@ -1383,6 +1665,15 @@ class MapIndex:
             if ix.intersection_id in seen_ix:
                 ci += 1
                 continue
+
+            # NEVER treat an untrusted prefab (has_traffic_light=-1) as "confirmed no traffic light"!
+            # Hard-truncate route-indexed intersection scan here so preview falls back to SDK corridor.
+            if not ix.is_topology_trusted or entry_node_idx < 0:
+                cur_d = round(max(0.0, cum_dist), 2)
+                if safe_dist is None or cur_d < safe_dist:
+                    safe_dist = cur_d
+                    break_reason = "untrusted_prefab_topology"
+                break
 
             # Advance across all contiguous nodes belonging to the SAME prefab to find exit node!
             exit_node_idx: int | None = None
@@ -1440,11 +1731,15 @@ class MapIndex:
                 ci += 1
             ci += 1
 
-        empty_reason = (
-            "no_signalized_intersections_ahead_on_route"
-            if signalized_only
-            else "no_intersections_ahead_on_route"
-        )
+        trunc = bool(break_reason) and (safe_dist is not None and safe_dist <= max_lookahead_m)
+        if trunc:
+            empty_reason = f"corridor_truncated:{break_reason}"
+        else:
+            empty_reason = (
+                "no_signalized_intersections_ahead_on_route"
+                if signalized_only
+                else "no_intersections_ahead_on_route"
+            )
         return RouteProjectionDiagnostics(
             projections=results,
             matched_segment_index=best_abs_idx,
@@ -1454,6 +1749,10 @@ class MapIndex:
             discard_reason="" if results else empty_reason,
             on_route=True,
             skipped_non_signalized_count=skipped_non_signalized,
+            corridor_safe_dist_m=round(safe_dist, 2) if safe_dist is not None else None,
+            corridor_break_reason=break_reason,
+            truncated_by_integrity=trunc,
+            in_untrusted_sector=False,
         )
 
     def project_ahead_intersections(
@@ -2332,18 +2631,24 @@ class MapIndex:
         if len(route_nodes) < 2:
             return HighwayExitProjectionDiagnostics(forks=[], discard_reason="route_too_short")
 
-        coords, best_seg_i, best_abs_idx, best_proj_t, best_lat, best_ang, hit_ratio, err_reason = (
-            self._project_truck_route_window(
-                route_nodes,
-                truck_x,
-                truck_z,
-                forward_x,
-                forward_z,
-                route_hash=route_hash,
-                track_key="highway_exit",
-                lookahead_nodes=240,
-            )
+        corr = self._project_truck_route_window(
+            route_nodes,
+            truck_x,
+            truck_z,
+            forward_x,
+            forward_z,
+            route_hash=route_hash,
+            track_key="highway_exit",
+            lookahead_nodes=240,
         )
+        coords = corr.coords
+        best_seg_i = corr.best_local_i
+        best_abs_idx = corr.best_abs_idx
+        best_proj_t = corr.proj_t
+        best_lat = corr.best_lat
+        best_ang = corr.best_ang
+        hit_ratio = corr.hit_ratio
+        err_reason = corr.error_reason
         if err_reason:
             return HighwayExitProjectionDiagnostics(
                 forks=[],
@@ -2352,6 +2657,10 @@ class MapIndex:
                 heading_error_deg=round(best_ang, 1) if best_ang < 180.0 else None,
                 route_node_hit_ratio=round(hit_ratio, 3),
                 discard_reason=err_reason,
+                corridor_safe_dist_m=0.0 if corr.in_untrusted_sector else corr.safe_end_dist_m,
+                corridor_break_reason=corr.break_reason,
+                truncated_by_integrity=bool(corr.in_untrusted_sector or corr.break_reason),
+                in_untrusted_sector=corr.in_untrusted_sector,
             )
 
         _, u1, sx1, sz1, d_end1 = coords[best_seg_i]
@@ -2359,6 +2668,25 @@ class MapIndex:
         seg0_arc, _ = self._segment_arc_length(u1, sx1, sz1, u2, sx2, sz2)
         cum_dist = (1.0 - best_proj_t) * seg0_arc
         truck_gps_to_end = d_end1 - best_proj_t * (d_end1 - d_end2)
+
+        hw_safe_dist: float | None = corr.safe_end_dist_m
+        hw_break_reason: str = corr.break_reason
+
+        # If current segment itself has untrusted road_attrs, immediately truncate highway exit output at 0m!
+        if self.has_untrusted_road_between(u1, u2):
+            return HighwayExitProjectionDiagnostics(
+                forks=[],
+                matched_segment_index=best_abs_idx,
+                lateral_error_m=round(best_lat, 2),
+                heading_error_deg=round(best_ang, 1),
+                route_node_hit_ratio=round(hit_ratio, 3),
+                discard_reason="corridor_truncated:untrusted_road_attrs",
+                on_route=True,
+                corridor_safe_dist_m=0.0,
+                corridor_break_reason="untrusted_road_attrs",
+                truncated_by_integrity=True,
+                in_untrusted_sector=False,
+            )
 
         # Track most recent known road class/lanes along the route (carried across prefab-to-prefab welds)
         cur_road_cls = int(RoadClass.LOCAL)
@@ -2374,16 +2702,64 @@ class MapIndex:
         raw_forks: list[HighwayForkProjection] = []
 
         ci = best_seg_i + 1
-        # If truck is currently inside a prefab, skip that already-entered prefab's entry
+        # If truck is currently inside a prefab, check its trust before skipping already-entered prefab
         cur_s = self.get_intersection_for_node(u1)
         cur_e = self.get_intersection_for_node(u2)
         if cur_s is not None and cur_e is not None and cur_s[0].intersection_id == cur_e[0].intersection_id:
+            if not cur_s[0].is_topology_trusted:
+                return HighwayExitProjectionDiagnostics(
+                    forks=[],
+                    matched_segment_index=best_abs_idx,
+                    lateral_error_m=round(best_lat, 2),
+                    heading_error_deg=round(best_ang, 1),
+                    route_node_hit_ratio=round(hit_ratio, 3),
+                    discard_reason="corridor_truncated:untrusted_prefab_topology",
+                    on_route=True,
+                    current_road_class=cur_road_cls,
+                    current_road_lanes=cur_road_lanes,
+                    current_one_way=cur_one_way,
+                    corridor_safe_dist_m=0.0,
+                    corridor_break_reason="untrusted_prefab_topology",
+                    truncated_by_integrity=True,
+                    in_untrusted_sector=False,
+                )
             seen_pf.add(cur_s[0].intersection_id)
+
+        def _fork_has_untrusted_exit_arm(pf_ix: MapIntersection, e_idx: int) -> bool:
+            """Return True if any outgoing branch (chosen or sibling) of a branching prefab touches an untrusted road."""
+            if not self._has_v23_trust:
+                return False
+            try:
+                pf_u64 = int(pf_ix.intersection_id.split("_", 1)[1])
+            except Exception:
+                return False
+            pat = self.get_prefab_attrs(pf_u64)
+            if pat is None:
+                return False
+            arms_all = pat[2]
+            entry_arm = arms_all.get(str(e_idx))
+            if not entry_arm:
+                return False
+            exits_meta = entry_arm.get("exits", {})
+            if len(exits_meta) < 2:
+                return False
+            members = self.get_prefab_members(pf_u64)
+            for o_idx_s in exits_meta:
+                o_uid = members.get(int(o_idx_s))
+                if o_uid is not None and self.has_untrusted_outgoing_road_from_node(o_uid):
+                    return True
+            return False
 
         while ci < len(coords):
             if ci > best_seg_i + 1:
                 _, pu, px, pz, _ = coords[ci - 1]
                 _, cu, cx, cz, _ = coords[ci]
+                if self.has_untrusted_road_between(pu, cu):
+                    cur_d = round(max(0.0, cum_dist), 2)
+                    if hw_safe_dist is None or cur_d < hw_safe_dist:
+                        hw_safe_dist = cur_d
+                        hw_break_reason = "untrusted_road_attrs"
+                    break
                 arc, _ = self._segment_arc_length(pu, px, pz, cu, cx, cz)
                 cum_dist += arc
                 rd_step = self.get_directional_road_attrs(pu, cu)
@@ -2406,6 +2782,15 @@ class MapIndex:
                 continue
             seen_pf.add(ix.intersection_id)
 
+            # CRITICAL: If an untrusted prefab lies ahead, we CANNOT know whether it was a highway exit or split!
+            # Hard-truncate highway fork scanning here to prevent downstream "2nd exit -> 1st exit" miscounting!
+            if not ix.is_topology_trusted or entry_node_idx < 0:
+                cur_d = round(max(0.0, cum_dist), 2)
+                if hw_safe_dist is None or cur_d < hw_safe_dist:
+                    hw_safe_dist = cur_d
+                    hw_break_reason = "untrusted_prefab_topology"
+                break
+
             # Advance across contiguous nodes of the same prefab to find exit_node_idx
             exit_node_idx: int | None = None
             exit_node_uid: int | None = None
@@ -2423,6 +2808,14 @@ class MapIndex:
                     break
 
             if exit_node_idx is not None and exit_node_uid is not None:
+                # Validate all sibling & chosen exit arm roads before trusting fork classification!
+                if _fork_has_untrusted_exit_arm(ix, entry_node_idx):
+                    cur_d = round(max(0.0, cum_dist), 2)
+                    if hw_safe_dist is None or cur_d < hw_safe_dist:
+                        hw_safe_dist = cur_d
+                        hw_break_reason = "untrusted_fork_arm_road"
+                    break
+
                 # Entry vector for downstream service-loop orientation check
                 if ci > 0:
                     _, _, prev_x, prev_z, _ = coords[ci - 1]
@@ -2493,8 +2886,9 @@ class MapIndex:
                     u_cur = back_nodes[bi].node_uid
                     xy_p = self.get_node_xy(u_prev)
                     xy_c = self.get_node_xy(u_cur)
-                    if xy_p is None or xy_c is None:
-                        continue
+                    if xy_p is None or xy_c is None or self.has_untrusted_road_between(u_prev, u_cur):
+                        # Conservative neutral straight when upstream lane-continuity context is broken/untrusted
+                        return (True, "", pre_lanes, round(widened_len, 1))
                     seg_len, _ = self._segment_arc_length(u_prev, xy_p[0], xy_p[1], u_cur, xy_c[0], xy_c[1])
                     rd_b = self.get_directional_road_attrs(u_prev, u_cur)
                     acc_back += seg_len
@@ -2563,15 +2957,21 @@ class MapIndex:
             else:
                 enriched.append(fk)
 
+        hw_trunc = bool(hw_break_reason) and (hw_safe_dist is not None and hw_safe_dist <= max_lookahead_m)
+        hw_discard = "" if enriched else (f"corridor_truncated:{hw_break_reason}" if hw_trunc else "no_highway_forks_ahead")
         return HighwayExitProjectionDiagnostics(
             forks=enriched,
             matched_segment_index=best_abs_idx,
             lateral_error_m=round(best_lat, 2),
             heading_error_deg=round(best_ang, 1),
             route_node_hit_ratio=round(hit_ratio, 3),
-            discard_reason="" if enriched else "no_highway_forks_ahead",
+            discard_reason=hw_discard,
             on_route=True,
             current_road_class=cur_road_cls,
             current_road_lanes=cur_road_lanes,
             current_one_way=cur_one_way,
+            corridor_safe_dist_m=round(hw_safe_dist, 2) if hw_safe_dist is not None else None,
+            corridor_break_reason=hw_break_reason,
+            truncated_by_integrity=hw_trunc,
+            in_untrusted_sector=False,
         )

@@ -16,6 +16,10 @@
 
 ## 当前状态与交接入口
 
+**2027-01-01 · v1.5.1-beta 双平台已公开发布。** 两端附注标签均指向发行恢复点 [`aac5070`](https://github.com/Shimakazer233/RHODES-NAV/commit/aac5070aacee24b24aef435282531a525583a329)。GitHub 与 Gitee 各四份附件匿名下载均成功，与签名原件逐字节一致。Gitee 通过浏览器补齐附件后，正式同步复核通过，`signature_verified=true`。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [同步复核](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/53131597260)
+
+**升级验收。** v1.5.0-beta 正式客户端在本机检查更新遇到 Gitee 列表 API 限流，切换网络后仍为 HTTP 403。分段验证中，旧版按公开发行页和远程标签选中新版，真实下载、验签、隔离安装和新版启动健康检查通过。配置与自定义语音一致，零冲突。待接口恢复后复核旧版界面在线发现与进程交接。[双平台发布与升级验收](testing/V1.5.1_TOLL_ACCEPTANCE.md#双平台发布与升级验收)
+
 **2027-01-01 · v1.5.1-beta 开发与缺陷修复结项。** 高速收费站图标和语音默认关闭。独立附表绑定活动地图，由原有模式仲裁和局部信任判定控制。普通道路接缝、弯道与单出口连接处的误撤销已修复。玩家确认连续收费站实驾通过。05 号塞尔维亚样本存在外部绕行，直到驶出分岔才确认必经，实际提前 6.33 秒开播，作为正常晚报保留。[最终验收](testing/V1.5.1_TOLL_ACCEPTANCE.md#最终实现与实驾结论) · [玩家说明](releases/v1.5.1-beta.md)
 
 **下一阶段 P0 · 地图索引重建产生散落缓存文件。** 本轮仅登记，后续单独排查生成位置、生命周期和清理边界。
@@ -97,9 +101,9 @@ RHODES NAV 是本机 Windows x64 上的 ETS2 轻量驾驶辅助，当前离线�
 
 ## 验证、构建和下一步
 
-v1.5.0-beta 的 220 项回归与便携版验收见[更新器报告](testing/V1.5.0_UPDATER_TEST_REPORT.md)。已签名产物位于 `dist/candidate-20270101-v150-signed-6fed6323/`。发行附件应逐字节复用。下一版本使用独立构建目录并按[签名流程](releases/UPDATER_SIGNING.md)核对公钥、清单与签名。两个同机加密副本依赖同一 Windows 账户和应用缓存，跨设备备份仍需负责人设置口令并导出到离线介质。
+v1.5.1-beta 正式回归 241 项、第二阶段 12 项、第三阶段 19 项全部通过。已签名产物位于 `dist/candidate-20270101-v151-signed-c643c52c/`。发行附件应逐字节复用。[四件套摘要和回归](testing/V1.5.1_TOLL_ACCEPTANCE.md#签名发行包与回归) · [上一版更新器验收](testing/V1.5.0_UPDATER_TEST_REPORT.md)
 
-全新无 Python 系统、外部语音路径、真实突然断电、长期文件占用仍待验证。升级中断演练使用进程终止。真实跨版本在线安装需在下一个签名版本发布后复核。
+下一版本使用独立构建目录并按[签名流程](releases/UPDATER_SIGNING.md)核对公钥、清单与签名。两个同机加密副本依赖同一 Windows 账户和应用缓存，跨设备备份仍需负责人设置口令并导出到离线介质。全新无 Python 系统、外部语音路径、真实突然断电、长期文件占用仍待验证。升级中断演练使用进程终止。
 
 ### v1.4.0-beta 验收基线与延续观察项
 

@@ -46,7 +46,6 @@ APP_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB per log file
 APP_LOG_BACKUP_COUNT = 5
 MAX_MAP_FAILURE_REPORTS = 10
 
-_USER_HOME_WIN_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"'<>|]+", re.IGNORECASE)
 _STEAM_ID64_RE = re.compile(r"\b7656119\d{10}\b")
 _ETS2_PROFILE_LOG_RE = re.compile(r"(Set profile finished:\s*')([^']+)(')")
 _ETS2_PROFILE_PATH_RE = re.compile(r"([\\/]profiles[\\/])([0-9A-Fa-f]{6,}|[^\\/\s\"'<>|]+)", re.IGNORECASE)
@@ -154,27 +153,28 @@ def sanitize_text(text: str, *, extra_redactions: tuple[str, ...] = ()) -> str:
         out = str(text)
         homes, users, hosts = _collect_sensitive_literals()
 
+        # Remove the full home segment even for names containing spaces.
+        out = re.sub(r"""(?i)[a-z]:[\\/]+Users[\\/]+[^\\/\r\n"'<>|]+""", "<USER_HOME>", out)
         for home in homes:
-            if home:
-                out = out.replace(home, "<USER_HOME>")
-                fwd = home.replace("\\", "/")
-                if fwd != home:
-                    out = out.replace(fwd, "<USER_HOME>")
-
-        out = _USER_HOME_WIN_RE.sub("<USER_HOME>", out)
+            for prefix in (home, home.replace("\\", "/")):
+                out = re.sub(re.escape(prefix), "<USER_HOME>", out, flags=re.IGNORECASE)
+        out = re.sub(r"""(?:[a-zA-Z]:[\\/]+|\\\\)[^"'<>\r\n|]*""", "<PATH>", out)
         out = _ETS2_PROFILE_LOG_RE.sub(r"\1<PROFILE>\3", out)
         out = _ETS2_PROFILE_PATH_RE.sub(r"\1<PROFILE>", out)
         out = _STEAM_ID64_RE.sub("<STEAM_ID>", out)
 
         for extra in extra_redactions:
-            if extra and len(extra) >= 2:
-                out = out.replace(extra, "<REDACTED>")
+            if extra:
+                pattern = re.escape(extra)
+                if len(extra) == 1 and extra.isascii():
+                    pattern = rf"(?<!\w){pattern}(?!\w)"
+                out = re.sub(pattern, "<REDACTED>", out, flags=re.IGNORECASE)
 
         for user in users:
-            out = out.replace(user, "<USER>")
+            out = re.sub(re.escape(user), "<USER>", out, flags=re.IGNORECASE)
 
         for host in hosts:
-            out = out.replace(host, "<HOST>")
+            out = re.sub(re.escape(host), "<HOST>", out, flags=re.IGNORECASE)
 
         return out
     except Exception:
@@ -185,7 +185,8 @@ def sanitize_path(path: Path | str | None) -> str:
     """Return a privacy-redacted string representation of a filesystem path."""
     if path is None:
         return ""
-    return sanitize_text(str(path))
+    filename = re.split(r"[\\/]", str(path))[-1]
+    return sanitize_text(filename) if "." in filename else "<PATH>"
 
 
 def sanitize_data(obj: Any, *, extra_redactions: tuple[str, ...] = ()) -> Any:
@@ -196,10 +197,11 @@ def sanitize_data(obj: Any, *, extra_redactions: tuple[str, ...] = ()) -> Any:
         return sanitize_text(str(obj), extra_redactions=extra_redactions)
     if isinstance(obj, dict):
         return {
-            sanitize_text(str(k), extra_redactions=extra_redactions): sanitize_data(
+            sanitize_text(str(k)): sanitize_data(
                 v, extra_redactions=extra_redactions
             )
             for k, v in obj.items()
+            if str(k).lower() not in {"active_profile", "profile_name", "username", "hostname", "steam_id"}
         }
     if isinstance(obj, (list, tuple)):
         return [sanitize_data(v, extra_redactions=extra_redactions) for v in obj]
@@ -911,11 +913,10 @@ def _extract_sanitized_game_log_excerpt(docs_dir: Path | None, *, extra_redactio
 
     lines = raw.splitlines()
     picked: list[str] = []
-    # First 35 lines usually contain OS, game init version, command line, and language
-    for ln in lines[:35]:
-        picked.append(ln)
     picked.append("--- [Filtered mount / mod / map / error lines] ---")
     keywords = (
+        "Set profile finished:",
+        "User path",
         "[mods]",
         "[fs]",
         "[zipfs]",
@@ -926,7 +927,7 @@ def _extract_sanitized_game_log_excerpt(docs_dir: Path | None, *, extra_redactio
         "Mounting extra package",
         "map/",
     )
-    for ln in lines[35:]:
+    for ln in lines:
         if any(k in ln for k in keywords):
             picked.append(ln)
         if len(picked) >= 260:
@@ -955,7 +956,11 @@ def _read_text_tail_sanitized(
                 raw = b"... (earlier log lines omitted)\n" + fh.read()
             else:
                 raw = fh.read()
-        return sanitize_text(raw.decode("utf-8", errors="replace"), extra_redactions=extra_redactions)
+        text = raw.decode("utf-8", errors="replace")
+        if path.suffix == ".json":
+            data = json.loads(text)
+            return json.dumps(sanitize_data(data, extra_redactions=extra_redactions), ensure_ascii=False, indent=2)
+        return sanitize_text(text, extra_redactions=extra_redactions)
     except Exception:
         return None
 
@@ -964,6 +969,16 @@ def default_diagnostic_export_filename() -> str:
     """Return a clean default filename for an exported diagnostic ZIP bundle."""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return f"RHODES_NAV_diag_v{__version__}_{stamp}.zip"
+
+
+def _public_index_fields(values: dict[str, Any]) -> dict[str, Any]:
+    counts = {
+        "node_count", "road_count", "prefab_count", "traffic_light_prefab_count",
+        "speed_sign_count", "sector_count", "sectors_built_count", "untrusted_sector_count",
+        "sectors_built", "sectors_untrusted", "sectors_total_discovered", "prefabs_timing_untrusted",
+        "prefabs_topo_untrusted", "roads_untrusted", "encrypted_archives_count",
+    }
+    return {k: int(v) for k, v in values.items() if k in counts and re.fullmatch(r"[0-9]{1,12}", str(v))}
 
 
 def export_diagnostics_bundle(
@@ -1062,13 +1077,14 @@ def export_diagnostics_bundle(
                 "unknown_override_risk": idx.unknown_override_risk,
                 "speed_sign_integrity": idx.speed_sign_integrity,
                 "isolated_sector_count": len(idx.untrusted_sectors),
-                "integrity_summary": idx.integrity_summary,
+                "integrity_summary": _public_index_fields(idx.integrity_summary) if idx.is_loaded else {},
                 "has_speed_signs": idx.has_speed_signs,
-                "meta": dict(idx.meta),
+                "meta": _public_index_fields(idx.meta) if idx.is_loaded else {},
             }
             st = engine.map_builder.status
             map_builder_summary = {
                 "state": st.state,
+                "task_id": st.task_id,
                 "stage": st.stage,
                 "progress_pct": st.progress_pct,
                 "error": st.error,
@@ -1107,11 +1123,7 @@ def export_diagnostics_bundle(
                 }
             else:
                 try:
-                    idx = MapIndex.load_file(
-                        db_path,
-                        expected_version=detected.game_version if detected else "",
-                        expected_fingerprint=detected.map_fingerprint if detected else "",
-                    )
+                    idx = MapIndex.load_runtime(db_path, detected)
                     map_idx_summary = {
                         "is_loaded": idx.is_loaded,
                         "load_error": idx.load_error,
@@ -1120,9 +1132,9 @@ def export_diagnostics_bundle(
                         "unknown_override_risk": idx.unknown_override_risk,
                         "speed_sign_integrity": idx.speed_sign_integrity,
                         "isolated_sector_count": len(idx.untrusted_sectors),
-                        "integrity_summary": idx.integrity_summary,
+                        "integrity_summary": _public_index_fields(idx.integrity_summary) if idx.is_loaded else {},
                         "has_speed_signs": idx.has_speed_signs,
-                        "meta": dict(idx.meta),
+                        "meta": _public_index_fields(idx.meta) if idx.is_loaded else {},
                     }
                     idx.close()
                 except Exception as exc:
@@ -1157,9 +1169,11 @@ def export_diagnostics_bundle(
                 "archives": arc_list,
                 "active_mods": list(detected.active_mods),
                 "notes": list(detected.notes),
+                "errors": list(detected.errors),
             }
 
         cfg_dict = eff_cfg.to_dict() if hasattr(eff_cfg, "to_dict") else {}
+        cfg_dict = {k: v for k, v in cfg_dict.items() if isinstance(v, (bool, int, float))}
         eff_mode = eff_cfg.effective_map_runtime_mode if hasattr(eff_cfg, "effective_map_runtime_mode") else (
             "pure_sdk" if eff_cfg.map_compat_mode else "standard"
         )

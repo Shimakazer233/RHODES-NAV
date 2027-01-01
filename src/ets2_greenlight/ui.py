@@ -162,8 +162,6 @@ class VoiceAndMapSettingsDialog:
         self.cfg = cfg
         self.on_status_msg = on_status_msg
         self.on_mode_changed = on_mode_changed
-        self._last_build_state: str = self.engine.map_builder.status.state
-        self._failure_prompt_shown = False
 
         self.win = tk.Toplevel(parent)
         self.win.title("语音包管理与本地地图索引 // RHODES NAV")
@@ -782,7 +780,6 @@ class VoiceAndMapSettingsDialog:
             else:
                 self.on_status_msg(f"已切换至智能兼容模式（实验性），正在准备构建部分地图索引 ({reason})")
                 if auto_rebuild_smart:
-                    self._failure_prompt_shown = False
                     self.engine.rebuild_map_index_async(allow_partial=True)
                 elif show_dialogs:
                     rebuild_now = messagebox.askyesno(
@@ -792,7 +789,6 @@ class VoiceAndMapSettingsDialog:
                         parent=self.win,
                     )
                     if rebuild_now:
-                        self._failure_prompt_shown = False
                         self.engine.rebuild_map_index_async(allow_partial=True)
         else:
             if loaded:
@@ -833,7 +829,6 @@ class VoiceAndMapSettingsDialog:
         if self.cfg.map_compat_mode:
             self.on_status_msg("当前处于纯 SDK 兼容模式，请先切换至标准模式或智能兼容模式再重建索引")
             return
-        self._failure_prompt_shown = False
         started = self.engine.rebuild_map_index_async(allow_partial=self.cfg.allow_partial_map_index)
         if not started:
             self.on_status_msg("地图索引正在后台构建中...")
@@ -865,7 +860,6 @@ class VoiceAndMapSettingsDialog:
         if self.cfg.map_compat_mode:
             self._map_progress_var.set(0.0)
             self._map_status_var.set(self._format_map_status())
-            self._last_build_state = st.state
             self.win.after(250, self._poll_map_build)
             return
 
@@ -873,7 +867,7 @@ class VoiceAndMapSettingsDialog:
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"后台构建中 ({st.progress_pct:.0f}%): {st.stage}")
             self._map_status_lbl.config(fg=FG_ACCENT)
-        elif st.state == "ready":
+        elif st.state == "ready" and self.engine.map_index.is_loaded:
             self._map_progress_var.set(100.0)
             idx_tag = "部分索引" if st.index_mode != "complete" else "完整索引"
             iso_s = f" · 隔离扇区 {len(st.missing_sectors)}" if st.missing_sectors else ""
@@ -886,8 +880,7 @@ class VoiceAndMapSettingsDialog:
             self._map_progress_var.set(0.0)
             self._map_status_var.set(f"{st.stage}: {st.error}")
             self._map_status_lbl.config(fg=COLOR_RED)
-            if self._last_build_state == "building" and not self._failure_prompt_shown:
-                self._failure_prompt_shown = True
+            if self.engine.map_builder.claim_failure(st.task_id):
                 self.win.after(120, lambda err=st.error: self._prompt_compat_mode_after_failure(err))
         elif st.state == "cancelled":
             self._map_progress_var.set(0.0)
@@ -896,7 +889,6 @@ class VoiceAndMapSettingsDialog:
         else:
             self._map_status_var.set(self._format_map_status())
             self._map_status_lbl.config(fg=FG_PRIMARY)
-        self._last_build_state = st.state
         self.win.after(250, self._poll_map_build)
 
 
@@ -911,7 +903,7 @@ class GreenLightWindow:
         self._wizard_dlg: FirstRunWizardDialog | None = None
         self._hotkey_l_prev = False
         self._hotkey_s_prev = False
-        self._last_map_build_state: str = "idle"
+        self._last_map_task = 0
         self._map_notice_clear_mono: float | None = None
         self._pending_after_ids: list[str] = []
 
@@ -1864,7 +1856,7 @@ class GreenLightWindow:
             self.driving_hud.set_system_notice(f"地图索引更新中({brief}) · 暂用直道模式", accent_color=HUD_AMBER)
             self._map_notice_clear_mono = None
 
-    def _prompt_compat_mode_after_bg_failure(self, err_text: str) -> None:
+    def _prompt_compat_mode_after_bg_failure(self, err_text: str, task_id: int | None = None) -> None:
         if self.cfg.map_compat_mode or not self.root.winfo_exists():
             return
         # Avoid interrupting active driving HUD or duplicating open wizard/settings dialogs
@@ -1873,6 +1865,8 @@ class GreenLightWindow:
         if self._wizard_dlg is not None and self._wizard_dlg.win.winfo_exists():
             return
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
+            return
+        if task_id is not None and not self.engine.map_builder.claim_failure(task_id):
             return
         picked = prompt_map_failure_mode_choice(self.root, err_text)
         if picked == "smart_compat":
@@ -1900,7 +1894,6 @@ class GreenLightWindow:
                 self._map_notice_clear_mono = None
                 self.driving_hud.set_system_notice("")
                 self._refresh_mode_indicators()
-            self._last_map_build_state = st.state
             return
 
         if st.state == "building":
@@ -1908,7 +1901,8 @@ class GreenLightWindow:
             self._set_footer(f"⚠ 地图索引后台重建中 ({pct}%) · {st.stage}（期间暂用直道降级）")
             self.driving_hud.set_system_notice(f"地图索引后台重建 {pct}% · 暂用直道模式", accent_color=HUD_AMBER)
             self._map_notice_clear_mono = None
-        elif st.state == "ready" and self._last_map_build_state == "building":
+        elif st.state == "ready" and st.task_id != self._last_map_task and self.engine.map_index.is_loaded:
+            self._last_map_task = st.task_id
             is_part = st.index_mode != "complete" or self.engine.map_index.is_partial_index
             tag_zh = "部分地图索引（谨慎自动降级）" if is_part else "完整地图索引"
             self._set_footer(
@@ -1919,16 +1913,20 @@ class GreenLightWindow:
                 accent_color=HUD_CYAN,
             )
             self._map_notice_clear_mono = now_mono + 3.5
-        elif st.state == "failed" and self._last_map_build_state == "building":
+        elif st.state == "failed" and st.task_id != self._last_map_task:
+            self._last_map_task = st.task_id
             self._set_footer(f"⚠ 地图索引重建失败（{st.error or '未知错误'}），可在「语音与地图」切换智能兼容或纯SDK模式")
             self.driving_hud.set_system_notice("地图索引重建失败 · 可切换兼容模式", accent_color=HUD_RED)
             self._map_notice_clear_mono = now_mono + 8.0
-            self.root.after(150, lambda err=st.error: self._prompt_compat_mode_after_bg_failure(err))
+            self.root.after(150, lambda: self._prompt_compat_mode_after_bg_failure(st.error, st.task_id))
+        elif st.state in ("cancelled", "ready") and st.task_id != self._last_map_task:
+            self._last_map_task = st.task_id
+            self.driving_hud.set_system_notice("")
+            self._set_footer("地图环境已变化或构建已取消，等待有效索引")
         elif self._map_notice_clear_mono is not None and now_mono >= self._map_notice_clear_mono:
             self._map_notice_clear_mono = None
             self.driving_hud.set_system_notice("")
             self._set_footer(self._audio_status_text())
-        self._last_map_build_state = st.state
 
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():

@@ -25,32 +25,32 @@
 ## 二、Phase 3C 源码实现清单
 
 ### 1. 三种用户运行模式与旧配置兼容升级
-- **[`__init__.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/__init__.py)**：版本号更新为 `1.4.0-beta`（仅在开发分支 `feat/phase-3c-v1.4.0-beta`）。
-- **[`config.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/config.py)** 与 **[`config.example.json`](file:///d:/A欧卡2红绿灯提醒工具/config/config.example.json)**：
+- **[`__init__.py`](../../../src/ets2_greenlight/__init__.py)**：版本号更新为 `1.4.0-beta`（仅在开发分支 `feat/phase-3c-v1.4.0-beta`）。
+- **[`config.py`](../../../src/ets2_greenlight/config.py)** 与 **[`config.example.json`](../../../config/config.example.json)**：
   - 新增 `map_runtime_mode`（`"standard" | "smart_compat" | "pure_sdk"`，默认 `"standard"`）与 `smart_compat_notice_ack`（默认 `False`）。
   - 完整保留 `map_compat_mode` 字段并保持最高优先级同步：`map_compat_mode=True` 始终强制解析为 `pure_sdk` 与 `cross_file_policy="conservative"`。
   - **旧配置无损升级**：v1.3.1 缺失两字段 → 升级为 `standard`（保守策略）；v1.3.2/v1.3.3 `map_compat_mode=True` → 自动升级为 `pure_sdk`；`False` → `standard`；绝不未经用户选择自动放宽 `unknown_override_risk` 限制。
   - 派生策略属性：`allow_partial_map_index` 与 `cross_file_policy="cautious_partial"` **仅**在用户显式启用 `smart_compat` 时生效。
 
 ### 2. 引擎三模式调度、车辆/摄像机双坐标诊断与导出
-- **[`models.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/models.py)**：扩展 `DynamicDegradationSnapshot`，记录 `configured_mode`、`isolated_sector_count`、`truck_sector_x/z/id`、`truck_sector_trusted`、`truck_sector_reason`、`recovery_stopped_sec` 及恢复阈值、以及自由摄像机字段 `camera_available`、`camera_world_x/y/z`、`camera_sector_id`、`camera_truck_distance_m`、`free_cam_detached`。
-- **[`degradation.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/degradation.py)**：
+- **[`models.py`](../../../src/ets2_greenlight/models.py)**：扩展 `DynamicDegradationSnapshot`，记录 `configured_mode`、`isolated_sector_count`、`truck_sector_x/z/id`、`truck_sector_trusted`、`truck_sector_reason`、`recovery_stopped_sec` 及恢复阈值、以及自由摄像机字段 `camera_available`、`camera_world_x/y/z`、`camera_sector_id`、`camera_truck_distance_m`、`free_cam_detached`。
+- **[`degradation.py`](../../../src/ets2_greenlight/degradation.py)**：
   - 新增 `world_to_sector(world_x, world_z)`，按 ETS2 标准 4,000 m 扇区网格计算 `sec±XXXX±YYYY`。
   - 在 `begin_frame()` 中同时采样车辆实际位置与 `CameraReader` 自由摄像机位置，水平间距 `> 30 m` 时置 `free_cam_detached=True`（精准识别控制台 `goto` 后尚未按 `F9`/`Ctrl+F9` 传送车辆的场景，避免测试误判）。
   - 即使处于游戏暂停或 `teleport_or_reload` 当帧（`truck_coords_ok`），也立即判定车辆所在扇区可信性，确保 `F9` 传送落入不可信扇区当帧即切换 `degraded_pure_sdk`。
-- **[`engine.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/engine.py)**：
+- **[`engine.py`](../../../src/ets2_greenlight/engine.py)**：
   - 新增 `set_map_runtime_mode("standard" | "smart_compat" | "pure_sdk")`，同步更新 `DynamicDegradationArbiter.cross_file_policy`，原 `set_map_compat_mode()` 保留为向后兼容封装。
   - `rebuild_map_index_async(allow_partial=...)` 自动按当前模式传递 `allow_partial=False`（标准模式）或 `allow_partial=True`（智能兼容模式），`pure_sdk` 模式下严禁构建并保留原库文件。
   - `step_once()` 在线（或测试注入读端）时读取 `CameraReader` 供诊断对比，不影响任何导航算法。
-- **[`diagnostics.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/diagnostics.py)** & **[`cli.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/cli.py)**：
+- **[`diagnostics.py`](../../../src/ets2_greenlight/diagnostics.py)** & **[`cli.py`](../../../src/ets2_greenlight/cli.py)**：
   - 脱敏诊断 ZIP（`diagnostics_summary.json`）与 `--mode selfcheck` 输出 `map_runtime_mode`、`cross_file_policy`、`index_mode`、`unknown_override_risk`、`isolated_sector_count` 及 `runtime_degradation` 快照，同时保留旧字段 `runtime_mode` 兼容。
 
 ### 3. 初始化向导、语音与地图设置及主界面/诊断抽屉
-- **[`setup_wizard.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/setup_wizard.py)**：
+- **[`setup_wizard.py`](../../../src/ets2_greenlight/setup_wizard.py)**：
   - 新增 `confirm_smart_compat_first_use()`（首次启用智能兼容模式的风险说明与一次确认，持久化至 `smart_compat_notice_ack`）。
   - 新增 `prompt_map_failure_mode_choice()`：索引构建遇到受保护模组失败时，明确提供「智能兼容模式（实验性）」「纯 SDK 兼容模式」「暂不切换」三选一。
   - 向导第 3 步新增「智能兼容(实验)」按钮并与原有「使用兼容模式（纯 SDK）」并列。
-- **[`ui.py`](file:///d:/A欧卡2红绿灯提醒工具/src/ets2_greenlight/ui.py)**：
+- **[`ui.py`](../../../src/ets2_greenlight/ui.py)**：
   - 「语音与地图」窗口升级为三模式单选组：**标准模式（完整索引）** / **智能兼容模式（实验性 · 自动降级）** / **纯 SDK 兼容模式**。
   - 主界面顶栏徽章由统一函数 `format_runtime_mode_badge()` 驱动，严格区分 `完整地图` / `部分地图(谨慎)` / `局部降级` / `自动降级(纯SDK)` / `纯SDK兼容模式`，含防误标硬守卫：**只要索引为 `partial_isolated` 或存在未知覆盖风险，绝不显示「完整地图」**。
   - 驾驶模式/最小化状态下屏蔽后台构建失败弹窗，且动态降级不增加额外提示音或频繁弹窗。
@@ -69,7 +69,7 @@
 
 ![ETS2 1.62 + Beyond V12 二维扇区分布与边界道路实证图](./beyond_sector_distribution_map.png)
 
-> 高清原图文件：[beyond_sector_distribution_map.png](file:///d:/A欧卡2红绿灯提醒工具/docs/reports/beyond_sector_distribution_map.png)
+> 高清原图文件：[beyond_sector_distribution_map.png](./beyond_sector_distribution_map.png)
 
 | 扇区分类 | 数量 | 占比 / 说明 | 图示颜色 |
 |---|---:|---|---|
@@ -120,10 +120,10 @@
 
 提供以下两种直接启动方式（均位于分支 `feat/phase-3c-v1.4.0-beta`，**均不会修改游戏本体与存档**）：
 1. **独立便携测试版（强烈推荐用于隔离实车验收）**：
-   - 目录：[dist/RHODES_NAV_v1.4.0-beta_win64](file:///d:/A欧卡2红绿灯提醒工具/dist/RHODES_NAV_v1.4.0-beta_win64)
+   - 本地历史目录 `dist/RHODES_NAV_v1.4.0-beta_win64`
    - 启动程序：`RHODES_NAV.exe`（自带独立 `config/default_config.json`、`data/`、`logs/` 与 51 条 HachiMic 语音，不干扰源码目录配置）
 2. **源码直启开发模式**：
-   - 根目录双击 [启动绿灯提醒.bat](file:///d:/A欧卡2红绿灯提醒工具/启动绿灯提醒.bat)
+   - 根目录双击 [启动绿灯提醒.bat](../../../启动绿灯提醒.bat)
 
 ### 2. 控制台传送注意事项（防止自由摄像机误判）
 
@@ -149,7 +149,7 @@
 
 1. **全量自动化回归测试**：`172 / 172` 全部通过（耗时 `18.34 s`，**0 失败、0 错误、0 跳过**）：
    - 完整保留原有 `166` 项测试（含 `test_audio_lifecycle.py` 全部 14 项真实 Windows `waveOut` 音频生命周期测试、`test_map_compat_mode.py` 全部测试、Phase 3A 8 项与 Phase 3B 7 项测试、双平台发布回归 6 项测试）。
-   - 新增 **[`tests/test_phase3c_modes_and_ui.py`](file:///d:/A欧卡2红绿灯提醒工具/tests/test_phase3c_modes_and_ui.py)**（6 项 Phase 3C 专项回归）：
+   - 新增 **[`tests/test_phase3c_modes_and_ui.py`](../../../tests/test_phase3c_modes_and_ui.py)**（6 项 Phase 3C 专项回归）：
      - `test_three_modes_config_persistence_and_legacy_upgrade`
      - `test_three_mode_switching_engine_and_cross_file_policy`
      - `test_format_runtime_mode_badge_never_mislabels_partial_as_full`

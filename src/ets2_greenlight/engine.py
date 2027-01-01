@@ -12,13 +12,16 @@ Wires together:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
+import sqlite3
 import threading
 import time
 from typing import Any, Callable
 import uuid
+from collections.abc import Iterator
 
 from .audio import (
     PRIORITY_GREENWAVE,
@@ -34,7 +37,7 @@ from .green_wave import GreenWaveController
 from .green_wave_logger import GreenWaveDebugLogger
 from .highway_exit import HighwayExitController
 from .highway_exit_logger import HighwayExitDiagLogger
-from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment
+from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment, sdk_session_key
 from .map_index import MapIndex
 from .matcher import LaneTrafficLightMatcher
 from .models import ChannelStatus, EngineFrame, TimingEstimate
@@ -85,16 +88,13 @@ class CoreEngine:
         self.camera_reader = camera_reader or CameraReader()
 
         self._auto_detect_env = bool(auto_detect_env)
-        # Auto-detect ETS2 environment for cache compatibility validation (fast, read-only)
-        self.detected_env: DetectedEts2Env | None = (
-            detect_ets2_environment(
-                game_dir_override=self.cfg.ets2_game_dir,
-                docs_dir_override=self.cfg.ets2_docs_dir,
-            )
-            if auto_detect_env
-            else None
-        )
-
+        self._map_generation = 0
+        self._watch_wake = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._producer_online: bool | None = None
+        self._sdk_session: tuple | None = None
+        self._session_pending = False
+        self.detected_env = self._detect() if auto_detect_env and not self.cfg.map_compat_mode else None
         self._map_db_path = self.cfg.resolve_path(self.cfg.map_index_path)
         if self.cfg.map_compat_mode:
             # Strict isolation in Pure SDK Compatibility Mode: never load or delete existing index file
@@ -102,13 +102,7 @@ class CoreEngine:
         elif map_index is not None:
             self.map_index = map_index
         else:
-            exp_ver = self.detected_env.game_version if self.detected_env else ""
-            exp_fp = self.detected_env.map_fingerprint if self.detected_env else ""
-            self.map_index = MapIndex.load_file(
-                self._map_db_path,
-                expected_version=exp_ver,
-                expected_fingerprint=exp_fp,
-            )
+            self.map_index = self._load_index(self.detected_env)
         self.map_builder = MapIndexBuilder(self._map_db_path)
 
         # Voice packs & non-intrusive audio playback
@@ -125,7 +119,7 @@ class CoreEngine:
         self._sync_default_ready_clip()
 
         self.matcher = LaneTrafficLightMatcher(self.cfg)
-        self.timing = TimingEstimator(self.cfg, cache_path=self.cfg.resolve_path(self.cfg.timing_cache_path))
+        self.timing = self._new_timing(self.detected_env)
         self.state_machine = AnnouncementStateMachine(self.cfg, session_id=self.session_id)
         self.degradation_arbiter = DynamicDegradationArbiter(
             self.cfg,
@@ -318,6 +312,115 @@ class CoreEngine:
         with self._lock:
             self._sync_default_ready_clip()
 
+    def _detect(self) -> DetectedEts2Env:
+        try:
+            return detect_ets2_environment(
+                game_dir_override=self.cfg.ets2_game_dir, docs_dir_override=self.cfg.ets2_docs_dir,
+            )
+        except OSError as exc:
+            return DetectedEts2Env(errors=[f"environment_io:{type(exc).__name__}"])
+
+    def _new_timing(self, env: DetectedEts2Env | None) -> TimingEstimator:
+        path = None
+        if not self.cfg.map_compat_mode and env and env.game_dir and env.game_version and env.map_fingerprint and not env.errors:
+            base = self.cfg.resolve_path(self.cfg.timing_cache_path)
+            path = base.with_name(f"{base.stem}.{env.map_fingerprint}{base.suffix}")
+        return TimingEstimator(self.cfg, cache_path=path)
+
+    def _invalidate_session(self) -> None:
+        self._map_generation += 1
+        if self.map_builder.status.state == "building":
+            self._auto_rebuild_attempted = False
+        self.map_builder.cancel()
+        self._session_pending = True
+        self.timing = self._new_timing(None)
+        self.matcher.clear_lock()
+        self.state_machine.reset_transient(clear_dedup=True)
+        self.announcer.cancel_pending(max_priority=PRIORITY_STOP, include_audition=False)
+        self.speed_assist.reset()
+        reason = "compat_mode_pure_sdk" if self.cfg.map_compat_mode else "environment_pending"
+        self._install_index(MapIndex(load_error=reason))
+
+    def refresh_environment(self) -> DetectedEts2Env:
+        """Probe off the sampling lock, then install only for the same session."""
+        with self._lock:
+            generation = self._map_generation
+        env = self._detect()
+        with self._lock:
+            if generation != self._map_generation or self._stop_event.is_set():
+                return self.detected_env or env
+            old = self.detected_env
+            changed = old is None or (old.map_fingerprint, old.errors) != (env.map_fingerprint, env.errors)
+            if not changed and not self._session_pending and not self.map_index.file_changed():
+                return env
+            if self._session_pending:
+                self._map_generation += 1  # Supersede any concurrent validation of a pending session.
+            else:
+                self._invalidate_session()
+            if changed:
+                self._auto_rebuild_attempted = False
+            self.detected_env = env
+            generation = self._map_generation
+        index = None if self.cfg.map_compat_mode else self._load_index(env)
+        timing = self._new_timing(env)
+        with self._lock:
+            if generation != self._map_generation or self._stop_event.is_set():
+                if index is not None:
+                    index.close()
+                return self.detected_env or env
+            self.timing = timing
+            self._session_pending = False
+            if index is not None:
+                self._install_index(index)
+        return env
+
+    def _watch_environment(self) -> None:
+        # A reload requests immediate verification. Periodic probes also catch
+        # replacements with preserved file times, without scanning on each frame.
+        while not self._stop_event.is_set():
+            self._watch_wake.wait(timeout=10.0)
+            self._watch_wake.clear()
+            if self._stop_event.is_set():
+                break
+            if self.cfg.map_compat_mode:
+                marker = sdk_session_key(self.cfg.ets2_docs_dir)
+                with self._lock:
+                    if self.cfg.map_compat_mode and self._sdk_session != marker:
+                        self._invalidate_session()
+                        self._session_pending = False
+                        self._sdk_session = marker
+                continue
+            try:
+                self.refresh_environment()
+                self.maybe_auto_rebuild_map_index()
+            except Exception:
+                logger.exception("Environment refresh failed")
+
+    def _load_index(self, env: DetectedEts2Env | None) -> MapIndex:
+        if self._auto_detect_env:
+            return MapIndex.load_runtime(self._map_db_path, env)
+        # Explicit offline playback/test harness, with no live installation to verify.
+        return MapIndex.load_file(
+            self._map_db_path,
+            expected_version=env.game_version if env else "",
+            expected_fingerprint=env.map_fingerprint if env else "",
+        )
+
+    def _install_index(self, index: MapIndex) -> None:
+        """Caller owns the engine lock. Revoke old guidance before publishing the new index."""
+        old = self.map_index
+        self.map_index = index
+        self.degradation_arbiter.set_cross_file_policy(self.cfg.cross_file_policy)
+        self.degradation_arbiter.set_map_index(index)
+        self.preview.set_map_index(index)
+        self.highway_exit.set_map_index(index)
+        self.highway_exit.reset(clear_spoken=True)
+        self.speed_assist.set_map_index(index)
+        self.green_wave.reset(clear_spoken=True)
+        self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT, include_audition=False)
+        self._latest_frame = None
+        old.close()
+
     def set_map_runtime_mode(self, mode: str) -> tuple[bool, str]:
         """Switch between the three user map modes:
         - `standard`: Complete trusted map index (`allow_partial=False`, `cross_file_policy="conservative"`).
@@ -329,75 +432,37 @@ class CoreEngine:
         if mode not in ("standard", "smart_compat", "pure_sdk"):
             raise ValueError(f"Unsupported map runtime mode: {mode!r}")
 
-        if mode == "pure_sdk":
-            self.map_builder.cancel()
-            with self._lock:
-                self.cfg.map_runtime_mode = "pure_sdk"
-                self.cfg.map_compat_mode = True
-                old = self.map_index
-                isolated = MapIndex(load_error="compat_mode_pure_sdk")
-                self.map_index = isolated
-                self.degradation_arbiter.set_cross_file_policy("conservative")
-                self.degradation_arbiter.set_map_index(isolated)
-                self.preview.set_map_index(isolated)
-                self.preview.reset()
-                self.highway_exit.set_map_index(isolated)
-                self.highway_exit.reset(clear_spoken=True)
-                self.speed_assist.set_map_index(isolated)
-                self.green_wave.reset(clear_spoken=False)
-                self.announcer.cancel_pending(max_priority=PRIORITY_NAV_EXIT)
-                old.close()
-            logger.info("Map runtime mode -> pure_sdk (static map index isolated, file preserved).")
-            return (True, "compat_mode_pure_sdk")
-
-        # Switching to `standard` or `smart_compat`: re-detect env and strictly validate SQLite index on disk
-        env: DetectedEts2Env | None = self.detected_env
-        if self._auto_detect_env:
-            env = detect_ets2_environment(
-                game_dir_override=self.cfg.ets2_game_dir,
-                docs_dir_override=self.cfg.ets2_docs_dir,
-            )
-            self.detected_env = env
-        exp_ver = env.game_version if env else ""
-        exp_fp = env.map_fingerprint if env else ""
-        validated = MapIndex.load_file(
-            self._map_db_path,
-            expected_version=exp_ver,
-            expected_fingerprint=exp_fp,
-        )
         with self._lock:
+            self._map_generation += 1
+            generation = self._map_generation
+            self.map_builder.cancel()
             self.cfg.map_runtime_mode = mode
-            self.cfg.map_compat_mode = False
+            self.cfg.map_compat_mode = mode == "pure_sdk"
+            self._session_pending = False
             self._auto_rebuild_attempted = False
-            old = self.map_index
-            self.map_index = validated
-            self.degradation_arbiter.set_cross_file_policy(self.cfg.cross_file_policy)
-            self.degradation_arbiter.set_map_index(validated)
-            self.preview.set_map_index(validated)
-            self.preview.reset()
-            self.highway_exit.set_map_index(validated)
-            self.highway_exit.reset(clear_spoken=True)
-            self.speed_assist.set_map_index(validated)
-            self.green_wave.reset(clear_spoken=False)
-            old.close()
-        if validated.is_loaded:
-            logger.info(
-                "Map runtime mode -> %s (policy=%s): preserved map index validated and reloaded (%s, index_mode=%s, risk=%s).",
-                mode,
-                self.cfg.cross_file_policy,
-                validated.index_version_tag,
-                validated.index_mode,
-                validated.unknown_override_risk,
-            )
-            return (True, "")
-        reason = validated.load_error or "map_index_unloaded"
-        logger.info(
-            "Map runtime mode -> %s (policy=%s): preserved map index not usable (%s).",
-            mode,
-            self.cfg.cross_file_policy,
-            reason,
-        )
-        return (False, reason)
+            if self.cfg.map_compat_mode:
+                self.timing = self._new_timing(None)
+                self.detected_env = None
+                self._sdk_session = None
+                self._watch_wake.set()
+                self._install_index(MapIndex(load_error="compat_mode_pure_sdk"))
+                return True, "compat_mode_pure_sdk"
+            self._install_index(MapIndex(load_error="environment_pending"))
+
+        env = self._detect() if self._auto_detect_env else self.detected_env
+        validated = self._load_index(env)
+        with self._lock:
+            if generation != self._map_generation or self._stop_event.is_set():
+                validated.close()
+                return False, "session_changed"
+            if self._auto_detect_env and env != self.detected_env:
+                self.timing = self._new_timing(env)
+                self.matcher.clear_lock()
+                self.state_machine.reset_transient(clear_dedup=True)
+                self.speed_assist.reset()
+            self.detected_env = env
+            self._install_index(validated)
+            return validated.is_loaded, validated.load_error
 
     def set_map_compat_mode(self, enabled: bool) -> tuple[bool, str]:
         """Backward-compatible wrapper mapping `True -> pure_sdk`, `False -> standard`."""
@@ -411,9 +476,9 @@ class CoreEngine:
             if self._map_index_injected or self.map_index.is_loaded:
                 return (False, "")
             err = self.map_index.load_error or "map_index_unloaded"
-            if err == "rebuilding_swap":
+            if self._session_pending or self.map_builder.status.state == "building":
                 return (False, err)
-            if self.detected_env is None or self.detected_env.game_dir is None:
+            if self.detected_env is None or self.detected_env.game_dir is None or self.detected_env.errors:
                 return (False, err)
             return (True, err)
 
@@ -424,15 +489,25 @@ class CoreEngine:
         on_done: Callable[[MapBuildStatus], None] | None = None,
     ) -> bool:
         """Automatically kick off a one-shot background rebuild when map index is missing or invalidated."""
+        if self._session_pending and not self._watch_thread:
+            self.refresh_environment()
         with self._lock:
-            if self._auto_rebuild_attempted:
+            if self._auto_rebuild_attempted or self._stop_event.is_set():
                 return False
             needed, reason = self.needs_map_index_rebuild()
             if not needed:
                 return False
             self._auto_rebuild_attempted = True
+            snapshot = self.detected_env
         logger.warning("Local map index invalid/missing (%s); starting automatic background rebuild.", reason)
-        return self.rebuild_map_index_async(on_progress=on_progress, on_done=on_done)
+        started = self.rebuild_map_index_async(
+            on_progress=on_progress, on_done=on_done, _snapshot=snapshot,
+        )
+        if not started:
+            with self._lock:
+                if self.detected_env is snapshot and self.map_builder.status.state != "building":
+                    self._auto_rebuild_attempted = False
+        return started
 
     def rebuild_map_index_async(
         self,
@@ -440,94 +515,86 @@ class CoreEngine:
         allow_partial: bool | None = None,
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         on_done: Callable[[MapBuildStatus], None] | None = None,
+        _snapshot: DetectedEts2Env | None = None,
     ) -> bool:
-        """Rebuild local SQLite map index in background thread and hot-swap atomically upon success."""
         with self._lock:
-            if self.cfg.map_compat_mode:
-                logger.info("Skipping map index rebuild while Pure SDK Compatibility Mode is active.")
+            if _snapshot is not None and (_snapshot is not self.detected_env or self._session_pending):
                 return False
-            eff_allow_partial = self.cfg.allow_partial_map_index if allow_partial is None else bool(allow_partial)
-        env = detect_ets2_environment(
-            game_dir_override=self.cfg.ets2_game_dir,
-            docs_dir_override=self.cfg.ets2_docs_dir,
-        )
-        self.detected_env = env
+            if self.cfg.map_compat_mode or self._stop_event.is_set():
+                return False
+            generation = self._map_generation
+            partial = self.cfg.allow_partial_map_index if allow_partial is None else bool(allow_partial)
+        env = _snapshot or self._detect()
 
-        def _before_swap() -> None:
+        def current() -> bool:
+            return (generation == self._map_generation and not self.cfg.map_compat_mode
+                    and not self._stop_event.is_set() and self.detected_env is env)
+
+        @contextmanager
+        def guard() -> Iterator[None]:
+            observed = self._detect()
             with self._lock:
-                self.map_index.close()
-                self.map_index = MapIndex(
-                    load_error="compat_mode_pure_sdk" if self.cfg.map_compat_mode else "rebuilding_swap"
-                )
-                self.degradation_arbiter.set_map_index(self.map_index)
-                self.preview.set_map_index(self.map_index)
-                self.highway_exit.set_map_index(self.map_index)
-                self.speed_assist.set_map_index(self.map_index)
+                if not current() or observed.map_fingerprint != env.map_fingerprint or observed.errors:
+                    self._watch_wake.set()
+                    raise InterruptedError("stale_environment")
+                self._install_index(MapIndex(load_error="rebuilding_swap"))
+                yield
 
-        def _after(st: MapBuildStatus) -> None:
+        def finished(st: MapBuildStatus) -> None:
+            # Never reopen an old file on a failed/cancelled build. Verify the
+            # replacement against a fresh observation before the final commit.
+            index = None
+            if st.state == "ready":
+                index = self._load_index(env)
+            observed = self._detect()
+            if (observed.map_fingerprint, observed.errors) != (env.map_fingerprint, env.errors):
+                if index is not None:
+                    index.close()
+                    index = None
+                st.state, st.error = "cancelled", "stale_environment"
+                self._watch_wake.set()
             with self._lock:
-                if self.cfg.map_compat_mode:
-                    # User switched to Pure SDK Compatibility Mode while build was running: keep strictly isolated!
-                    isolated = MapIndex(load_error="compat_mode_pure_sdk")
-                    old = self.map_index
-                    self.map_index = isolated
-                    self.degradation_arbiter.set_map_index(isolated)
-                    self.preview.set_map_index(isolated)
-                    self.highway_exit.set_map_index(isolated)
-                    self.speed_assist.set_map_index(isolated)
-                    old.close()
-                    should_load = False
+                if not current():
+                    if index is not None:
+                        index.close()
+                    st.state, st.error = "cancelled", "session_changed"
+                elif index is not None:
+                    self._install_index(index)
+                    if not index.is_loaded:
+                        st.state, st.stage, st.error = "failed", "索引校验失败", index.load_error
                 else:
-                    should_load = True
-
-            if should_load:
-                if st.state == "ready":
-                    new_idx = MapIndex.load_sqlite(
-                        self._map_db_path,
-                        expected_version=env.game_version,
-                        expected_fingerprint=env.map_fingerprint,
-                    )
-                    with self._lock:
-                        if self.cfg.map_compat_mode:
-                            new_idx.close()
-                        else:
-                            old = self.map_index
-                            self.map_index = new_idx
-                            self.degradation_arbiter.set_map_index(new_idx)
-                            self.preview.set_map_index(new_idx)
-                            self.highway_exit.set_map_index(new_idx)
-                            self.speed_assist.set_map_index(new_idx)
-                            self.green_wave.reset(clear_spoken=True)
-                            old.close()
-                else:
-                    # Re-open existing DB if swap did not happen
-                    reopened = MapIndex.load_file(
-                        self._map_db_path,
-                        expected_version=env.game_version,
-                        expected_fingerprint=env.map_fingerprint,
-                    )
-                    with self._lock:
-                        if self.cfg.map_compat_mode:
-                            reopened.close()
-                        else:
-                            self.map_index = reopened
-                            self.degradation_arbiter.set_map_index(reopened)
-                            self.preview.set_map_index(reopened)
-                            self.highway_exit.set_map_index(reopened)
-                            self.speed_assist.set_map_index(reopened)
+                    self._install_index(MapIndex(load_error=st.error or "map_build_failed"))
             if on_done is not None:
                 on_done(st)
 
-        return self.map_builder.build_async(
-            env=env,
-            allow_partial=eff_allow_partial,
-            on_progress=on_progress,
-            before_swap=_before_swap,
-            on_done=_after,
-        )
+        with self._lock:
+            if generation != self._map_generation or self._stop_event.is_set():
+                return False
+            if self.map_builder.status.state == "building":
+                return False
+            self._map_generation += 1
+            generation = self._map_generation
+            if self.detected_env != env:
+                self.timing = self._new_timing(env)
+                self.matcher.clear_lock()
+                self.state_machine.reset_transient(clear_dedup=True)
+                self.speed_assist.reset()
+            self.detected_env = env
+            self._session_pending = False
+            self._install_index(MapIndex(load_error="rebuilding_swap"))
+            started = self.map_builder.build_async(
+                env=env, allow_partial=partial, on_progress=on_progress, swap_guard=guard, on_done=finished,
+            )
+            if started:
+                self._auto_rebuild_attempted = True
+            return started
 
     def cancel_map_index_build(self) -> None:
-        self.map_builder.cancel()
+        with self._lock:
+            self._map_generation += 1
+            self.map_builder.cancel()
+            if self.map_index.load_error == "rebuilding_swap":
+                self._install_index(MapIndex(load_error="cancelled_by_user"))
 
     def test_voice(
         self,
@@ -636,6 +703,15 @@ class CoreEngine:
 
             tel = self.telemetry_reader.read(now_mono=ts)
             producer_online = tel.status == ChannelStatus.ONLINE and tel.sdk_active
+            if self._auto_detect_env and not self._map_index_injected:
+                reconnect = producer_online and self._producer_online is False
+                if reconnect or tel.teleport_or_reload:
+                    self._invalidate_session()
+                    if self.cfg.map_compat_mode:
+                        self._session_pending = False
+                    else:
+                        self._watch_wake.set()
+                self._producer_online = producer_online
             sems = self.semaphore_reader.read(now_mono=ts, producer_confirmed_online=producer_online)
             route = self.route_reader.read(now_mono=ts)
             cam_pose = self.camera_reader.read() if (producer_online or self._camera_reader_injected) else None
@@ -666,57 +742,78 @@ class CoreEngine:
 
             decision = self.state_machine.step(ts, tel, match, target_timing)
 
-            # Phase 3B/3C: Per-feature corridor integrity, sector/camera pose & dynamic degradation arbiter
-            self.degradation_arbiter.begin_frame(
-                ts,
-                tel,
-                route,
-                is_stopped=self.state_machine.is_stopped_locked,
-                camera_pose=cam_pose,
-            )
+            # A corrupt map must never starve SDK decisions or leave a stale HUD on screen.
+            # Retry only the map consumers, once, using the same telemetry and no static data.
+            for attempt in range(2):
+                try:
+                    # Phase 3B/3C: Per-feature corridor integrity, sector/camera pose & dynamic degradation arbiter
+                    self.degradation_arbiter.begin_frame(
+                        ts,
+                        tel,
+                        route,
+                        is_stopped=self.state_machine.is_stopped_locked,
+                        camera_pose=cam_pose,
+                    )
 
-            # Independent ahead-intersection live preview (unaffected by voice toggle or 100m stop filter)
-            prev_state = self.preview.update(
-                ts,
-                tel,
-                sems.items,
-                route,
-                match,
-                self.timing,
-                is_stopped=self.state_machine.is_stopped_locked,
-                degradation_arbiter=self.degradation_arbiter,
-            )
+                    # Independent ahead-intersection live preview (unaffected by voice toggle or 100m stop filter)
+                    prev_state = self.preview.update(
+                        ts,
+                        tel,
+                        sems.items,
+                        route,
+                        match,
+                        self.timing,
+                        is_stopped=self.state_machine.is_stopped_locked,
+                        degradation_arbiter=self.degradation_arbiter,
+                    )
 
-            # Green Wave V2 speed-interval advisory (100% decoupled from voice-pack tiers/stitching!)
-            gw_advice = self.green_wave.step(
-                ts,
-                tel,
-                prev_state,
-                route,
-                is_stopped=self.state_machine.is_stopped_locked,
-            )
+                    # Green Wave V2 speed-interval advisory (100% decoupled from voice-pack tiers/stitching!)
+                    gw_advice = self.green_wave.step(
+                        ts,
+                        tel,
+                        prev_state,
+                        route,
+                        is_stopped=self.state_machine.is_stopped_locked,
+                    )
+
+                    # Independent Highway Exit & Interchange advisory (zero coupling to traffic lights / green wave)
+                    hw_advice = self.highway_exit.step(
+                        ts,
+                        tel,
+                        route,
+                        voice_available_fn=self.voice_manager.has_event_clip,
+                        degradation_arbiter=self.degradation_arbiter,
+                    )
+
+                    # Independent Speed Limit Assist (does NOT alter Green Wave solver or other modules)
+                    sa_snap = self.speed_assist.step(
+                        ts,
+                        tel,
+                        route,
+                        degradation_arbiter=self.degradation_arbiter,
+                    )
+
+                    deg_snap = self.degradation_arbiter.finalize_frame()
+
+                    break
+                except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError) as exc:
+                    if attempt or self.map_index.backend_kind != "sqlite":
+                        raise
+                    if not isinstance(exc, sqlite3.Error):
+                        # Data conversion errors must originate in a map query, not in unrelated controllers.
+                        trace = exc.__traceback__
+                        while trace and trace.tb_frame.f_globals.get("__name__") != MapIndex.__module__:
+                            trace = trace.tb_next
+                        if trace is None:
+                            raise
+                    reason = f"sqlite_runtime_error:{type(exc).__name__}"
+                    logger.error("Map index quarantined (%s)", reason)
+                    self._install_index(MapIndex(load_error=reason))
+                    self._watch_wake.set()
+
             self.green_wave_logger.observe_frame(ts, tel, prev_state, gw_advice)
-
-            # Independent Highway Exit & Interchange advisory (zero coupling to traffic lights / green wave)
-            hw_advice = self.highway_exit.step(
-                ts,
-                tel,
-                route,
-                voice_available_fn=self.voice_manager.has_event_clip,
-                degradation_arbiter=self.degradation_arbiter,
-            )
             self.highway_exit_logger.observe_frame(ts, tel, route, hw_advice)
-
-            # Independent Speed Limit Assist (does NOT alter Green Wave solver or other modules)
-            sa_snap = self.speed_assist.step(
-                ts,
-                tel,
-                route,
-                degradation_arbiter=self.degradation_arbiter,
-            )
             self.speed_assist_logger.observe_frame(ts, tel, route, sa_snap)
-
-            deg_snap = self.degradation_arbiter.finalize_frame()
 
             if decision.cancel_pending_audio:
                 self.announcer.cancel_pending(max_priority=PRIORITY_STOP, include_audition=False)
@@ -1039,6 +1136,11 @@ class CoreEngine:
         self.announcer.start()
         self._thread = threading.Thread(target=self._loop, name="ETS2GreenLightLoop", daemon=True)
         self._thread.start()
+        if self._auto_detect_env and not self._map_index_injected:
+            self._watch_thread = threading.Thread(target=self._watch_environment, name="ETS2MapWatch", daemon=True)
+            if self.cfg.map_compat_mode:
+                self._watch_wake.set()
+            self._watch_thread.start()
         if self.cfg.status_api_enabled:
             self._start_status_api()
 
@@ -1087,8 +1189,14 @@ class CoreEngine:
             logger.warning("Could not start loopback status API: %s", exc)
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self.map_builder.cancel()
+        with self._lock:
+            self._stop_event.set()
+            self._map_generation += 1
+            self.map_builder.cancel()
+            self._watch_wake.set()
+        if self._watch_thread:
+            self._watch_thread.join(timeout=2.0)
+        self.map_builder.wait(2.0)
         if self._http_server is not None:
             self._http_server.shutdown()
             self._http_server.server_close()

@@ -22,7 +22,7 @@ import threading
 from typing import Any
 
 from .models import HighwayExitAdvice, RouteSnapshot, TelemetrySnapshot
-from .recorder import sanitize_text
+from .diagnostics import sanitize_data
 
 
 class HighwayExitDiagLogger:
@@ -98,7 +98,7 @@ class HighwayExitDiagLogger:
             return
         if self._bytes_written >= max(5 * 1024 * 1024, self.max_total_bytes // 2):
             return
-        line = sanitize_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + "\n"
+        line = json.dumps(sanitize_data(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._lock:
             if self._fh is None:
                 return

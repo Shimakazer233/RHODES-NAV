@@ -605,6 +605,7 @@ class IntersectionPreviewEngine:
             mode_tag = "纯SDK兼容模式"
         elif route_discard_reason.startswith("partial_degraded:") or route_discard_reason in (
             "in_untrusted_sector",
+            "sector_recovery",
             "cross_file_override_risk_conservative_degrade",
         ):
             mode_tag = "自动降级(纯SDK)"
@@ -701,7 +702,14 @@ class IntersectionPreviewEngine:
         self._pinned_current_pos = (cl_a.center_x, cl_a.center_z)
 
         dir_a = match.direction_label if match.target_group_id == cl_a.group_id else DirectionHint.STRAIGHT.value
-        use_mt_corridor = bool(self.cfg.greenwave_use_map_timing and allow_map_timing)
+
+        def trusted_timing(items: list[SemaphoreItem]) -> bool:
+            return self.cfg.greenwave_use_map_timing and allow_map_timing and all(
+                self.map_index.first_untrusted_fraction(
+                    telemetry.world_x, telemetry.world_z, item.world_x, item.world_z
+                ) is None for item in items
+            )
+
         slot_a = _build_slot_from_items(
             role="current",
             intersection_id=cl_a.group_id,
@@ -715,7 +723,7 @@ class IntersectionPreviewEngine:
             paused=telemetry.paused,
             mode_tag=mode_tag,
             map_index=self.map_index,
-            use_map_timing=use_mt_corridor,
+            use_map_timing=trusted_timing(items_a),
             match_basis="corridor_cluster",
         )
         if match.lane_uncertain and match.target_group_id == cl_a.group_id:
@@ -738,7 +746,7 @@ class IntersectionPreviewEngine:
                 paused=telemetry.paused,
                 mode_tag=mode_tag,
                 map_index=self.map_index,
-                use_map_timing=use_mt_corridor,
+                use_map_timing=trusted_timing(items_b),
                 match_basis="corridor_cluster",
             )
         else:

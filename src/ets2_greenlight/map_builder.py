@@ -7,6 +7,7 @@ Never unpacks or redistributes original game map files.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 import fnmatch
@@ -19,9 +20,11 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import struct
+import uuid
 import time
 import traceback
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from .config import PROJECT_ROOT
 from .diagnostics import sanitize_path, write_map_build_failure_report
@@ -66,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 INDEX_SCHEMA_VERSION = "2.3"
 PARSER_VERSION = "ets2_v907_ppd25_v6"
-_DLC_PROBE_CACHE_VERSION = 1
+_DLC_PROBE_CACHE_VERSION = 2
 
 # Fallback prefixes used ONLY when an archive cannot be opened/probed cleanly
 _FALLBACK_MAP_DLC_PREFIXES = (
@@ -105,10 +108,12 @@ class DetectedEts2Env:
     active_mods: list[str] = field(default_factory=list)
     map_fingerprint: str = ""
     notes: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass
 class MapBuildStatus:
+    task_id: int = 0
     state: str = "idle"  # idle | building | ready | cancelled | failed
     stage: str = ""
     done_units: int = 0
@@ -126,7 +131,7 @@ class MapBuildStatus:
     map_fingerprint: str = ""
     failure_report_path: str = ""
     warnings: list[str] = field(default_factory=list)
-    index_mode: str = "complete"  # complete | partial_isolated
+    index_mode: str = "unavailable"  # Only a completed build has a usable mode.
     untrusted_sector_count: int = 0
     untrusted_prefab_count: int = 0
     untrusted_road_count: int = 0
@@ -143,7 +148,7 @@ class MapBuildStatus:
 def _find_ets2_game_dir(configured: str = "") -> Path | None:
     candidates: list[Path] = []
     if configured:
-        candidates.append(Path(configured))
+        return Path(configured)
     candidates.extend(
         [
             Path(r"D:\SteamLibrary\steamapps\common\Euro Truck Simulator 2"),
@@ -172,7 +177,7 @@ def _find_ets2_game_dir(configured: str = "") -> Path | None:
 def _find_ets2_docs_dir(configured: str = "") -> Path | None:
     candidates: list[Path] = []
     if configured:
-        candidates.append(Path(configured))
+        return Path(configured)
     candidates.extend(
         [
             Path(r"D:\Documents\Euro Truck Simulator 2"),
@@ -201,7 +206,7 @@ _PKG_NAME_RE = re.compile(r'package_name\s*:\s*"([^"]+)"', re.IGNORECASE)
 _COMPAT_VER_RE = re.compile(r'compatible_versions\[\]\s*:\s*"([^"]+)"', re.IGNORECASE)
 
 
-def _parse_game_log_active_mods(log_path: Path) -> tuple[str, str, list[tuple[str, str]]]:
+def _parse_game_log_active_mods(log_path: Path, errors: list[str] | None = None) -> tuple[str, str, list[tuple[str, str]]]:
     """Extract `(game_version, active_profile, ordered_active_mods)` preserving exact load order.
 
     Each entry in `ordered_active_mods` is `("local", mod_name)` or `("workshop", workshop_id)`
@@ -211,24 +216,35 @@ def _parse_game_log_active_mods(log_path: Path) -> tuple[str, str, list[tuple[st
     active_profile = ""
     ordered_mods: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    if not log_path.exists():
-        return (game_version, active_profile, ordered_mods)
-
+    if errors is None:
+        errors = []
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        errors.append(f"log_unreadable:{type(exc).__name__}")
         return (game_version, active_profile, ordered_mods)
 
+    # An appended log can contain several game sessions and profile activations.
+    start = text.rfind("Euro Truck Simulator 2 init ver.")
+    if start >= 0:
+        text = text[start:]
     m_ver = re.search(r"Euro Truck Simulator 2 init ver\.([0-9A-Za-z._-]+)", text)
     if not m_ver:
         m_ver = re.search(r"Detected matching game version:\s*Euro Truck Simulator 2\s+([0-9A-Za-z._-]+)", text)
     if m_ver:
         game_version = m_ver.group(1).strip()
 
-    for m_prof in re.finditer(r"Set profile finished:\s*'([^']+)'", text):
-        active_profile = m_prof.group(1).strip()
-
+    expected = None
     for line in text.splitlines():
+        profile = re.search(r"Set profile finished:\s*'([^']*)'", line)
+        header = re.search(r"\[mods\] Active (\d+) mods?\b", line)
+        if profile or header:
+            if profile:
+                active_profile = profile.group(1).strip()
+            expected = int(header.group(1)) if header else None
+            seen.clear()
+            ordered_mods.clear()
+            continue
         if "[mods] Active " not in line:
             continue
         m_wm = _WORKSHOP_MOD_LINE_RE.search(line)
@@ -247,7 +263,26 @@ def _parse_game_log_active_mods(log_path: Path) -> tuple[str, str, list[tuple[st
                     seen.add(key)
                     ordered_mods.append(key)
 
+    if expected is None and not ordered_mods and "[mods] Active " in text:
+        errors.append("incomplete_mod_list")
+    if expected is not None and expected != len(ordered_mods):
+        errors.append("incomplete_mod_list")
+    if not game_version or not active_profile:
+        errors.append("incomplete_game_session")
     return (game_version, active_profile, ordered_mods)
+
+
+def sdk_session_key(configured_docs: str) -> tuple | None:
+    """Lightweight profile/batch marker for memory-only SDK learning. No archive scan."""
+    try:
+        docs = _find_ets2_docs_dir(configured_docs)
+        if docs is None:
+            return None
+        errors: list[str] = []
+        version, profile, mods = _parse_game_log_active_mods(docs / "game.log.txt", errors)
+        return (version, profile, tuple(mods)) if not errors else None
+    except OSError:
+        return None
 
 
 def _parse_game_log_metadata(log_path: Path) -> tuple[str, str, list[str], list[str]]:
@@ -284,10 +319,7 @@ def _resolve_workshop_mod_packages(wdir: Path, game_version: str = "") -> list[P
 
     versions_sii = wdir / "versions.sii"
     if versions_sii.is_file():
-        try:
-            text = versions_sii.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+        text = versions_sii.read_text(encoding="utf-8", errors="replace")
         version_matched: list[str] = []
         universal_pkgs: list[str] = []
         for m in _PKG_VER_BLOCK_RE.finditer(text):
@@ -318,10 +350,11 @@ def _resolve_workshop_mod_packages(wdir: Path, game_version: str = "") -> list[P
                     if cand not in resolved:
                         resolved.append(cand)
                     break
-        if resolved:
-            return resolved
+            else:
+                return []  # A declared package went missing. Do not pick an unrelated version.
+        return resolved
 
-    # Fallback without versions.sii (or if versions.sii referenced nothing present on disk)
+    # Legacy workshop layout without versions.sii.
     archives = sorted(wdir.glob("*.zip")) + sorted(wdir.glob("*.scs"))
     if archives:
         return archives
@@ -340,43 +373,60 @@ def _resolve_workshop_mod_packages(wdir: Path, game_version: str = "") -> list[P
     return sub_mods
 
 
+def _archive_signature(path: Path, size: int) -> str:
+    """Hash public ZIP directory metadata (including CRCs), never open protected entries."""
+    digest = hashlib.blake2b(digest_size=16)
+    with path.open("rb") as stream:
+        magic = stream.read(4)
+        if magic[:2] == b"PK":
+            stream.seek(max(0, size - 65557))
+            tail = stream.read()
+            end = tail.rfind(b"PK\\x05\\x06")
+            if end >= 0 and len(tail) >= end + 22:
+                directory_size, offset = struct.unpack_from("<II", tail, end + 12)
+                if offset + directory_size <= size and offset != 0xFFFFFFFF:
+                    stream.seek(offset)
+                    while directory_size:
+                        block = stream.read(min(directory_size, 1024 * 1024))
+                        if not block:
+                            raise OSError("short ZIP directory")
+                        digest.update(block)
+                        directory_size -= len(block)
+                    return digest.hexdigest()
+            # Unknown ZIP layout: include the directory tail without extraction.
+            digest.update(tail)
+        elif size <= 1024 * 1024:
+            digest.update(magic)
+            digest.update(stream.read())
+        else:
+            # Large HashFS: bounded samples avoid reading many GiB at launch.
+            for offset in (0, size // 2, size - 65536):
+                stream.seek(offset)
+                digest.update(stream.read(65536))
+    return digest.hexdigest()
+
+
 def _fingerprint_archive_entry(p: Path) -> list[Any]:
-    """Compute a fast, deterministic fingerprint tuple for a file archive or unpacked mod directory."""
-    if p.is_dir():
-        digest = hashlib.sha256()
-        count = 0
-        # Walk top-level metadata and map/def/prefab trees deterministically
-        for top_name in ("versions.sii", "manifest.sii"):
-            tf = p / top_name
-            if tf.is_file():
-                try:
-                    st = tf.stat()
-                    digest.update(f"{top_name}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
-                    count += 1
-                except OSError:
-                    pass
-        for sub_name in ("def", "map", "prefab"):
-            sub_dir = p / sub_name
-            if not sub_dir.is_dir():
-                continue
-            for root_str, dirnames, filenames in os.walk(sub_dir):
-                dirnames.sort()
-                filenames.sort()
-                for fn in filenames:
-                    fp = Path(root_str) / fn
-                    try:
-                        rel = fp.relative_to(p).as_posix().lower()
-                        st = fp.stat()
-                        digest.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
-                        count += 1
-                    except OSError:
-                        pass
-        return [p.name, "dir", count, digest.hexdigest()[:16]]
-    try:
+    identity = os.path.normcase(str(p.resolve()))
+    if not p.is_dir():
         st = p.stat()
-        return [p.name, st.st_size, int(st.st_mtime)]
-    except OSError:
-        return [p.name, -1, -1]
+        return [identity, st.st_size, st.st_mtime_ns, _archive_signature(p, st.st_size)]
+    digest = hashlib.sha256()
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, children, names in os.walk(p, onerror=fail):
+        children.sort()
+        for name in sorted(names):
+            path = Path(folder) / name
+            if path.suffix.lower() not in {".sii", ".sui", ".ppd", ".base", ".mbd", ".aux", ".data"}:
+                continue
+            st = path.stat()
+            rel = path.relative_to(p).as_posix().lower()
+            digest.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}|".encode())
+            digest.update(_archive_signature(path, st.st_size).encode())
+    return [identity, "dir", digest.hexdigest()]
 
 
 def probe_dlc_has_map_content(archive_path: Path, *, map_module: str = "europe") -> bool:
@@ -425,7 +475,7 @@ def _discover_map_dlc_archives(
                 notes.append(f"dlc_stat_error:{p.name}:{type(exc).__name__}")
             continue
 
-        key = f"{p.name}|{map_module}"
+        key = f"{hashlib.sha256(str(p.resolve()).encode()).hexdigest()}|{map_module}"
         cached = cache.get(key)
         if (
             isinstance(cached, dict)
@@ -445,11 +495,8 @@ def _discover_map_dlc_archives(
                 logger.warning("DLC content probe failed for %s (%s); fallback=%s", p.name, exc, is_map)
                 if notes is not None:
                     notes.append(f"dlc_probe_fallback:{p.name}:{type(exc).__name__}->fallback={is_map}")
-            new_entries[key] = {
-                "size": size,
-                "mtime_ns": mtime_ns,
-                "is_map": is_map,
-            }
+            else:
+                new_entries[key] = {"size": size, "mtime_ns": mtime_ns, "is_map": is_map}
 
         if is_map:
             matched.append(p)
@@ -487,19 +534,22 @@ def detect_ets2_environment(
 
     if env.docs_dir is not None:
         log_path = env.docs_dir / "game.log.txt"
-        ver, prof, ordered_mods = _parse_game_log_active_mods(log_path)
+        ver, prof, ordered_mods = _parse_game_log_active_mods(log_path, env.errors)
         env.game_version = ver
         env.active_profile = prof
     else:
         ordered_mods = []
+        env.errors.append("docs_missing")
 
     archives: list[Path] = []
     if env.game_dir is not None:
         # Base archives first (lower priority)
         for base_name in ("base.scs", "base_share.scs", "base_map.scs", "def.scs"):
             p = env.game_dir / base_name
-            if p.exists():
+            if p.is_file():
                 archives.append(p)
+            elif base_name in ("base_map.scs", "def.scs"):
+                env.errors.append(f"missing_base_archive:{base_name}")
         # Map DLC archives next: auto-detected by inspecting archive contents (cached by size+mtime)
         archives.extend(
             _discover_map_dlc_archives(
@@ -537,7 +587,11 @@ def detect_ets2_environment(
             if not wdir.exists():
                 env.notes.append(f"missing_workshop_mod:{m_val}")
                 continue
-            pkgs = _resolve_workshop_mod_packages(wdir, env.game_version)
+            try:
+                pkgs = _resolve_workshop_mod_packages(wdir, env.game_version)
+            except OSError as exc:
+                env.errors.append(f"workshop_unreadable:{type(exc).__name__}")
+                continue
             if not pkgs:
                 env.notes.append(f"empty_workshop_mod:{m_val}")
                 continue
@@ -548,9 +602,18 @@ def detect_ets2_environment(
     env.archives = archives
 
     # Compute deterministic fingerprint of game version + ordered archives (including dir mods)
-    fp_items: list[Any] = [env.game_version, env.active_profile, INDEX_SCHEMA_VERSION, PARSER_VERSION]
+    env.errors.extend(note for note in env.notes if note.startswith(
+        ("missing_", "empty_workshop_mod", "dlc_stat_error", "dlc_probe_fallback")
+    ))
+    fp_items: list[Any] = [
+        env.game_version, env.active_profile, INDEX_SCHEMA_VERSION, PARSER_VERSION,
+        ordered_mods, env.active_mods, env.errors,
+    ]
     for p in archives:
-        fp_items.append(_fingerprint_archive_entry(p))
+        try:
+            fp_items.append(_fingerprint_archive_entry(p))
+        except OSError as exc:
+            env.errors.append(f"archive_unreadable:{p.name}:{type(exc).__name__}")
     env.map_fingerprint = hashlib.sha256(json.dumps(fp_items).encode("utf-8")).hexdigest()[:20]
     return env
 
@@ -694,14 +757,48 @@ class MapIndexBuilder:
         self._status = MapBuildStatus(db_path=str(self.db_path))
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._busy = False
+        self._task_id = 0
+        self._prompted = 0
 
     @property
     def status(self) -> MapBuildStatus:
         with self._lock:
-            return MapBuildStatus(**self._status.__dict__)
+            status = MapBuildStatus(**self._status.__dict__)
+            status.task_id = self._task_id
+            if self._busy and status.state != "building":
+                status.state, status.stage = "building", "正在核验索引"
+            return status
+
+    def claim_failure(self, task_id: int) -> bool:
+        with self._lock:
+            if self._busy or self._status.state != "failed" or self._task_id != task_id or self._prompted == task_id:
+                return False
+            self._prompted = task_id
+            return True
 
     def cancel(self) -> None:
-        self._cancel_event.set()
+        with self._lock:
+            self._cancel_event.set()
+
+    def wait(self, timeout: float) -> None:
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def _reserve(self) -> None:
+        self._task_id += 1
+        self._busy = True
+        self._cancel_event = threading.Event()
+        self._status = MapBuildStatus(
+            task_id=self._task_id, state="building", stage="准备扫描地图档案", db_path=str(self.db_path)
+        )
+
+    def _finish(self, result: MapBuildStatus) -> None:
+        with self._lock:
+            result.task_id = self._task_id
+            self._status = result
+            self._busy = False
 
     def build_async(
         self,
@@ -712,29 +809,35 @@ class MapIndexBuilder:
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         before_swap: Callable[[], None] | None = None,
         on_done: Callable[[MapBuildStatus], None] | None = None,
+        swap_guard: Callable[[], ContextManager[None]] | None = None,
     ) -> bool:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return False
-            self._cancel_event.clear()
-            self._status = MapBuildStatus(state="building", stage="准备扫描地图档案", db_path=str(self.db_path))
-
         def _worker() -> None:
-            res = self.build_sync(
-                env=env,
-                sector_filter=sector_filter,
-                allow_partial=allow_partial,
-                on_progress=on_progress,
-                before_swap=before_swap,
-            )
-            if on_done is not None:
-                try:
-                    on_done(res)
-                except Exception as exc:
-                    logger.warning("MapIndexBuilder on_done callback error: %s", exc)
+            try:
+                result = self._build(
+                    env=env, sector_filter=sector_filter, allow_partial=allow_partial,
+                    on_progress=on_progress, before_swap=before_swap, swap_guard=swap_guard,
+                )
+                result.task_id = self._task_id
+                if on_done is not None:
+                    on_done(result)
+            except Exception as exc:
+                logger.exception("Map build worker failed")
+                result = MapBuildStatus(state="failed", stage="构建或装载失败", error=type(exc).__name__)
+            self._finish(result)
 
-        self._thread = threading.Thread(target=_worker, name="ETS2MapIndexBuilder", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._busy:
+                return False
+            self._reserve()
+            self._thread = threading.Thread(target=_worker, name="ETS2MapIndexBuilder", daemon=True)
+            try:
+                self._thread.start()
+            except RuntimeError:
+                self._busy = False
+                self._thread = None
+                self._status.state = "failed"
+                self._status.error = "worker_start_failed"
+                raise
         return True
 
     def build_sync(
@@ -747,8 +850,28 @@ class MapIndexBuilder:
         on_progress: Callable[[MapBuildStatus], None] | None = None,
         before_swap: Callable[[], None] | None = None,
     ) -> MapBuildStatus:
+        with self._lock:
+            if self._busy:
+                return MapBuildStatus(state="failed", error="build_in_progress")
+            self._reserve()
+        try:
+            result = self._build(
+                env=env, sector_filter=sector_filter, map_module=map_module, allow_partial=allow_partial,
+                on_progress=on_progress, before_swap=before_swap,
+            )
+        except Exception:
+            self._finish(MapBuildStatus(state="failed", error="build_interrupted"))
+            raise
+        self._finish(result)
+        return result
+
+    def _build(
+        self, *, env: DetectedEts2Env | None, sector_filter: set[str] | None,
+        allow_partial: bool, on_progress: Callable[[MapBuildStatus], None] | None,
+        before_swap: Callable[[], None] | None, map_module: str = "europe",
+        swap_guard: Callable[[], ContextManager[None]] | None = None,
+    ) -> MapBuildStatus:
         t0 = time.monotonic()
-        self._cancel_event.clear()
         stage_code = "env_detect"
         last_stage_zh = "准备扫描地图档案"
         last_done = 0
@@ -771,7 +894,7 @@ class MapIndexBuilder:
                 try:
                     on_progress(snap)
                 except Exception:
-                    pass
+                    logger.exception("Map progress callback failed")
 
         detected = env or detect_ets2_environment()
         if detected.game_dir is None or not detected.archives:
@@ -804,7 +927,7 @@ class MapIndexBuilder:
                 )
                 return MapBuildStatus(**self._status.__dict__)
 
-        tmp_path = self.db_path.with_suffix(self.db_path.suffix + ".tmp")
+        tmp_path = self.db_path.with_name(f"{self.db_path.name}.{uuid.uuid4().hex}.tmp")
         missing_sectors: list[str] = []
         node_count = 0
         road_count = 0
@@ -820,11 +943,17 @@ class MapIndexBuilder:
                 except OSError:
                     pass
 
+            if detected.errors:
+                raise ValueError("map_environment_unverified:" + ",".join(detected.errors[:5]))
             stage_code = "mount_archives"
             _emit("加载 SCS 虚拟文件系统", 0, 100)
             partial_policy = "partial_isolate" if allow_partial else "strict"
             with LayeredScsFs(detected.archives, partial_policy=partial_policy) as fs:
                 active_fs = fs
+                if fs.failed_archives or len(fs.archives) != len(detected.archives):
+                    missing = [p.name for p in detected.archives if not p.exists()]
+                    missing.extend(name for name, _ in fs.failed_archives)
+                    raise ValueError("archive_mount_incomplete:" + ",".join(missing[:5]))
                 if self._cancel_event.is_set():
                     raise InterruptedError("cancelled_by_user")
 
@@ -900,6 +1029,13 @@ class MapIndexBuilder:
                     visited.add(low_rel)
 
                     rr = fs.read_with_status(norm_rel, topology_critical=topology_critical)
+                    if rr.status == "fallback_used" and is_speed_aux:
+                        enc_speed_aux_shadowed += 1
+                        _record_taint(
+                            mod_name=rr.source_mod, inner_path=norm_rel, resource_kind=resource_kind,
+                            fault_kind="encrypted_shadowed", lower_exists=True,
+                            lower_archive=rr.lower_priority_archive,
+                        )
                     if rr.status in ("ok", "fallback_used") and rr.data:
                         text = rr.data.decode("utf-8", errors="replace")
                         parsed = parse_fn(text)
@@ -1033,7 +1169,7 @@ class MapIndexBuilder:
                 for cf in c_files:
                     if cf.endswith(".sui"):
                         rr_c = fs.read_with_status(f"def/country/{cf}", topology_critical=False)
-                        if rr_c.status in ("encrypted_isolated", "encrypted_shadowed"):
+                        if rr_c.status in ("encrypted_isolated", "encrypted_shadowed", "fallback_used"):
                             _record_taint(
                                 mod_name=rr_c.source_mod,
                                 inner_path=f"def/country/{cf}",
@@ -1056,7 +1192,7 @@ class MapIndexBuilder:
                                 rr_sl = fs.read_with_status(
                                     f"def/country/{slug}/speed_limits.sii", topology_critical=False
                                 )
-                                if rr_sl.status in ("encrypted_isolated", "encrypted_shadowed"):
+                                if rr_sl.status in ("encrypted_isolated", "encrypted_shadowed", "fallback_used"):
                                     _record_taint(
                                         mod_name=rr_sl.source_mod,
                                         inner_path=f"def/country/{slug}/speed_limits.sii",
@@ -1835,7 +1971,6 @@ class MapIndexBuilder:
                         "schema_version": INDEX_SCHEMA_VERSION,
                         "parser_version": PARSER_VERSION,
                         "game_version": detected.game_version,
-                        "active_profile": detected.active_profile,
                         "map_module": map_module,
                         "map_fingerprint": detected.map_fingerprint,
                         "index_mode": index_mode,
@@ -1881,14 +2016,15 @@ class MapIndexBuilder:
 
             # Release any in-process read-only SQLite handle on Windows before atomic replacement
             stage_code = "atomic_swap"
+            if self._cancel_event.is_set():
+                raise InterruptedError("cancelled_by_user")
             if before_swap is not None:
-                try:
-                    before_swap()
-                except Exception as exc:
-                    logger.warning("before_swap hook error: %s", exc)
-
-            # Atomic replace into final target path
-            os.replace(tmp_path, self.db_path)
+                before_swap()
+            with swap_guard() if swap_guard else nullcontext():
+                with self._lock:
+                    if self._cancel_event.is_set():
+                        raise InterruptedError("cancelled_by_user")
+                    os.replace(tmp_path, self.db_path)
             db_size = self.db_path.stat().st_size if self.db_path.exists() else 0
             build_sec = round(time.monotonic() - t0, 3)
 
@@ -1921,7 +2057,7 @@ class MapIndexBuilder:
                 try:
                     on_progress(snap)
                 except Exception:
-                    pass
+                    logger.exception("Map progress callback failed")
             return snap
 
         except InterruptedError:

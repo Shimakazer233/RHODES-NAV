@@ -130,6 +130,7 @@ class DynamicDegradationArbiter:
         self.map_index = map_index
         self.cross_file_policy = cross_file_policy
 
+        self._sector_hyst = _ChannelHysteresis()
         self._preview_hyst = _ChannelHysteresis()
         self._highway_hyst = _ChannelHysteresis()
         self._speed_hyst = _ChannelHysteresis()
@@ -187,6 +188,11 @@ class DynamicDegradationArbiter:
         self.reset()
 
     def reset(self) -> None:
+        # A reload can temporarily detach the database while crossing a boundary.
+        # Preserve an active hold, discarding elapsed time from the old session.
+        held = self._sector_hyst.degraded
+        self._sector_hyst.reset()
+        self._sector_hyst.degraded = held
         self._preview_hyst.reset()
         self._highway_hyst.reset()
         self._speed_hyst.reset()
@@ -286,7 +292,7 @@ class DynamicDegradationArbiter:
             self._truck_sector_z = tsz
             self._truck_sector_id = tsec_id
             if not self.cfg.map_compat_mode and idx is not None and idx.is_loaded:
-                untrusted_reason = idx.untrusted_sectors.get((tsx, tsz))
+                untrusted_reason = idx.sector_reason(tsx, tsz)
                 if untrusted_reason is not None:
                     self._truck_sector_trusted = False
                     self._truck_sector_reason = untrusted_reason or "untrusted_sector"
@@ -360,16 +366,32 @@ class DynamicDegradationArbiter:
         elif idx.is_partial_index or idx.unknown_override_risk != "none":
             self._cautious_partial = True
 
-        # Check whether truck's current coordinates lie inside an untrusted/encrypted sector
-        # (Evaluate on `truck_coords_ok` so F9 teleport / paused frames immediately reflect degradation!)
-        if truck_coords_ok and idx.is_world_point_in_untrusted_sector(telemetry.world_x, telemetry.world_z):
-            self._in_untrusted_sector = True
+        # This gate runs even without a route. Reroutes may clear route-specific
+        # history but cannot establish that the truck has left a protected area.
+        self._in_untrusted_sector = self._truck_sector_trusted is False
+        blocked, _, recovered = self._sector_hyst.step(
+            dt_drive=self._dt_drive if truck_coords_ok else 0.0,
+            speed_mps=self._speed_mps,
+            is_stopped=self._is_stopped,
+            untrusted=self._in_untrusted_sector,
+            reason="in_untrusted_sector",
+            min_sec=self.RECOVERY_MIN_SEC,
+            min_dist_m=self.RECOVERY_MIN_DIST_M,
+            stopped_min_sec=self.RECOVERY_STOPPED_MIN_SEC,
+        )
+        if recovered:
+            # The common hold already satisfied the recovery threshold.
+            self._preview_hyst.reset()
+            self._highway_hyst.reset()
+            self._speed_hyst.reset()
+        if blocked:
+            self._global_block_reason = "in_untrusted_sector" if self._in_untrusted_sector else "sector_recovery"
             self._preview_mode = "degraded_sdk"
             self._highway_mode = "degraded_sdk"
             self._speed_mode = "degraded_sdk"
-            self._preview_reason = "in_untrusted_sector"
-            self._highway_reason = "in_untrusted_sector"
-            self._speed_reason = "in_untrusted_sector"
+            self._preview_reason = self._global_block_reason
+            self._highway_reason = self._global_block_reason
+            self._speed_reason = self._global_block_reason
             self._static_timing_allowed = False
             self._preview_safe_dist_m = 0.0
             self._highway_safe_dist_m = 0.0
@@ -614,21 +636,24 @@ class DynamicDegradationArbiter:
                 overall = "full_map"
 
         rec_sec = max(
+            self._sector_hyst.clean_elapsed_sec,
             self._preview_hyst.clean_elapsed_sec,
             self._highway_hyst.clean_elapsed_sec,
             self._speed_hyst.clean_elapsed_sec,
         )
         rec_dist = max(
+            self._sector_hyst.clean_dist_m,
             self._preview_hyst.clean_dist_m,
             self._highway_hyst.clean_dist_m,
             self._speed_hyst.clean_dist_m,
         )
         rec_stopped = max(
+            self._sector_hyst.stopped_clean_sec,
             self._preview_hyst.stopped_clean_sec,
             self._highway_hyst.stopped_clean_sec,
             self._speed_hyst.stopped_clean_sec,
         )
-        isolated_cnt = len(idx.untrusted_sectors) if (idx is not None and idx.is_loaded) else 0
+        isolated_cnt = idx.isolated_count if (idx is not None and idx.is_loaded) else 0
 
         snap = DynamicDegradationSnapshot(
             overall_mode=overall,

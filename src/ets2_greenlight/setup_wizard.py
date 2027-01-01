@@ -17,7 +17,7 @@ from . import __version__
 from .config import AppConfig
 from .diagnostics import prompt_export_diagnostics_ui
 from .engine import CoreEngine
-from .map_builder import DetectedEts2Env, MapBuildStatus, detect_ets2_environment
+from .map_builder import MapBuildStatus
 from .plugin_ops import import_plugin_update, inspect_plugins, install_plugins, uninstall_plugins
 
 
@@ -183,8 +183,6 @@ class FirstRunWizardDialog:
         self.on_complete = on_complete
         self._auto_build_triggered = False
         self._poll_job: str | None = None
-        self._last_build_state: str = self.engine.map_builder.status.state
-        self._failure_prompt_shown = False
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"RHODES NAV v{__version__} · 初始化向导与插件管理")
@@ -199,13 +197,9 @@ class FirstRunWizardDialog:
         self._plugin_hint_var = tk.StringVar()
         self._map_status_var = tk.StringVar()
         self._map_progress_var = tk.DoubleVar(value=0.0)
-        self._env: DetectedEts2Env = detect_ets2_environment(
-            game_dir_override=self.cfg.ets2_game_dir,
-            docs_dir_override=self.cfg.ets2_docs_dir,
-        )
-
+        self._env = self.engine.detected_env or self.engine.refresh_environment()
         self._build_ui()
-        self._refresh_all_status()
+        self._refresh_all_status(rescan=False)
         self._poll_status()
 
         if auto_build_map:
@@ -512,12 +506,9 @@ class FirstRunWizardDialog:
         )
         self._export_diag_btn.pack(side=tk.LEFT, padx=(8, 0))
 
-    def _refresh_all_status(self) -> None:
-        self._env = detect_ets2_environment(
-            game_dir_override=self.cfg.ets2_game_dir,
-            docs_dir_override=self.cfg.ets2_docs_dir,
-        )
-        self.engine.detected_env = self._env
+    def _refresh_all_status(self, *, rescan: bool = True) -> None:
+        if rescan:
+            self._env = self.engine.refresh_environment()
 
         if self._env.game_dir is not None:
             self._game_dir_var.set(f"已识别游戏目录：{self._env.game_dir}")
@@ -557,7 +548,6 @@ class FirstRunWizardDialog:
             self._map_status_lbl.config(fg=COLOR_AMBER)
             self._compat_mode_btn.config(text="当前：纯SDK", state=tk.DISABLED)
             self._smart_compat_btn.config(text="智能兼容(实验)", state=tk.NORMAL)
-            self._last_build_state = st.state
             return
 
         self._compat_mode_btn.config(text="使用兼容模式", state=tk.NORMAL)
@@ -571,7 +561,7 @@ class FirstRunWizardDialog:
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"{mode_prefix} · 正在构建地图索引 ({st.progress_pct:.0f}%)：{st.stage}")
             self._map_status_lbl.config(fg=FG_ACCENT)
-        elif st.state == "ready":
+        elif st.state == "ready" and self.engine.map_index.is_loaded:
             self._map_progress_var.set(100.0)
             if st.index_mode != "complete" or idx.is_partial_index:
                 iso_cnt = len(idx.untrusted_sectors) if idx.is_loaded else len(st.missing_sectors)
@@ -590,8 +580,7 @@ class FirstRunWizardDialog:
                 f"{st.stage}：{st.error}\n（遇到受保护地图模组时，可选择「智能兼容(实验)」或「使用兼容模式」，或导出诊断报告）"
             )
             self._map_status_lbl.config(fg=COLOR_RED)
-            if self._last_build_state == "building" and not self._failure_prompt_shown:
-                self._failure_prompt_shown = True
+            if self.engine.map_builder.claim_failure(st.task_id):
                 self.win.after(120, lambda err=st.error: self._prompt_mode_choice_on_failure(err))
         elif st.state == "cancelled":
             self._map_progress_var.set(0.0)
@@ -615,7 +604,6 @@ class FirstRunWizardDialog:
                 f"{mode_prefix} · 尚未构建本机地图索引（可点「开始 / 重建索引」，或选择「智能兼容(实验)」/「使用兼容模式」）"
             )
             self._map_status_lbl.config(fg=COLOR_AMBER)
-        self._last_build_state = st.state
 
     def _maybe_auto_build_map(self) -> None:
         if not self.win.winfo_exists() or self._auto_build_triggered or self.cfg.map_compat_mode:
@@ -626,9 +614,8 @@ class FirstRunWizardDialog:
             and self.engine.map_builder.status.state != "building"
         ):
             self._auto_build_triggered = True
-            self._failure_prompt_shown = False
-            self.engine.rebuild_map_index_async()
-            if self.on_status_msg:
+            started = self.engine.maybe_auto_rebuild_map_index()
+            if started and self.on_status_msg:
                 self.on_status_msg("首次启动：已自动开始后台构建本机地图索引...")
 
     def _on_auto_detect_dir(self) -> None:
@@ -778,7 +765,6 @@ class FirstRunWizardDialog:
         if self.on_status_msg:
             self.on_status_msg("已启用智能兼容模式（实验性 · cautious_partial 自动降级与恢复）")
         if auto_rebuild and self._env.game_dir is not None and not loaded:
-            self._failure_prompt_shown = False
             self.engine.rebuild_map_index_async(allow_partial=True)
 
     def _prompt_mode_choice_on_failure(self, err_text: str) -> None:
@@ -819,7 +805,6 @@ class FirstRunWizardDialog:
                 return
             self.engine.set_map_compat_mode(False)
             self.cfg.save()
-        self._failure_prompt_shown = False
         started = self.engine.rebuild_map_index_async()
         if not started and self.on_status_msg:
             self.on_status_msg("地图索引正在后台构建中...")

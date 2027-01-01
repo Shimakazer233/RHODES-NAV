@@ -30,8 +30,13 @@ from .driving_hud import (
 )
 from .engine import CoreEngine
 from .map_builder import MapBuildStatus
-from .models import ChannelStatus, EngineFrame, TrafficLightState
-from .setup_wizard import FirstRunWizardDialog
+from .map_index import MapIndex
+from .models import ChannelStatus, DynamicDegradationSnapshot, EngineFrame, TrafficLightState
+from .setup_wizard import (
+    FirstRunWizardDialog,
+    confirm_smart_compat_first_use,
+    prompt_map_failure_mode_choice,
+)
 from .voice_pack import (
     BUILTIN_PACK_ID,
     CLIP_SCRIPTS_ZH,
@@ -71,6 +76,83 @@ def _state_color(state: int | None) -> str:
     return COLOR_MUTED
 
 
+def format_runtime_mode_badge(
+    cfg: AppConfig,
+    map_index: MapIndex | None,
+    deg: DynamicDegradationSnapshot | None = None,
+) -> tuple[str, str, str]:
+    """Return concise `(badge_text, bg_hex, fg_hex)` for the main window top status badge.
+
+    Guarantees: partial / cautious / degraded modes are NEVER mislabeled as full map mode.
+    """
+    eff_mode = cfg.effective_map_runtime_mode
+    if eff_mode == "pure_sdk" or (deg is not None and deg.overall_mode == "forced_pure_sdk"):
+        return ("纯SDK兼容模式", "#3B2F12", COLOR_AMBER)
+
+    if deg is not None:
+        om = deg.overall_mode
+        if om == "degraded_pure_sdk":
+            return ("自动降级(纯SDK)", "#4A2B12", COLOR_AMBER)
+        if om == "partial_degraded":
+            return ("局部降级", "#3B2F12", COLOR_AMBER)
+        if om == "partial_map_cautious":
+            return ("部分地图(谨慎)", "#14354F", FG_ACCENT)
+        if om == "full_map":
+            # Safety guard: NEVER label partial index or unknown override risk as full map!
+            if (
+                deg.index_mode != "complete"
+                or deg.unknown_override_risk != "none"
+                or (map_index is not None and (map_index.is_partial_index or map_index.unknown_override_risk != "none"))
+            ):
+                return ("部分地图(谨慎)", "#14354F", FG_ACCENT)
+            return ("完整地图", "#123C34", COLOR_GREEN)
+        if om == "no_map_index":
+            if eff_mode == "smart_compat":
+                return ("智能兼容·待建图", "#173A54", COLOR_AMBER)
+            return ("无索引·直道模式", "#26384E", COLOR_AMBER)
+
+    # Pre-frame initial display (before first CoreEngine frame)
+    if eff_mode == "smart_compat":
+        if map_index is not None and map_index.is_loaded and map_index.is_partial_index:
+            return ("部分地图(谨慎)", "#14354F", FG_ACCENT)
+        return ("智能兼容(实验)", "#173A54", FG_ACCENT)
+
+    if map_index is not None and map_index.is_loaded and (
+        map_index.is_partial_index or map_index.unknown_override_risk != "none"
+    ):
+        return ("部分索引·保守", "#3B2F12", COLOR_AMBER)
+    return ("正常模式", "#14324A", FG_ACCENT)
+
+
+def _overall_mode_zh(overall_mode: str) -> str:
+    return {
+        "forced_pure_sdk": "纯SDK兼容模式(手动)",
+        "no_map_index": "无本地地图索引(直道降级)",
+        "degraded_pure_sdk": "自动降级(纯SDK)",
+        "partial_degraded": "局部功能降级",
+        "partial_map_cautious": "部分地图(谨慎)",
+        "full_map": "完整可信地图",
+    }.get(overall_mode, overall_mode)
+
+
+def _channel_mode_zh(mode: str) -> str:
+    return {
+        "forced_pure_sdk": "纯SDK(停用)",
+        "degraded_sdk": "自动降级(纯SDK)",
+        "truncated": "截断运行(仅缺口前)",
+        "cautious": "部分地图(谨慎)",
+        "full": "完整可用",
+    }.get(mode, mode)
+
+
+def _configured_mode_zh(mode: str) -> str:
+    return {
+        "standard": "标准模式",
+        "smart_compat": "智能兼容模式(实验性)",
+        "pure_sdk": "纯SDK兼容模式",
+    }.get(mode, mode)
+
+
 class VoiceAndMapSettingsDialog:
     """Modal/non-blocking settings window for Custom Voice Packs (Section 3) and Map Index (Section 1)."""
 
@@ -80,8 +162,6 @@ class VoiceAndMapSettingsDialog:
         self.cfg = cfg
         self.on_status_msg = on_status_msg
         self.on_mode_changed = on_mode_changed
-        self._last_build_state: str = self.engine.map_builder.status.state
-        self._failure_prompt_shown = False
 
         self.win = tk.Toplevel(parent)
         self.win.title("语音包管理与本地地图索引 // RHODES NAV")
@@ -93,6 +173,7 @@ class VoiceAndMapSettingsDialog:
         self._pack_var = tk.StringVar()
         self._fallback_var = tk.StringVar(value=self.cfg.voice_missing_fallback)
         self._speech_mode_var = tk.StringVar(value=self.cfg.greenwave_speech_mode)
+        self._map_mode_var = tk.StringVar(value=self.cfg.effective_map_runtime_mode)
         self._compat_mode_var = tk.BooleanVar(value=self.cfg.map_compat_mode)
         self._map_progress_var = tk.DoubleVar(value=0.0)
         self._map_status_var = tk.StringVar(value=self._format_map_status())
@@ -103,19 +184,27 @@ class VoiceAndMapSettingsDialog:
         self._poll_map_build()
 
     def _format_map_status(self) -> str:
-        if self.cfg.map_compat_mode:
+        eff_mode = self.cfg.effective_map_runtime_mode
+        if eff_mode == "pure_sdk":
             return (
-                "当前：地图兼容模式（纯 SDK，原有本地索引已彻底隔离且未删除）\n"
+                "当前：纯 SDK 兼容模式（原有本地索引已彻底隔离且未删除）\n"
                 "不可用功能：高速出口与分流提醒、前方降限速预告、静态地图拓扑/配时预测"
             )
+        mode_zh = _configured_mode_zh(eff_mode)
         idx = self.engine.map_index
         if idx.is_loaded:
+            if idx.is_partial_index or idx.unknown_override_risk != "none":
+                return (
+                    f"{mode_zh} · 部分地图索引 [{idx.index_version_tag}] | "
+                    f"策略={self.cfg.cross_file_policy} | 风险={idx.unknown_override_risk} | "
+                    f"隔离扇区 {len(idx.untrusted_sectors)} · 信号灯路口 {idx.meta.get('traffic_light_prefab_count', '?')}"
+                )
             return (
-                f"正常模式 · 地图索引就绪 [{idx.index_version_tag}] | "
+                f"{mode_zh} · 完整地图索引就绪 [{idx.index_version_tag}] | "
                 f"节点 {idx.meta.get('node_count', '?')} · 道路 {idx.meta.get('road_count', '?')} · "
                 f"信号灯路口 {idx.meta.get('traffic_light_prefab_count', '?')}"
             )
-        return f"正常模式 · 地图索引未就绪 ({idx.load_error or '尚未构建'}) — 当前使用直道走廊降级模式"
+        return f"{mode_zh} · 地图索引未就绪 ({idx.load_error or '尚未构建'}) — 当前使用直道走廊降级模式"
 
     def _build_ui(self) -> None:
         # Header
@@ -354,19 +443,55 @@ class VoiceAndMapSettingsDialog:
 
         row_m_mode = tk.Frame(map_box, bg=BG_CARD)
         row_m_mode.pack(fill=tk.X, pady=(6, 2))
-        self._compat_cb = tk.Checkbutton(
+        tk.Label(
             row_m_mode,
-            text="启用地图兼容模式（纯 SDK，不加载静态索引 · 适用于 ProMods 等受保护模组）",
-            variable=self._compat_mode_var,
-            command=self._on_toggle_compat_mode,
+            text="运行模式:",
             bg=BG_CARD,
-            fg=COLOR_AMBER,
-            selectcolor=BG_MAIN,
-            activebackground=BG_CARD,
-            activeforeground=COLOR_AMBER,
+            fg=FG_SECONDARY,
             font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        rb_style = {
+            "bg": BG_CARD,
+            "selectcolor": BG_MAIN,
+            "activebackground": BG_CARD,
+            "font": ("Microsoft YaHei UI", 8, "bold"),
+        }
+        self._mode_rb_standard = tk.Radiobutton(
+            row_m_mode,
+            text="标准模式（完整索引）",
+            variable=self._map_mode_var,
+            value="standard",
+            command=self._on_select_map_mode,
+            fg=COLOR_GREEN,
+            activeforeground=COLOR_GREEN,
+            **rb_style,
         )
-        self._compat_cb.pack(side=tk.LEFT)
+        self._mode_rb_standard.pack(side=tk.LEFT, padx=(0, 8))
+
+        self._mode_rb_smart = tk.Radiobutton(
+            row_m_mode,
+            text="智能兼容模式（实验性 · 自动降级）",
+            variable=self._map_mode_var,
+            value="smart_compat",
+            command=self._on_select_map_mode,
+            fg=FG_ACCENT,
+            activeforeground=FG_ACCENT,
+            **rb_style,
+        )
+        self._mode_rb_smart.pack(side=tk.LEFT, padx=(0, 8))
+
+        self._mode_rb_pure_sdk = tk.Radiobutton(
+            row_m_mode,
+            text="纯 SDK 兼容模式",
+            variable=self._map_mode_var,
+            value="pure_sdk",
+            command=self._on_select_map_mode,
+            fg=COLOR_AMBER,
+            activeforeground=COLOR_AMBER,
+            **rb_style,
+        )
+        self._mode_rb_pure_sdk.pack(side=tk.LEFT)
 
         self._map_status_lbl = tk.Label(
             map_box,
@@ -612,16 +737,25 @@ class VoiceAndMapSettingsDialog:
         messagebox.showinfo("模板已生成", f"已创建空白模板与台词清单：\n{out}", parent=self.win)
 
     def _sync_compat_ui_state(self) -> None:
-        in_compat = bool(self.cfg.map_compat_mode)
-        self._compat_mode_var.set(in_compat)
-        self._rebuild_map_btn.config(state=tk.DISABLED if in_compat else tk.NORMAL)
-        self._cancel_map_btn.config(state=tk.DISABLED if in_compat else tk.NORMAL)
-        self._map_status_lbl.config(fg=COLOR_AMBER if in_compat else FG_PRIMARY)
+        eff_mode = self.cfg.effective_map_runtime_mode
+        in_pure_sdk = eff_mode == "pure_sdk"
+        self._map_mode_var.set(eff_mode)
+        self._compat_mode_var.set(in_pure_sdk)
+        self._rebuild_map_btn.config(state=tk.DISABLED if in_pure_sdk else tk.NORMAL)
+        self._cancel_map_btn.config(state=tk.DISABLED if in_pure_sdk else tk.NORMAL)
+        self._map_status_lbl.config(
+            fg=COLOR_AMBER if in_pure_sdk else (FG_ACCENT if eff_mode == "smart_compat" else FG_PRIMARY)
+        )
         self._map_status_var.set(self._format_map_status())
 
-    def _on_toggle_compat_mode(self) -> None:
-        want_compat = bool(self._compat_mode_var.get())
-        loaded, reason = self.engine.set_map_compat_mode(want_compat)
+    def _apply_map_runtime_mode(self, target_mode: str, *, show_dialogs: bool = True, auto_rebuild_smart: bool = False) -> bool:
+        prev_mode = self.cfg.effective_map_runtime_mode
+        if target_mode == "smart_compat" and prev_mode != "smart_compat":
+            if not confirm_smart_compat_first_use(self.win, self.cfg):
+                self._sync_compat_ui_state()
+                return False
+
+        loaded, reason = self.engine.set_map_runtime_mode(target_mode)
         self.cfg.save()
         self._sync_compat_ui_state()
         if self.on_mode_changed is not None:
@@ -629,38 +763,73 @@ class VoiceAndMapSettingsDialog:
                 self.on_mode_changed()
             except Exception:
                 pass
-        if want_compat:
-            self.on_status_msg("已切换至地图兼容模式（纯 SDK，静态地图索引已隔离）")
-            messagebox.showinfo(
-                "已启用地图兼容模式（纯 SDK）",
-                "已切换为纯 SDK 模式运行（原有地图索引文件已保留在磁盘但不会参与任何计算）。\n\n"
-                "• 保留：红绿灯实时倒计时与绿灯提前播报、直道/缓弯双行预览、当前绿灯及已学习周期绿波、当前限速变化提醒与超速提示。\n"
-                "• 停用：高速出口与分流提前提醒、前方降限速预告、静态地图拓扑/配时预测。",
-                parent=self.win,
-            )
+
+        if target_mode == "pure_sdk":
+            self.on_status_msg("已切换至纯 SDK 兼容模式（静态地图索引已隔离）")
+            if show_dialogs:
+                messagebox.showinfo(
+                    "已启用纯 SDK 兼容模式",
+                    "已切换为纯 SDK 模式运行（原有地图索引文件已保留在磁盘但不会参与任何计算）。\n\n"
+                    "• 保留：红绿灯实时倒计时与绿灯提前播报、直道/缓弯双行预览、当前绿灯及已学习周期绿波、当前限速变化提醒与超速提示。\n"
+                    "• 停用：高速出口与分流提前提醒、前方降限速预告、静态地图拓扑/配时预测。",
+                    parent=self.win,
+                )
+        elif target_mode == "smart_compat":
+            if loaded:
+                self.on_status_msg("已切换至智能兼容模式（实验性 · cautious_partial 自动降级与恢复）")
+            else:
+                self.on_status_msg(f"已切换至智能兼容模式（实验性），正在准备构建部分地图索引 ({reason})")
+                if auto_rebuild_smart:
+                    self.engine.rebuild_map_index_async(allow_partial=True)
+                elif show_dialogs:
+                    rebuild_now = messagebox.askyesno(
+                        "已切换至智能兼容模式（实验性）",
+                        f"已启用智能兼容模式（允许部分索引 + cautious_partial 自动降级）。\n"
+                        f"当前本地索引不可用（{reason}），是否立即后台构建部分地图索引？",
+                        parent=self.win,
+                    )
+                    if rebuild_now:
+                        self.engine.rebuild_map_index_async(allow_partial=True)
         else:
             if loaded:
-                self.on_status_msg("已切回正常模式：原有本地地图索引校验通过并已恢复")
-                messagebox.showinfo(
-                    "已切回正常模式",
-                    "原有本地地图索引校验通过，已恢复完整地图功能（高速提醒、前方降限预告、路线信号灯预告与配时）。",
-                    parent=self.win,
-                )
+                if self.engine.map_index.is_partial_index or self.engine.map_index.unknown_override_risk != "none":
+                    self.on_status_msg("已切回标准模式（保守策略）：当前磁盘索引为部分索引，未知覆盖风险区域将保持降级")
+                else:
+                    self.on_status_msg("已切回标准模式：完整本地地图索引校验通过并已恢复")
+                if show_dialogs:
+                    messagebox.showinfo(
+                        "已切回标准模式",
+                        "原有本地地图索引校验通过。标准模式默认执行保守策略，若需完整索引可点击「后台重建地图索引」。",
+                        parent=self.win,
+                    )
             else:
-                self.on_status_msg(f"已切回正常模式，但本地地图索引不可用 ({reason})，请点击「后台重建地图索引」")
-                messagebox.showwarning(
-                    "已切回正常模式（需重建索引）",
-                    f"已退出纯 SDK 兼容模式，但现有本地地图索引校验未通过（{reason}）。\n\n"
-                    "请点击「后台重建地图索引」生成与当前游戏/模组匹配的新索引；若使用 ProMods 等加密模组，建议保持勾选「地图兼容模式」。",
-                    parent=self.win,
-                )
+                self.on_status_msg(f"已切回标准模式，但本地地图索引不可用 ({reason})，请点击「后台重建地图索引」")
+                if show_dialogs:
+                    messagebox.showwarning(
+                        "已切回标准模式（需重建索引）",
+                        f"已退出纯 SDK 兼容模式，但现有本地地图索引校验未通过（{reason}）。\n\n"
+                        "请点击「后台重建地图索引」生成与当前游戏/模组匹配的新索引；若使用受保护地图模组，可选择「智能兼容模式（实验性）」或「纯 SDK 兼容模式」。",
+                        parent=self.win,
+                    )
+        return True
+
+    def _on_select_map_mode(self) -> None:
+        target = self._map_mode_var.get()
+        if target not in ("standard", "smart_compat", "pure_sdk"):
+            return
+        self._apply_map_runtime_mode(target, show_dialogs=True)
+
+    def _on_toggle_compat_mode(self) -> None:
+        """Backward-compatible toggle handler mapping `_compat_mode_var` to `pure_sdk` vs `standard`."""
+        target = "pure_sdk" if bool(self._compat_mode_var.get()) else "standard"
+        self._map_mode_var.set(target)
+        self._apply_map_runtime_mode(target, show_dialogs=True)
 
     def _on_rebuild_map(self) -> None:
         if self.cfg.map_compat_mode:
-            self.on_status_msg("当前处于纯 SDK 兼容模式，请先取消勾选「地图兼容模式」再重建索引")
+            self.on_status_msg("当前处于纯 SDK 兼容模式，请先切换至标准模式或智能兼容模式再重建索引")
             return
-        self._failure_prompt_shown = False
-        started = self.engine.rebuild_map_index_async()
+        started = self.engine.rebuild_map_index_async(allow_partial=self.cfg.allow_partial_map_index)
         if not started:
             self.on_status_msg("地图索引正在后台构建中...")
 
@@ -678,16 +847,11 @@ class VoiceAndMapSettingsDialog:
     def _prompt_compat_mode_after_failure(self, err_text: str) -> None:
         if not self.win.winfo_exists() or self.cfg.map_compat_mode:
             return
-        switch = messagebox.askyesno(
-            "地图索引构建失败 · 建议切换兼容模式",
-            f"地图索引构建失败：\n{err_text}\n\n"
-            "如果使用了 ProMods 等受保护地图模组，可切换至「地图兼容模式（纯 SDK）」继续使用红绿灯、绿波及当前限速/超速提示。\n"
-            "（高速出口提醒与前方降限速预告在兼容模式下将停用，原有索引文件不会删除）\n\n是否立即切换至兼容模式？",
-            parent=self.win,
-        )
-        if switch:
-            self._compat_mode_var.set(True)
-            self._on_toggle_compat_mode()
+        picked = prompt_map_failure_mode_choice(self.win, err_text)
+        if picked == "smart_compat":
+            self._apply_map_runtime_mode("smart_compat", show_dialogs=False, auto_rebuild_smart=True)
+        elif picked == "pure_sdk":
+            self._apply_map_runtime_mode("pure_sdk", show_dialogs=False)
 
     def _poll_map_build(self) -> None:
         if not self.win.winfo_exists():
@@ -696,7 +860,6 @@ class VoiceAndMapSettingsDialog:
         if self.cfg.map_compat_mode:
             self._map_progress_var.set(0.0)
             self._map_status_var.set(self._format_map_status())
-            self._last_build_state = st.state
             self.win.after(250, self._poll_map_build)
             return
 
@@ -704,19 +867,20 @@ class VoiceAndMapSettingsDialog:
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"后台构建中 ({st.progress_pct:.0f}%): {st.stage}")
             self._map_status_lbl.config(fg=FG_ACCENT)
-        elif st.state == "ready":
+        elif st.state == "ready" and self.engine.map_index.is_loaded:
             self._map_progress_var.set(100.0)
+            idx_tag = "部分索引" if st.index_mode != "complete" else "完整索引"
+            iso_s = f" · 隔离扇区 {len(st.missing_sectors)}" if st.missing_sectors else ""
             self._map_status_var.set(
-                f"构建完成 ({st.build_sec:.1f}s, {st.db_size_bytes / 1024 / 1024:.1f}MB) | "
-                f"节点 {st.node_count} · 道路 {st.road_count} · 信号灯路口 {st.traffic_light_prefab_count}"
+                f"构建完成 [{idx_tag}] ({st.build_sec:.1f}s, {st.db_size_bytes / 1024 / 1024:.1f}MB) | "
+                f"节点 {st.node_count} · 道路 {st.road_count} · 信号灯路口 {st.traffic_light_prefab_count}{iso_s}"
             )
-            self._map_status_lbl.config(fg=COLOR_GREEN)
+            self._map_status_lbl.config(fg=FG_ACCENT if st.index_mode != "complete" else COLOR_GREEN)
         elif st.state == "failed":
             self._map_progress_var.set(0.0)
             self._map_status_var.set(f"{st.stage}: {st.error}")
             self._map_status_lbl.config(fg=COLOR_RED)
-            if self._last_build_state == "building" and not self._failure_prompt_shown:
-                self._failure_prompt_shown = True
+            if self.engine.map_builder.claim_failure(st.task_id):
                 self.win.after(120, lambda err=st.error: self._prompt_compat_mode_after_failure(err))
         elif st.state == "cancelled":
             self._map_progress_var.set(0.0)
@@ -725,7 +889,6 @@ class VoiceAndMapSettingsDialog:
         else:
             self._map_status_var.set(self._format_map_status())
             self._map_status_lbl.config(fg=FG_PRIMARY)
-        self._last_build_state = st.state
         self.win.after(250, self._poll_map_build)
 
 
@@ -740,7 +903,7 @@ class GreenLightWindow:
         self._wizard_dlg: FirstRunWizardDialog | None = None
         self._hotkey_l_prev = False
         self._hotkey_s_prev = False
-        self._last_map_build_state: str = "idle"
+        self._last_map_task = 0
         self._map_notice_clear_mono: float | None = None
         self._pending_after_ids: list[str] = []
 
@@ -819,11 +982,12 @@ class GreenLightWindow:
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT)
 
+        init_badge_txt, init_badge_bg, init_badge_fg = format_runtime_mode_badge(self.cfg, self.engine.map_index, None)
         self._mode_badge = tk.Label(
             top,
-            text="纯SDK兼容模式" if self.cfg.map_compat_mode else "正常模式",
-            bg="#3B2F12" if self.cfg.map_compat_mode else "#14324A",
-            fg=COLOR_AMBER if self.cfg.map_compat_mode else FG_ACCENT,
+            text=init_badge_txt,
+            bg=init_badge_bg,
+            fg=init_badge_fg,
             padx=7,
             pady=2,
             cursor="hand2",
@@ -1610,7 +1774,7 @@ class GreenLightWindow:
         ).pack(side=tk.RIGHT)
         self._diag_text = tk.Text(
             self._diag_frame,
-            height=15,
+            height=19,
             bg="#09101B",
             fg="#B7D7F5",
             font=("Consolas", 8),
@@ -1625,23 +1789,33 @@ class GreenLightWindow:
     def _audio_status_text(self) -> str:
         pack = self.engine.voice_manager.get_pack()
         pack_txt = pack.name if pack else "无"
-        if self.cfg.map_compat_mode:
+        eff_mode = self.cfg.effective_map_runtime_mode
+        if eff_mode == "pure_sdk":
             map_txt = "纯SDK兼容模式（高速提醒/前方降限预告已停用）"
         else:
             idx = self.engine.map_index
+            fr = self.engine.latest_frame
+            deg = fr.degradation if fr is not None else None
             if idx.is_loaded:
-                map_txt = "正常模式 · 地图索引就绪"
+                if deg is not None:
+                    map_txt = f"{_configured_mode_zh(eff_mode)} · {_overall_mode_zh(deg.overall_mode)}"
+                elif idx.is_partial_index:
+                    map_txt = f"{_configured_mode_zh(eff_mode)} · 部分索引(隔离{len(idx.untrusted_sectors)}扇区)"
+                else:
+                    map_txt = f"{_configured_mode_zh(eff_mode)} · 完整地图索引就绪"
             elif self.engine.map_builder.status.state == "building":
                 map_txt = f"地图索引后台重建中 ({self.engine.map_builder.status.progress_pct:.0f}%)"
             else:
                 map_txt = f"地图索引失效({idx.load_error or '未就绪'})·直道降级"
         return f"语音包: {pack_txt} | {map_txt} | 采样记录已开启"
 
+    def _update_mode_badge(self, fr: EngineFrame | None = None) -> None:
+        deg = fr.degradation if fr is not None else None
+        txt, bg, fg = format_runtime_mode_badge(self.cfg, self.engine.map_index, deg)
+        self._mode_badge.config(text=txt, bg=bg, fg=fg)
+
     def _refresh_mode_indicators(self) -> None:
-        if self.cfg.map_compat_mode:
-            self._mode_badge.config(text="纯SDK兼容模式", bg="#3B2F12", fg=COLOR_AMBER)
-        else:
-            self._mode_badge.config(text="正常模式", bg="#14324A", fg=FG_ACCENT)
+        self._update_mode_badge(self.engine.latest_frame)
         self._set_footer(self._audio_status_text())
 
     def _describe_map_invalid_reason(self, reason: str) -> str:
@@ -1682,25 +1856,31 @@ class GreenLightWindow:
             self.driving_hud.set_system_notice(f"地图索引更新中({brief}) · 暂用直道模式", accent_color=HUD_AMBER)
             self._map_notice_clear_mono = None
 
-    def _prompt_compat_mode_after_bg_failure(self, err_text: str) -> None:
+    def _prompt_compat_mode_after_bg_failure(self, err_text: str, task_id: int | None = None) -> None:
         if self.cfg.map_compat_mode or not self.root.winfo_exists():
             return
-        # Avoid duplicate popups if wizard or settings dialog is already open and handling it
+        # Avoid interrupting active driving HUD or duplicating open wizard/settings dialogs
+        if self.driving_hud.is_active or self.root.state() == "iconic":
+            return
         if self._wizard_dlg is not None and self._wizard_dlg.win.winfo_exists():
             return
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
             return
-        switch = messagebox.askyesno(
-            "地图索引构建失败 · 建议切换兼容模式",
-            f"后台重建本地地图索引失败：\n{err_text}\n\n"
-            "如果你正在使用 ProMods 等受保护地图模组，推荐切换至「地图兼容模式（纯 SDK）」：\n"
-            "• 保留：红绿灯倒计时与绿灯提前播报、直道/缓弯双行预览、当前绿灯/已学习周期绿波、当前限速变化提醒与超速提示。\n"
-            "• 停用：高速出口与分流提醒、前方降限速预告、静态地图拓扑/配时预测。\n\n"
-            "是否立即切换为兼容模式？（原索引文件不会删除，随时可在「语音与地图」切回）",
-            parent=self.root,
-        )
-        if switch:
-            self.engine.set_map_compat_mode(True)
+        if task_id is not None and not self.engine.map_builder.claim_failure(task_id):
+            return
+        picked = prompt_map_failure_mode_choice(self.root, err_text)
+        if picked == "smart_compat":
+            if not confirm_smart_compat_first_use(self.root, self.cfg):
+                return
+            loaded, _ = self.engine.set_map_runtime_mode("smart_compat")
+            self.cfg.save()
+            self._refresh_mode_indicators()
+            if not loaded:
+                self.engine.rebuild_map_index_async(allow_partial=True)
+            self.driving_hud.set_system_notice("已切换智能兼容模式(实验性) · 构建部分索引", accent_color=HUD_CYAN)
+            self._map_notice_clear_mono = time.monotonic() + 4.0
+        elif picked == "pure_sdk":
+            self.engine.set_map_runtime_mode("pure_sdk")
             self.cfg.save()
             self._refresh_mode_indicators()
             self.driving_hud.set_system_notice("已切换至纯SDK兼容模式", accent_color=HUD_AMBER)
@@ -1708,37 +1888,45 @@ class GreenLightWindow:
 
     def _sync_map_build_notices(self, now_mono: float) -> None:
         st = self.engine.map_builder.status
+        self._update_mode_badge(self.engine.latest_frame)
         if self.cfg.map_compat_mode:
-            self._mode_badge.config(text="纯SDK兼容模式", bg="#3B2F12", fg=COLOR_AMBER)
             if self._map_notice_clear_mono is not None and now_mono >= self._map_notice_clear_mono:
                 self._map_notice_clear_mono = None
                 self.driving_hud.set_system_notice("")
                 self._refresh_mode_indicators()
-            self._last_map_build_state = st.state
             return
-        self._mode_badge.config(text="正常模式", bg="#14324A", fg=FG_ACCENT)
 
         if st.state == "building":
             pct = int(round(st.progress_pct))
             self._set_footer(f"⚠ 地图索引后台重建中 ({pct}%) · {st.stage}（期间暂用直道降级）")
             self.driving_hud.set_system_notice(f"地图索引后台重建 {pct}% · 暂用直道模式", accent_color=HUD_AMBER)
             self._map_notice_clear_mono = None
-        elif st.state == "ready" and self._last_map_build_state == "building":
+        elif st.state == "ready" and st.task_id != self._last_map_task and self.engine.map_index.is_loaded:
+            self._last_map_task = st.task_id
+            is_part = st.index_mode != "complete" or self.engine.map_index.is_partial_index
+            tag_zh = "部分地图索引（谨慎自动降级）" if is_part else "完整地图索引"
             self._set_footer(
-                f"地图索引自动重建完成 ({st.build_sec:.1f}s，信号灯路口 {st.traffic_light_prefab_count} 个)，已恢复导航路线预告"
+                f"{tag_zh}重建完成 ({st.build_sec:.1f}s，信号灯路口 {st.traffic_light_prefab_count} 个)"
             )
-            self.driving_hud.set_system_notice("地图索引已更新 · 已恢复导航路线预告", accent_color=HUD_CYAN)
+            self.driving_hud.set_system_notice(
+                "部分地图索引已就绪 · 自动降级生效" if is_part else "地图索引已更新 · 已恢复导航路线预告",
+                accent_color=HUD_CYAN,
+            )
             self._map_notice_clear_mono = now_mono + 3.5
-        elif st.state == "failed" and self._last_map_build_state == "building":
-            self._set_footer(f"⚠ 地图索引重建失败（{st.error or '未知错误'}），可在「语音与地图」切换纯SDK兼容模式")
+        elif st.state == "failed" and st.task_id != self._last_map_task:
+            self._last_map_task = st.task_id
+            self._set_footer(f"⚠ 地图索引重建失败（{st.error or '未知错误'}），可在「语音与地图」切换智能兼容或纯SDK模式")
             self.driving_hud.set_system_notice("地图索引重建失败 · 可切换兼容模式", accent_color=HUD_RED)
             self._map_notice_clear_mono = now_mono + 8.0
-            self.root.after(150, lambda err=st.error: self._prompt_compat_mode_after_bg_failure(err))
+            self.root.after(150, lambda: self._prompt_compat_mode_after_bg_failure(st.error, st.task_id))
+        elif st.state in ("cancelled", "ready") and st.task_id != self._last_map_task:
+            self._last_map_task = st.task_id
+            self.driving_hud.set_system_notice("")
+            self._set_footer("地图环境已变化或构建已取消，等待有效索引")
         elif self._map_notice_clear_mono is not None and now_mono >= self._map_notice_clear_mono:
             self._map_notice_clear_mono = None
             self.driving_hud.set_system_notice("")
             self._set_footer(self._audio_status_text())
-        self._last_map_build_state = st.state
 
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.win.winfo_exists():
@@ -1973,7 +2161,7 @@ class GreenLightWindow:
         self._diag_open = not self._diag_open
         if self._diag_open:
             self._diag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
-            self.root.geometry("630x910")
+            self.root.geometry("630x970")
         else:
             self._diag_frame.pack_forget()
             self.root.geometry("630x660")
@@ -2096,10 +2284,17 @@ class GreenLightWindow:
 
         # Highway exit compact status summary
         hw = fr.highway_exit
+        deg = fr.degradation
+        self._update_mode_badge(fr)
         if self.cfg.map_compat_mode:
-            self._hw_summary_lbl.config(text="兼容模式已停用（需静态地图）", fg=COLOR_AMBER)
+            self._hw_summary_lbl.config(text="纯SDK模式已停用（需静态地图）", fg=COLOR_AMBER)
         elif not self.cfg.highway_exit_enabled:
             self._hw_summary_lbl.config(text="模块已关闭", fg=COLOR_MUTED)
+        elif deg.highway_exit_mode == "degraded_sdk":
+            self._hw_summary_lbl.config(
+                text=f"自动降级暂停 ({deg.highway_exit_reason or '不可信路段'})",
+                fg=COLOR_AMBER,
+            )
         elif hw.active or hw.hud_visible:
             side_zh = "右侧" if hw.side == "right" else ("左侧" if hw.side == "left" else "未知")
             kind_zh = {
@@ -2115,8 +2310,9 @@ class GreenLightWindow:
                 fg=COLOR_AMBER if hw.should_speak else FG_ACCENT,
             )
         else:
+            trunc_s = " · 前路截断" if deg.highway_exit_mode == "truncated" else ""
             self._hw_summary_lbl.config(
-                text=f"{hw.current_road_label or '-'} | {hw.reject_reason or '待命'}",
+                text=f"{hw.current_road_label or '-'} | {hw.reject_reason or '待命'}{trunc_s}",
                 fg=FG_SECONDARY,
             )
 
@@ -2142,12 +2338,14 @@ class GreenLightWindow:
             )
         elif sa.current_limit_trusted and sa.current_limit_kmh is not None:
             if self.cfg.map_compat_mode:
-                ahead_tag = "兼容模式·仅当前/超速"
+                ahead_tag = "纯SDK·仅当前/超速"
+            elif deg.speed_ahead_mode == "degraded_sdk":
+                ahead_tag = "自动降级·仅当前/超速"
             else:
                 ahead_tag = "预告就绪" if sa.ahead_available_capability else "仅入段"
             self._sa_summary_lbl.config(
                 text=f"限速 {sa.current_limit_kmh} · {sa.overspeed_state} ({ahead_tag})",
-                fg=FG_SECONDARY,
+                fg=COLOR_AMBER if deg.speed_ahead_mode == "degraded_sdk" else FG_SECONDARY,
             )
         else:
             self._sa_summary_lbl.config(text=f"待命 ({sa.suppress_reason or '无限速'})", fg=FG_SECONDARY)
@@ -2166,10 +2364,56 @@ class GreenLightWindow:
             if hw.road_class_inference_reason:
                 hw_road_info += f" (原始C{hw.raw_in_road_class}->推断C{hw.inferred_in_road_class}:{hw.road_class_inference_reason})"
             hw_lane_note = f" 推荐保持{hw.recommended_lane_count}车道" if hw.recommended_lane_count >= 2 else ""
-            mode_str = "纯SDK兼容模式" if self.cfg.map_compat_mode else "正常模式"
+
+            # Sector trust & truck vs free-camera separation (Phase 3C live testing aid)
+            if deg.truck_sector_trusted is True:
+                sec_trust_zh = "可信扇区"
+            elif deg.truck_sector_trusted is False:
+                sec_trust_zh = f"不可信隔离({deg.truck_sector_reason or 'untrusted'})"
+            elif self.cfg.map_compat_mode:
+                sec_trust_zh = "已隔离(纯SDK)"
+            else:
+                sec_trust_zh = "未知(无索引)"
+
+            if deg.camera_available:
+                cam_dist_s = f"{deg.camera_truck_distance_m:.1f}m" if deg.camera_truck_distance_m is not None else "-"
+                cam_warn = " [⚠摄像机已脱离车辆! goto后请按F9/Ctrl+F9传送]" if deg.free_cam_detached else " [跟随车辆]"
+                cam_line = (
+                    f"自由摄像机=({deg.camera_world_x:.1f}, {deg.camera_world_y:.1f}, {deg.camera_world_z:.1f}) "
+                    f"| 扇区={deg.camera_sector_id or '-'} | 距车={cam_dist_s}{cam_warn}"
+                )
+            else:
+                cam_line = "自由摄像机=未连接 (仅以车辆实际坐标判定扇区)"
+
+            any_recovering = (
+                deg.recovery_progress_sec > 0.0
+                or deg.recovery_progress_dist_m > 0.0
+                or deg.recovery_stopped_sec > 0.0
+            )
+            if any_recovering:
+                rec_line = (
+                    f"恢复中: 行驶 {deg.recovery_progress_sec:.1f}/{deg.recovery_required_sec:.1f}s "
+                    f"· {deg.recovery_progress_dist_m:.0f}/{deg.recovery_required_dist_m:.0f}m "
+                    f"| 停车 {deg.recovery_stopped_sec:.1f}/{deg.recovery_stopped_required_sec:.1f}s"
+                )
+            elif deg.overall_mode in ("degraded_pure_sdk", "partial_degraded"):
+                rec_line = "当前处于降级状态（等待进入可信路段后触发稳定恢复）"
+            else:
+                rec_line = "已稳定"
+
+            def _fmt_safe(d: float | None) -> str:
+                return f"{d:.0f}m" if d is not None else "无限"
+
             lines = [
-                f"帧 #{fr.frame_seq} | 运行模式={mode_str} | 遥测={tel.status.value}({tel.reason}) | 灯={sems.status.value}({len(sems.items)}) | 路线={fr.route.status.value}({len(fr.route.nodes)}节点)",
-                f"地图索引={fr.preview.map_index_version} | 路线模式={fr.preview.route_mode} | 命中率={fr.preview.route_node_hit_ratio} | 丢弃={fr.preview.discard_reason or '-'}",
+                f"帧 #{fr.frame_seq} | 配置={_configured_mode_zh(deg.configured_mode)} | 实际={_overall_mode_zh(deg.overall_mode)} ({deg.overall_mode}) | 遥测={tel.status.value}({tel.reason})",
+                f"灯={sems.status.value}({len(sems.items)}) | 路线={fr.route.status.value}({len(fr.route.nodes)}节点) | 地图索引={fr.preview.map_index_version} ({deg.index_mode})",
+                "--- 车辆定位、扇区可信与动态降级 ---",
+                f"车辆实际坐标=({tel.world_x:.1f}, {tel.world_y:.1f}, {tel.world_z:.1f}) | 扇区={deg.truck_sector_id or '-'} | 状态={sec_trust_zh}",
+                cam_line,
+                f"隔离扇区数={deg.isolated_sector_count} | 覆盖风险={deg.unknown_override_risk}(保留={deg.cross_file_risk_preserved}) | 策略={deg.cross_file_policy} | 恢复={rec_line}",
+                f"功能可用: 预览={_channel_mode_zh(deg.preview_mode)}({deg.preview_reason or '-'},安全={_fmt_safe(deg.preview_safe_dist_m)}) | 静态配时={'可用' if deg.static_timing_allowed else '停用'}",
+                f"          高速={_channel_mode_zh(deg.highway_exit_mode)}({deg.highway_exit_reason or '-'},安全={_fmt_safe(deg.highway_safe_dist_m)}) | 前方降限={_channel_mode_zh(deg.speed_ahead_mode)}({deg.speed_ahead_reason or '-'},安全={_fmt_safe(deg.speed_safe_dist_m)})",
+                f"路线模式={fr.preview.route_mode} | 命中率={fr.preview.route_node_hit_ratio} | 丢弃={fr.preview.discard_reason or '-'}",
                 f"匹配={fr.match.reason} | 目标ID={fr.match.target_lamp_id} | 组={fr.match.target_group_id} | 锁定={fr.match.locked_while_stopped}",
                 f"计时={fr.timing.transition_mode if fr.timing else 'none'} | 信任(统一)={trusted_now} | 周期={fr.timing.cycle_verified_count if fr.timing else 0} | 来源={fr.preview.current.timing_snapshot.timing_source if fr.preview.current.timing_snapshot else '-'}({fr.preview.current.bound_semaphore_profile or '-'}) | ETA={fr.timing.eta_to_green_sec if fr.timing else None}",
                 f"绿波: active={gw.active} | scope={gw.scope} | text={gw.display_text or '-'} | basis={gw.basis_text or '-'} | reject={gw.reject_reason or '-'}",

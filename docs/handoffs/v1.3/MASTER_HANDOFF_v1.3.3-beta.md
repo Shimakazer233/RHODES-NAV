@@ -3,7 +3,7 @@
 > 更新日期：2026-12-31<br>
 > 当前版本：**`v1.3.3-beta`**（无导航语音与手动试听修复，普通 / 纯 SDK × 有 / 无导航四组实车通过，合并后 145 项回归通过）<br>
 > v1.3.0-beta 实车验收基线：道路限速辅助、前方降限动态预告与双圆限速牌 HUD、无声超速视觉提醒、独立「限速语音播报」开关、Schema v2.2 32,571 限速标志、51 条 HachiMic 默认语音包与多模块音频标签队列隔离。<br>
-> 项目自有源代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。第三方组件和语音素材请参阅[各自的许可](docs/THIRD_PARTY_LICENSES.md)。
+> 项目自有源代码采用 [GNU GPL 第 3 版](../../../LICENSE)（`GPL-3.0-only`）。第三方组件和语音素材请参阅[各自的许可](../../THIRD_PARTY_LICENSES.md)。
 
 ---
 
@@ -125,7 +125,7 @@ python scripts\build_portable_release.py
 
 1. 用 `git status --short --branch`、`git worktree list`、`git log -5 --oneline --decorate` 确认当前目录、未提交改动和基线。按 `git rev-parse 'v1.3.3-beta^{commit}'` 查发行提交。声音修复提交为 `25bc2f4`，并入 `main` 的合并提交为 `4ee9947`，发行标签还包含文档。核查差异可用 `git diff v1.3.2-beta v1.3.3-beta -- src tests scripts config`。
 2. 推荐复现环境为 Windows x64、Python 3.11.8、Tk、SQLite、miniaudio 1.73、PyInstaller 6.22.3、可用的 Windows 音频输出和 PATH 中的 ffmpeg（MP3 测试）。用 `python -m pip install -r requirements.txt` 安装文件中列出的依赖，另核对 PyInstaller。源码运行入口为根目录 `启动绿灯提醒.bat`，正常用户使用便携包的 `RHODES_NAV.exe`。
-3. 新检出目录缺少默认音频和 SDK 二进制。校验同版 ZIP 后，按相同相对路径复制 `data/voice_packs/builtin_default/`、`assets/audio/green_soon_zh.wav` 和 `vendor/ets2la_sdk_1.62/` 下两份 DLL。核对 [插件哈希与许可](docs/THIRD_PARTY_LICENSES.md)。源码目录中的 DLL 只供部署和打包，实车还需游戏插件目录已安装。开发时用隔离目录的配置、缓存与测试样本。
+3. 新检出目录缺少默认音频和 SDK 二进制。校验同版 ZIP 后，按相同相对路径复制 `data/voice_packs/builtin_default/`、`assets/audio/green_soon_zh.wav` 和 `vendor/ets2la_sdk_1.62/` 下两份 DLL。核对 [插件哈希与许可](../../THIRD_PARTY_LICENSES.md)。源码目录中的 DLL 只供部署和打包，实车还需游戏插件目录已安装。开发时用隔离目录的配置、缓存与测试样本。
 4. 先运行第 3 节的全量测试和自检。查 `__version__`、`frozen`、程序根目录、运行模式、51 条片段、插件版本与地图状态。首次解压没有地图库属预期。普通模式要测试地图功能时再按环境建图。切换兼容模式用设置界面并确认顶栏徽章。
 
 ### 5.2 数据通路与算法参数
@@ -248,7 +248,7 @@ python -m ets2_greenlight --mode export-diagnostics
 - 本次发布前实查工作流为 active，仓库 Actions Secret `GITEE_TOKEN` 已配置，`GITEE_OWNER`、`GITEE_REPO` 使用默认值。GitHub CLI 及 Gitee SSH 远端可用。此前手动运行 `52953624570` 失败，脚本在 `a8abd45` 处理了 Gitee 的 200 空响应；`52953793271` 在同步步骤达到 15 分钟超时。配置存在与同步完成应分别核验。[工作流记录](https://github.com/Shimakazer233/RHODES-NAV/actions/workflows/sync-gitee-release.yml)
 - 2026-12-31 发布实录。两端附注标签 `v1.3.3-beta` 剥离后为 `fba91f3`。首次自动任务 `52969306663` 已生成发行页，附件仍为空，为避免与本机直传冲突主动取消。旧脚本缺少逐段日志，无法从历史运行确定超时具体发生在哪个请求。通过 Gitee 编辑页补传 v1.3.3-beta 和 v1.3.2-beta 各自原件。本机无登录下载四个附件均返回 HTTP 200，哈希与 GitHub 相同，两个 ZIP 均通过 CRC 且含 `RHODES_NAV.exe`。
 - 主线 `f938af7` 将首次发布改成草稿传齐再公开，增加分步进度、传输时限、有限重试和匿名下载强校验。全量回归 151/151。手动调度 [v1.3.3-beta](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/52970795521) 和 [v1.3.2-beta](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/52970815275) 均通过。已存在的附件跳过上传后逐个通过认证与匿名下载校验。下一次全新发行需检查 `uploaded` 和实际传输进度，确认首次大文件上传。
-- [同步工作流](.github/workflows/sync-gitee-release.yml) 监听 GitHub Release 的 published、edited，也支持 workflow_dispatch。同标签串行。`scripts/release_dual_platform.py` 读取 GitHub 发行信息和附件，校验文件对，非强制推送主线和标签，按标签创建或更新 Gitee Release，按名称、大小处理附件，再核对提交、标题、正文、标志、认证下载与匿名下载。
+- [同步工作流](../../../.github/workflows/sync-gitee-release.yml) 监听 GitHub Release 的 published、edited，也支持 workflow_dispatch。同标签串行。`scripts/release_dual_platform.py` 读取 GitHub 发行信息和附件，校验文件对，非强制推送主线和标签，按标签创建或更新 Gitee Release，按名称、大小处理附件，再核对提交、标题、正文、标志、认证下载与匿名下载。
 - 发布前比对 `src/`、配置模板、打包入口、spec、构建脚本、DLL、内置音频、模板及许可证。`build_portable_release.py` 以 ready.wav 生成兜底音频并规范化语音清单。输入相同时复用已验证 ZIP 和校验文件。版本位置还包括 `__init__.py`、版本测试、README、CHANGELOG 和本手册。
 - 验收后提交、创建附注标签，推送主线与该标签。GitHub 草稿先传齐两个附件，校验后发布为 Latest，让发布事件一次读到全部文件。用 `gh run list --workflow sync-gitee-release.yml` 和 `gh run view <运行ID>` 检查本标签的触发及结论。分别核对两端 main、附注标签剥离后的提交、发行说明正文及两个文件的字节数和 SHA-256。登录跳转、仅有自动源码压缩包或任何附件未能匿名下载均判为失败。
-- 失败时先看具体步骤和镜像现状，再按 [双平台手册](docs/DUAL_PLATFORM_RELEASE.md) 对同一标签重试。可用 `gh workflow run sync-gitee-release.yml -f tag_name=v1.3.3-beta -f sync_branch=main`，或在本地已配置授权的环境执行 `python scripts/release_dual_platform.py sync-from-github --tag v1.3.3-beta --local-dist-dir dist --gitee-push-mode ssh`。本地 Gitee SSH 负责 Git 引用，发行附件 API 另需授权。凭据只通过受支持的认证机制配置，日志、文档和仓库不得写入凭据。
+- 失败时先看具体步骤和镜像现状，再按 [双平台手册](../../releases/DUAL_PLATFORM_RELEASE.md) 对同一标签重试。可用 `gh workflow run sync-gitee-release.yml -f tag_name=v1.3.3-beta -f sync_branch=main`，或在本地已配置授权的环境执行 `python scripts/release_dual_platform.py sync-from-github --tag v1.3.3-beta --local-dist-dir dist --gitee-push-mode ssh`。本地 Gitee SSH 负责 Git 引用，发行附件 API 另需授权。凭据只通过受支持的认证机制配置，日志、文档和仓库不得写入凭据。

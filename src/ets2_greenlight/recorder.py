@@ -13,24 +13,11 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
-import os
 from pathlib import Path
-import re
 from typing import Any
 
+from .diagnostics import sanitize_data
 from .models import ChannelStatus, EngineFrame
-
-
-_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\/\s]+", re.IGNORECASE)
-
-
-def sanitize_text(text: str) -> str:
-    """Redact local usernames / personal directory prefixes from diagnostic strings."""
-    text = _USER_PATH_RE.sub(r"<USER_HOME>", text)
-    user = os.environ.get("USERNAME", "")
-    if user and len(user) >= 3:
-        text = text.replace(user, "<USER>")
-    return text
 
 
 class SessionRecorder:
@@ -116,7 +103,7 @@ class SessionRecorder:
             "record_type": "frame",
             **frame.to_dict(compact=True, include_route_snapshot=include_route),
         }
-        line = sanitize_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + "\n"
+        line = json.dumps(sanitize_data(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
         self._fh.write(line)
         self._bytes_written += len(line.encode("utf-8"))
         self._frames_written += 1
@@ -125,7 +112,7 @@ class SessionRecorder:
         if not self.enabled or self._fh is None:
             return
         payload = {"record_type": "event", "event_type": event_type, **data}
-        line = sanitize_text(json.dumps(payload, ensure_ascii=False)) + "\n"
+        line = json.dumps(sanitize_data(payload), ensure_ascii=False) + "\n"
         self._fh.write(line)
         self._bytes_written += len(line.encode("utf-8"))
 

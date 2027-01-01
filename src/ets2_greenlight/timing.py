@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import uuid
 import math
 from pathlib import Path
 from typing import Any
@@ -162,8 +163,13 @@ class TimingEstimator:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {gid: asdict(rec) for gid, rec in self._verified.items()}
-        with target.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temp.open("x", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def register_verified_timing(
         self,

@@ -40,8 +40,8 @@ Host gitee.com
 
 ## 3. 自动同步机制（GitHub Actions 优先）
 
-工作流文件：[`.github/workflows/sync-gitee-release.yml`](../.github/workflows/sync-gitee-release.yml)  
-核心实现脚本：[`scripts/release_dual_platform.py`](../scripts/release_dual_platform.py)（纯 Python 3.10+ 标准库，使用 Gitee 官方 OpenAPI v5：`POST/PATCH /v5/repos/{owner}/{repo}/releases` 与 `POST/GET/DELETE /v5/repos/{owner}/{repo}/releases/{release_id}/attach_files`）。
+工作流文件：[`.github/workflows/sync-gitee-release.yml`](../../.github/workflows/sync-gitee-release.yml)
+核心实现脚本：[`scripts/release_dual_platform.py`](../../scripts/release_dual_platform.py)（纯 Python 3.10+ 标准库，使用 Gitee 官方 OpenAPI v5：`POST/PATCH /v5/repos/{owner}/{repo}/releases` 与 `POST/GET/DELETE /v5/repos/{owner}/{repo}/releases/{release_id}/attach_files`）。
 
 ### 3.1 自动触发流程
 
@@ -71,7 +71,7 @@ Host gitee.com
 
 ## 4. 标准发版操作步骤（后续版本）
 
-完成代码验收、更新版本号与 `CHANGELOG.md`、提交源码并打好附注标签（如 `v1.3.2-beta`）后：
+完成代码验收、更新版本号与 `docs/releases/CHANGELOG.md`、提交源码并打好附注标签（如 `v1.3.2-beta`）后：
 
 ### 方式 A：推荐（本地构建并发布 GitHub，由 GitHub Actions 自动同步 Gitee）
 

@@ -588,6 +588,7 @@ class SpeedAssistSnapshot:
 @dataclass
 class DynamicDegradationSnapshot:
     overall_mode: str = "full_map"  # forced_pure_sdk | no_map_index | degraded_pure_sdk | partial_degraded | partial_map_cautious | full_map
+    configured_mode: str = "standard"  # standard | smart_compat | pure_sdk
     index_mode: str = "complete"  # complete | partial_isolated | unloaded | compat_mode_pure_sdk
     unknown_override_risk: str = "none"  # none | same_file_shadowed | cross_file_possible
     cross_file_policy: str = "conservative"  # conservative | cautious_partial
@@ -602,9 +603,26 @@ class DynamicDegradationSnapshot:
     highway_safe_dist_m: float | None = None
     speed_safe_dist_m: float | None = None
     in_untrusted_sector: bool = False
+    isolated_sector_count: int = 0
+    truck_sector_x: int | None = None
+    truck_sector_z: int | None = None
+    truck_sector_id: str = ""
+    truck_sector_trusted: bool | None = None  # True=trusted, False=isolated/untrusted, None=unknown/pure_sdk
+    truck_sector_reason: str = ""
     recovery_progress_sec: float = 0.0
     recovery_progress_dist_m: float = 0.0
+    recovery_stopped_sec: float = 0.0
+    recovery_required_sec: float = 2.0
+    recovery_required_dist_m: float = 50.0
+    recovery_stopped_required_sec: float = 3.0
     cross_file_risk_preserved: bool = False
+    camera_available: bool = False
+    camera_world_x: float = 0.0
+    camera_world_y: float = 0.0
+    camera_world_z: float = 0.0
+    camera_sector_id: str = ""
+    camera_truck_distance_m: float | None = None
+    free_cam_detached: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

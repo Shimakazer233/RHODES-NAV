@@ -541,7 +541,7 @@ class TestPhase3BDynamicDegradation(unittest.TestCase):
                 self.assertEqual(fr_rec.degradation.highway_exit_mode, "cautious")
                 self.assertEqual(fr_rec.degradation.speed_ahead_mode, "cautious")
 
-                # 6. Enter untrusted sector again, then TELEPORT to clean area -> instant reset & recovery!
+                # 6. Enter untrusted sector again, then TELEPORT to clean area -> hold until stable, even after teleport
                 tel_r.snap = _make_tel(5.5, x=4500.0, z=-60.0, speed_kmh=90.0, limit_kmh=80.0)
                 eng.step_once(5.5)
                 tp_tel = _make_tel(5.6, x=100.0, z=-60.0, speed_kmh=90.0, limit_kmh=80.0)
@@ -550,7 +550,7 @@ class TestPhase3BDynamicDegradation(unittest.TestCase):
                 eng.step_once(5.6)
                 tel_r.snap = _make_tel(5.7, x=100.0, z=-62.5, speed_kmh=90.0, limit_kmh=80.0)
                 fr_tp = eng.step_once(5.7)
-                self.assertEqual(fr_tp.degradation.overall_mode, "partial_map_cautious")
+                self.assertEqual(fr_tp.degradation.overall_mode, "degraded_pure_sdk")
 
                 # 7. Cancel navigation (free drive) -> clean standby, no degradation error
                 route_r.snap = RouteSnapshot(6.0, ChannelStatus.ONLINE_EMPTY)
@@ -559,11 +559,17 @@ class TestPhase3BDynamicDegradation(unittest.TestCase):
                 self.assertEqual(fr_free.highway_exit.reject_reason, "no_active_route")
                 self.assertEqual(fr_free.preview.route_mode, "road_corridor")
 
+                for k in range(1, 34):
+                    t = 6.0 + k * 0.1
+                    tel_r.snap = _make_tel(t, x=100.0, z=-70.0-k*2, speed_kmh=72.0, limit_kmh=80.0)
+                    recovered = eng.step_once(t)
+                self.assertEqual(recovered.degradation.overall_mode, "partial_map_cautious")
+
                 # 8. User forced Pure SDK Compatibility Mode ALWAYS takes highest priority!
-                route_r.snap = RouteSnapshot(6.1, ChannelStatus.ONLINE, nodes=hw_route, route_hash="r_h2")
+                route_r.snap = RouteSnapshot(9.4, ChannelStatus.ONLINE, nodes=hw_route, route_hash="r_h2")
                 eng.set_map_compat_mode(True)
-                tel_r.snap = _make_tel(6.1, x=100.0, z=-60.0, speed_kmh=90.0, limit_kmh=80.0)
-                fr_forced = eng.step_once(6.1)
+                tel_r.snap = _make_tel(9.4, x=100.0, z=-60.0, speed_kmh=90.0, limit_kmh=80.0)
+                fr_forced = eng.step_once(9.4)
                 self.assertEqual(fr_forced.degradation.overall_mode, "forced_pure_sdk")
                 self.assertEqual(fr_forced.degradation.highway_exit_mode, "forced_pure_sdk")
                 self.assertEqual(fr_forced.highway_exit.reject_reason, "compat_mode_pure_sdk")
@@ -771,7 +777,7 @@ class TestPhase3BDynamicDegradation(unittest.TestCase):
                 spy.stop()
                 eng.stop()
 
-    def test_stopped_hysteresis_recovery_and_reroute_instant_reset(self) -> None:
+    def test_stopped_hysteresis_recovery_and_reroute_hold(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db = root / "stop_rec.sqlite"
@@ -823,13 +829,19 @@ class TestPhase3BDynamicDegradation(unittest.TestCase):
                 assert fr_ok is not None
                 self.assertEqual(fr_ok.degradation.overall_mode, "partial_map_cautious")
 
-                # Enter untrusted sector again, then reroute onto clean route -> instant reset!
+                # Enter untrusted sector again, then reroute onto clean route -> still held until stable
                 tel_r.snap = _make_tel(5.0, x=4500.0, z=-60.0, speed_kmh=60.0, limit_kmh=80.0)
                 self.assertEqual(eng.step_once(5.0).degradation.overall_mode, "degraded_pure_sdk")
                 tel_r.snap = _make_tel(5.1, x=100.0, z=-60.0, speed_kmh=60.0, limit_kmh=80.0)
                 route_r.snap = RouteSnapshot(5.1, ChannelStatus.ONLINE, nodes=hw_route, route_hash="r_sr2", rerouted=True)
                 fr_rr = eng.step_once(5.1)
-                self.assertEqual(fr_rr.degradation.overall_mode, "partial_map_cautious")
+                self.assertEqual(fr_rr.degradation.overall_mode, "degraded_pure_sdk")
+                route_r.snap.rerouted = False
+                for k in range(1, 34):
+                    t = 5.1 + k * 0.1
+                    tel_r.snap = _make_tel(t, x=100.0, z=-60.0-k*2, speed_kmh=72.0, limit_kmh=80.0)
+                    recovered = eng.step_once(t)
+                self.assertEqual(recovered.degradation.overall_mode, "partial_map_cautious")
             finally:
                 eng.stop()
 

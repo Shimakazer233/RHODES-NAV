@@ -1,4 +1,4 @@
-"""PyInstaller entrypoint for RHODES NAV v1.3.3-beta portable Windows executable."""
+"""PyInstaller entrypoint for RHODES NAV v1.4.0-beta portable Windows executable."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ if __name__ == "__main__":
 
             tb_safe = sanitize_text(tb)
         except Exception:
-            tb_safe = tb
+            tb_safe = "Startup failure (diagnostics unavailable)"
         try:
             app_root = (
                 Path(sys.executable).resolve().parent
@@ -52,7 +52,7 @@ if __name__ == "__main__":
 
             r = tk.Tk()
             r.withdraw()
-            msg = f"RHODES NAV 启动时发生意外错误。\n\n错误日志：{err_file or '无'}\n\n{tb_safe[-600:]}"
+            msg = f"RHODES NAV 启动时发生意外错误。\n\n错误日志：{err_file.name if err_file else '无'}\n\n{tb_safe[-600:]}"
             messagebox.showerror("RHODES NAV 启动异常", msg)
             r.destroy()
         except Exception:

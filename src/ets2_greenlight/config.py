@@ -17,6 +17,7 @@ def _detect_project_root() -> Path:
 
 PROJECT_ROOT = _detect_project_root()
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "default_config.json"
+MAP_RUNTIME_MODES = ("standard", "smart_compat", "pure_sdk")
 
 
 @dataclass
@@ -123,7 +124,9 @@ class AppConfig:
 
     # First-run setup wizard & game path overrides (optional; auto-detected when empty)
     first_run_completed: bool = False
-    map_compat_mode: bool = False  # Pure SDK compatibility mode (isolates static map index)
+    map_runtime_mode: str = "standard"  # "standard" | "smart_compat" | "pure_sdk"
+    map_compat_mode: bool = False  # Pure SDK compatibility mode (highest-priority safety flag)
+    smart_compat_notice_ack: bool = False  # One-time acknowledgment for experimental Smart Compat Mode
     timing_cache_path: str = "data/verified_timings.json"
     map_index_path: str = "data/map_index_v2.sqlite"
     ets2_game_dir: str = ""
@@ -137,6 +140,31 @@ class AppConfig:
     status_api_enabled: bool = False
     status_api_host: str = "127.0.0.1"
     status_api_port: int = 18962
+
+    def __post_init__(self) -> None:
+        if self.map_compat_mode:
+            self.map_runtime_mode = "pure_sdk"
+        elif self.map_runtime_mode == "pure_sdk":
+            self.map_compat_mode = True
+
+    @property
+    def effective_map_runtime_mode(self) -> str:
+        """Return effective runtime mode (`pure_sdk` always wins when `map_compat_mode=True`)."""
+        if self.map_compat_mode:
+            return "pure_sdk"
+        if self.map_runtime_mode in MAP_RUNTIME_MODES:
+            return self.map_runtime_mode
+        return "standard"
+
+    @property
+    def allow_partial_map_index(self) -> bool:
+        """True ONLY when user explicitly selected experimental Smart Compatibility Mode."""
+        return self.effective_map_runtime_mode == "smart_compat"
+
+    @property
+    def cross_file_policy(self) -> str:
+        """Conservative by default; `cautious_partial` ONLY in explicit Smart Compatibility Mode."""
+        return "cautious_partial" if self.effective_map_runtime_mode == "smart_compat" else "conservative"
 
     def resolve_path(self, relative_or_abs: str) -> Path:
         p = Path(relative_or_abs)
@@ -215,6 +243,8 @@ class AppConfig:
             raise ValueError(f"invalid voice_missing_fallback: {self.voice_missing_fallback!r}")
         if self.greenwave_speech_mode not in ("auto", "full_only", "stitch_only"):
             raise ValueError(f"invalid greenwave_speech_mode: {self.greenwave_speech_mode!r}")
+        if self.map_runtime_mode not in MAP_RUNTIME_MODES:
+            raise ValueError(f"invalid map_runtime_mode: {self.map_runtime_mode!r}")
         if not (0.7 <= self.hud_scale <= 2.0):
             raise ValueError(f"hud_scale out of range [0.7, 2.0]: {self.hud_scale}")
         if not (0.25 <= self.hud_opacity <= 1.0):
@@ -261,12 +291,36 @@ class AppConfig:
             )
 
     def to_dict(self) -> dict[str, Any]:
+        if self.map_compat_mode:
+            self.map_runtime_mode = "pure_sdk"
+        elif self.map_runtime_mode == "pure_sdk":
+            self.map_compat_mode = True
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in valid_names}
+
+        # Legacy config upgrade (v1.3.x -> v1.4.0-beta):
+        # Preserve conservative default (`standard`) unless legacy `map_compat_mode` was True (`pure_sdk`).
+        if "map_runtime_mode" not in filtered:
+            if bool(filtered.get("map_compat_mode", False)):
+                filtered["map_runtime_mode"] = "pure_sdk"
+                filtered["map_compat_mode"] = True
+            else:
+                filtered["map_runtime_mode"] = "standard"
+                filtered["map_compat_mode"] = False
+        else:
+            mode = str(filtered["map_runtime_mode"] or "standard")
+            if bool(filtered.get("map_compat_mode", False)):
+                # Highest-priority safety override: `map_compat_mode=True` always resolves to `pure_sdk`
+                filtered["map_runtime_mode"] = "pure_sdk"
+                filtered["map_compat_mode"] = True
+            elif mode == "pure_sdk":
+                filtered["map_compat_mode"] = True
+            elif mode in ("standard", "smart_compat"):
+                filtered["map_compat_mode"] = False
 
         # Migrate Phase 2 default highway lead parameters (v1) -> Phase 3 defaults (v2)
         # ONLY when the saved value matches the exact old default, preserving any user-customized value!

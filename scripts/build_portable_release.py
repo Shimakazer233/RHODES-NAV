@@ -1,10 +1,10 @@
-"""Build script for RHODES NAV v1.3.3-beta portable Windows x64 ZIP (PyInstaller onedir).
+"""Build script for RHODES NAV v1.4.0-beta portable Windows x64 dev/test package (PyInstaller onedir).
 
 Strictly preserves all files in the source workspace (never deletes user configs,
 local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.3.3-beta_win64/`, audits cleanliness and 51-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.3.3-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.3.3-beta_win64.zip.sha256`.
+assets into `dist/RHODES_NAV_v1.4.0-beta_win64/`, audits cleanliness and 51-clip voice
+completeness, zips to `dist/RHODES_NAV_v1.4.0-beta_win64.zip`, and writes
+`dist/RHODES_NAV_v1.4.0-beta_win64.zip.sha256`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ets2_greenlight.voice_pack import (
 )
 
 
-RELEASE_VERSION = "v1.3.3-beta"
+RELEASE_VERSION = "v1.4.0-beta"
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -56,16 +56,20 @@ README_PORTABLE_ZH = f"""=======================================================
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
 
-【v1.3.2-beta 地图兼容模式（纯 SDK 模式）说明】
-- 适用场景：使用 ProMods 等受保护/加密地图模组、或暂不希望构建本地地图索引的玩家。
-- 启用方式：可在初始化向导第 3 步点击「使用兼容模式」跳过索引构建，或随时在「语音与地图」中
-  勾选/取消勾选「启用地图兼容模式」（持久化保存；地图索引构建失败时也会主动引导切换）。
-- 保留功能：红绿灯实时倒计时及绿灯提前播报、直道与缓弯红绿灯双行预览、当前绿灯及已学习周期的
-  绿波建议、当前限速变化提醒及无声超速视觉提示。
-- 停用功能：高速出口与分流提前提醒、前方降限速提前预告、依赖静态地图拓扑与配时的预测功能；
-  复杂无法可靠匹配的路口保持静默。
-- 索引隔离与无损切换：兼容模式下彻底隔离原有静态地图索引且不会自动重建，同时保留磁盘原索引文件
-  不删除；切回正常模式时会自动重新校验索引有效性。
+【v1.4.0-beta 三种运行模式与动态降级说明（开发区测试版）】
+- 标准模式（默认）：使用完整可信地图索引，遇到受保护/加密关键拓扑时保守中止并提示选择。
+- 智能兼容模式（实验性）：允许隔离受保护/缺失资源构建 Schema v2.3 部分索引，启用 cautious_partial
+  策略，按路口预览、高速出口、前方降限各自所需距离独立判断可信度，进入不可信路段立即降级至纯 SDK，
+  驶回可信路段经稳定确认（行驶 ≥2s 且 ≥50m，或停车 ≥3s）后自动恢复；首次启用需确认风险提示。
+  （注：ProMods + Beyond + RIW + WBPD 等多地图组合尚未完成完整实车验证，请勿视为已验证结论。）
+- 纯 SDK 兼容模式：完全隔离静态地图索引（最高优先级），保留红绿灯、绿波、当前限速与超速提示。
+- 诊断抽屉增强：实时显示车辆实际世界坐标、所在扇区及可信状态、自由摄像机坐标与脱离提示
+  （避免控制台 goto 后未按 F9/Ctrl+F9 传送车辆导致误判）、隔离扇区数、各功能可用性与恢复进度。
+
+【选择纯 SDK】
+- 在向导或「语音与地图」中选择纯 SDK。保留磁盘文件，停用静态配时、高速出口和前方降限。
+- 红绿灯、实时绿波、会话内周期学习、当前限速与超速视觉提醒仍可用。切回标准或智能后重新校验。
+- 未获得可验证的激活清单或缺包时等待环境恢复。受保护内容按可读性隔离或停止，智能模式需手动选择。
 
 【v1.3.1-beta 诊断增强与加密模组隔离说明】
 - 持久化运行日志：软件运行日志与完整异常堆栈自动落盘至 `logs\\app.log`（支持按大小自动轮转），
@@ -99,11 +103,9 @@ README_PORTABLE_ZH = f"""=======================================================
   关闭语音后仍可单独保留高速可视化 HUD。
 
 【旧版本升级与地图索引自动重建说明】
-- v1.3.0-beta 将本地地图索引升级至 Schema v2.2（ets2_v907_ppd25_v5），在保留道路等级与
-  Prefab 分岔拓扑基础上，新增 32,571 个带方向/高度的限速标志与国家卡车/英制限速定义。
-- 如从旧版覆盖升级，软件启动兼容读取原有地图索引（旧版 v2.1 仍可使用红绿灯与高速导航），
-  如需启用限速辅助前方降限预告，在「语音与地图」点击「重建地图索引」（约 17 秒）即可升级
-  至 Schema v2.2；全程不影响你的个人配置、自定义语音包与已安装的游戏插件。
+- 请先退出旧程序，备份 config 和 data，保留个人配置和自定义语音。2.1 / 2.2 旧库仅供离线检查。
+- 运行时需要当前游戏环境、Schema 2.3、解析器 v6 及完整信任信息。校验失败时先用 SDK，按环境重建。
+- 移除模组后进入游戏使日志更新，助手重新检测。旧版通用配时缓存需重新学习。
 - 升级配置时保留你主动修改过的所有自定义参数；限速辅助总开关默认关闭，需手动勾选开启。
 
 【驾驶模式快捷键】
@@ -115,7 +117,7 @@ README_PORTABLE_ZH = f"""=======================================================
   1. 道路限速提示（前方降限预告 + 右上角双圆限速牌 + 未预告时的入段降限提示），其下包含独立的「限速语音播报」子开关（默认开启；关闭后保留全部视觉提示，仅禁用限速相关语音）
   2. 超速视觉提醒（仅按当前已生效限速触发无声圆形限速牌，持续超速计时结束后自动隐藏并锁定静默）
 - 参数可调：超速容忍值（默认 5 km/h，0–20）、入段显示时长（默认 5 s，2–10）、超速显示时长（默认 8 s，3–15）。
-- 提前预警数据来源：基于本机游戏地图 Schema v2.2 索引中的带方向/高度限速标志与国家卡车/英制定义沿导航路线匹配；
+- 提前预警数据来源：基于本机游戏地图 Schema v2.3 索引中的带方向/高度限速标志与国家卡车/英制定义沿导航路线匹配；
   首次使用或从旧索引升级时请在「语音与地图」点击「后台重建地图索引」以启用前方降限预告。
 
 【自定义语音包】
@@ -184,8 +186,12 @@ def _audit_release_dir(release_dir: Path) -> None:
     cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
     if cfg_data.get("first_run_completed") is not False:
         raise RuntimeError("Release audit failed: default_config.json must have first_run_completed=false")
+    if cfg_data.get("map_runtime_mode") != "standard":
+        raise RuntimeError("Release audit failed: default_config.json must have map_runtime_mode='standard'")
     if cfg_data.get("map_compat_mode") is not False:
         raise RuntimeError("Release audit failed: default_config.json must have map_compat_mode=false")
+    if cfg_data.get("smart_compat_notice_ack") is not False:
+        raise RuntimeError("Release audit failed: default_config.json must have smart_compat_notice_ack=false")
     if cfg_data.get("ets2_game_dir") or cfg_data.get("ets2_docs_dir"):
         raise RuntimeError("Release audit failed: default_config.json contains hardcoded personal path")
     if cfg_data.get("highway_exit_config_version") != 2:
@@ -223,6 +229,10 @@ def _audit_release_dir(release_dir: Path) -> None:
     # Verify ALL 51 builtin default voice clips exist in manifest AND processed/*.wav!
     builtin_dir = release_dir / "data" / "voice_packs" / "builtin_default"
     manifest_data = json.loads((builtin_dir / "manifest.json").read_text(encoding="utf-8"))
+    provenance = json.loads((builtin_dir / "AUDIO_PROVENANCE.json").read_text(encoding="utf-8"))
+    actions = {clip["key"] for clip in provenance.get("greenwave_v2_clips", [])}
+    if provenance.get("total_clips") != len(CLIP_SCRIPTS_ZH) or actions != set(GREENWAVE_ACTION_CLIP_KEYS):
+        raise RuntimeError("Release audit failed: incompatible audio provenance")
     clips_map = manifest_data.get("clips", {})
     missing_clips = [k for k in CLIP_SCRIPTS_ZH if k not in clips_map]
     if missing_clips:
@@ -257,8 +267,11 @@ def _compute_sha256(path: Path) -> str:
 
 def main() -> int:
     print(f"=== 构建 {RELEASE_NAME} ===")
-    if RELEASE_DIR.exists():
-        shutil.rmtree(RELEASE_DIR)
+    if any(path.exists() for path in (RELEASE_DIR, ZIP_PATH, SHA256_PATH)):
+        raise FileExistsError("同名候选已存在，请在独立源码副本构建，保留历史包")
+    builtin = ROOT / "data" / "voice_packs" / "builtin_default"
+    if not (builtin / "AUDIO_PROVENANCE.json").is_file():
+        raise FileNotFoundError("缺少内置语音来源记录，请先运行 scripts/prepare_test_resources.py")
     if BUILD_WORK.exists():
         shutil.rmtree(BUILD_WORK)
     DIST_ROOT.mkdir(parents=True, exist_ok=True)

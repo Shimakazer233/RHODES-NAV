@@ -22,6 +22,8 @@ from typing import Any
 
 from .geometry import angle_between_xz_deg, signed_turn_angle_deg
 from .map_builder import (
+    DetectedEts2Env,
+    _init_sqlite_schema,
     INDEX_SCHEMA_VERSION,
     PARSER_VERSION,
     i64_to_u64,
@@ -235,6 +237,17 @@ class _ProjectedCorridor:
     in_untrusted_sector: bool = False
 
 
+@lru_cache(maxsize=1)
+def _required_columns() -> dict[str, set[str]]:
+    conn = sqlite3.connect(":memory:")
+    try:
+        _init_sqlite_schema(conn)
+        tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        return {name: {row[1] for row in conn.execute(f"PRAGMA table_info({name})")} for (name,) in tables}
+    finally:
+        conn.close()
+
+
 class MapIndex:
     """Fast read-only map topology index backed by SQLite or in-memory fixtures."""
 
@@ -275,12 +288,13 @@ class MapIndex:
                 self._uid_to_intersection[uid] = (ix, idx)
 
         # SQLite backend
+        self._disk_stamp: tuple[int, int, int] | None = None
         self._sqlite_path: Path | None = sqlite_path
         self._conn: sqlite3.Connection | None = None
         self._db_lock = threading.RLock()
         if sqlite_path is not None and sqlite_path.exists():
             # Open read-only URI so we never mutate or lock against readers
-            uri = f"file:{sqlite_path.resolve().as_posix()}?mode=ro"
+            uri = sqlite_path.resolve().as_uri() + "?mode=ro"
             self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             self._conn.execute("PRAGMA query_only = ON;")
 
@@ -392,6 +406,41 @@ class MapIndex:
     def integrity_summary(self) -> dict[str, Any]:
         return dict(self._integrity_summary)
 
+    @property
+    def isolated_count(self) -> int:
+        return len(self._untrusted_sectors)
+
+    def sector_reason(self, x: int, z: int) -> str | None:
+        return self._untrusted_sectors.get((x, z))
+
+    def first_untrusted_fraction(self, x1: float, z1: float, x2: float, z2: float) -> float | None:
+        """Walk crossed 4 km cells in order. A corner touch alone has no interior length."""
+        if not self._untrusted_sectors:
+            return None
+        if not all(math.isfinite(v) for v in (x1, z1, x2, z2)):
+            return 0.0
+        sx, sz = math.floor(x1 / 4000), math.floor(z1 / 4000)
+        dx, dz = x2 - x1, z2 - z1
+        step_x = 1 if dx > 0 else -1
+        step_z = 1 if dz > 0 else -1
+        if (sx, sz) in self._untrusted_sectors:
+            return 0.0
+        # Bound work even for implausible coordinates in a damaged database.
+        if abs(dx) + abs(dz) > 4000 * 1024:
+            return 0.0
+        while True:
+            tx = ((sx + (dx > 0)) * 4000 - x1) / dx if dx else math.inf
+            tz = ((sz + (dz > 0)) * 4000 - z1) / dz if dz else math.inf
+            t = min(tx, tz)
+            if t >= 1:
+                return 1.0 if self.is_world_point_in_untrusted_sector(x2, z2) else None
+            if tx == t:
+                sx += step_x
+            if tz == t:
+                sz += step_z
+            if (sx, sz) in self._untrusted_sectors:
+                return max(0.0, t)
+
     def is_world_point_in_untrusted_sector(self, world_x: float, world_z: float) -> bool:
         if not self._untrusted_sectors:
             return False
@@ -435,18 +484,124 @@ class MapIndex:
                     self._conn = None
 
     @classmethod
+    def load_runtime(cls, path: Path | str, env: DetectedEts2Env | None) -> "MapIndex":
+        """The only disk admission path for live use. Offline readers can inspect older formats."""
+        if not env or not env.game_dir or not env.game_version or not env.map_fingerprint or env.errors:
+            return cls(load_error="map_environment_unverified")
+        return cls.load_sqlite(
+            path, expected_version=env.game_version, expected_fingerprint=env.map_fingerprint, runtime=True,
+        )
+
+    def _file_stamp(self) -> tuple[int, int, int] | None:
+        if self._sqlite_path is None:
+            return None
+        info = self._sqlite_path.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+
+    def file_changed(self) -> bool:
+        if self._disk_stamp is None:
+            return False
+        try:
+            return self._file_stamp() != self._disk_stamp
+        except OSError:
+            return True
+
+    def _validate_runtime(self) -> None:
+        conn = self._conn
+        if conn is None:
+            raise ValueError("missing_connection")
+        # Use the builder's schema as the contract, including all trust columns.
+        for table, columns in _required_columns().items():
+            present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if not columns <= present:
+                raise ValueError(f"schema_incomplete_{table}")
+        if dict(conn.execute("SELECT key,value FROM meta")) != self.meta:
+            raise ValueError("index_changed_during_open")
+        summary = self._integrity_summary
+        for key, allowed in (
+            ("index_mode", {"complete", "partial_isolated"}),
+            ("unknown_override_risk", {"none", "same_file_shadowed", "cross_file_possible"}),
+            ("speed_sign_integrity", {"complete", "partial", "untrusted"}),
+        ):
+            if self.meta[key] not in allowed or self.meta[key] != summary[key]:
+                raise ValueError(f"inconsistent_{key}")
+        for table, key in (
+            ("nodes", "node_count"), ("roads", "road_count"), ("prefabs", "prefab_count"),
+            ("speed_signs", "speed_sign_count"), ("untrusted_sectors", "untrusted_sector_count"),
+        ):
+            count = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            if int(self.meta[key]) != count:
+                raise ValueError(f"invalid_{key}")
+        if not self.is_loaded or not self._has_v23_trust:
+            raise ValueError("index_unusable")
+        isolated = len(self._untrusted_sectors)
+        built = int(self.meta["sectors_built_count"])
+        if (summary["sectors_untrusted"] != isolated or built <= 0
+                or built + isolated != int(self.meta["sector_count"])
+                or built != summary["sectors_built"]):
+            raise ValueError("invalid_sector_counts")
+        # SQLite permits text inside numeric columns, including in otherwise healthy files.
+        if conn.execute("""
+            SELECT 1 FROM nodes WHERE NOT (abs(x) <= 1e8 AND abs(y) <= 1e8 AND abs(z) <= 1e8)
+                OR typeof(x) != 'real' OR typeof(y) != 'real' OR typeof(z) != 'real' LIMIT 1
+        """).fetchone():
+            raise ValueError("invalid_coordinates")
+        if conn.execute("""
+            SELECT 1 FROM roads WHERE typeof(length_m) != 'real' OR length_m NOT BETWEEN 0 AND 1e8
+            UNION ALL SELECT 1 FROM speed_signs WHERE typeof(limit_kmh) != 'integer' OR limit_kmh <= 0
+            UNION ALL SELECT 1 FROM untrusted_sectors WHERE typeof(sec_x) != 'integer'
+                OR typeof(sec_z) != 'integer' OR trim(reason) = ''
+            UNION ALL SELECT 1 FROM prefabs WHERE typeof(trust_flags) != 'integer' OR trust_flags NOT BETWEEN 0 AND 63
+            UNION ALL SELECT 1 FROM road_attrs WHERE typeof(trust_flags) != 'integer' OR trust_flags NOT BETWEEN 0 AND 3
+            LIMIT 1
+        """).fetchone():
+            raise ValueError("invalid_map_values")
+        if (summary["sectors_total_discovered"] != built + isolated
+                or summary["prefabs_total"] != int(self.meta["prefab_count"])
+                or summary["roads_total"] != int(self.meta["road_count"])
+                or summary["tainted_resources_count"] != conn.execute("SELECT count(*) FROM tainted_resources").fetchone()[0]
+                or int(self.meta["traffic_light_prefab_count"]) != conn.execute(
+                    "SELECT count(*) FROM prefabs WHERE has_traffic_light=1"
+                ).fetchone()[0]):
+            raise ValueError("inconsistent_summary")
+        if not self.is_partial_index and (
+            isolated or self.unknown_override_risk != "none" or self.speed_sign_integrity != "complete"
+            or conn.execute("SELECT 1 FROM tainted_resources LIMIT 1").fetchone()
+            or conn.execute("SELECT 1 FROM prefabs WHERE trust_flags != 0 LIMIT 1").fetchone()
+            or conn.execute("SELECT 1 FROM road_attrs WHERE trust_flags != 0 LIMIT 1").fetchone()
+        ):
+            raise ValueError("inconsistent_complete_index")
+        for table, column, kind in (
+            ("prefabs", "semaphores_json", "array"), ("prefabs", "entry_exit_json", "object"),
+            ("prefab_attrs", "arms_json", "object"),
+        ):
+            if conn.execute(
+                f"SELECT 1 FROM {table} WHERE NOT json_valid({column}) OR json_type({column}) != ? LIMIT 1",
+                (kind,),
+            ).fetchone():
+                raise ValueError(f"invalid_{column}")
+        for table, column in (("prefabs", "semaphores_json"), ("prefabs", "entry_exit_json"), ("prefab_attrs", "arms_json")):
+            if conn.execute(
+                f"SELECT 1 FROM {table}, json_each({column}) AS j WHERE j.type != 'object' LIMIT 1"
+            ).fetchone():
+                raise ValueError(f"invalid_member_{column}")
+        if conn.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise ValueError("sqlite_integrity")
+
+    @classmethod
     def load_sqlite(
         cls,
         path: Path | str,
         *,
         expected_version: str = "",
         expected_fingerprint: str = "",
+        runtime: bool = False,
     ) -> "MapIndex":
         p = Path(path)
         if not p.exists():
             return cls(load_error="sqlite_index_missing")
         try:
-            uri = f"file:{p.resolve().as_posix()}?mode=ro"
+            uri = p.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
             try:
                 rows = conn.execute("SELECT key, value FROM meta").fetchall()
@@ -462,22 +617,32 @@ class MapIndex:
         fp = meta.get("map_fingerprint", "")
 
         if schema_v not in (INDEX_SCHEMA_VERSION, "2.2", "2.1"):
-            return cls(meta=meta, load_error=f"schema_mismatch:{schema_v}!={INDEX_SCHEMA_VERSION}")
+            return cls(load_error="schema_mismatch")
         if parser_v not in (PARSER_VERSION, "ets2_v907_ppd25_v5", "ets2_v907_ppd25_v4"):
-            return cls(meta=meta, load_error=f"parser_mismatch:{parser_v}!={PARSER_VERSION}")
-        if expected_version and game_v and game_v != expected_version:
-            return cls(meta=meta, load_error=f"game_version_mismatch:{game_v}!={expected_version}")
-        if expected_fingerprint and fp and fp != expected_fingerprint and schema_v == INDEX_SCHEMA_VERSION:
-            return cls(meta=meta, load_error=f"map_fingerprint_mismatch:{fp}!={expected_fingerprint}")
+            return cls(load_error="parser_mismatch")
+        if expected_version and game_v != expected_version:
+            return cls(load_error="game_version_mismatch")
+        if expected_fingerprint and fp != expected_fingerprint:
+            return cls(load_error="map_fingerprint_mismatch")
 
-        return cls(
-            game_version=game_v,
-            map_fingerprint=fp,
-            parser_version=parser_v,
-            schema_version=schema_v,
-            sqlite_path=p,
-            meta=meta,
-        )
+        if (runtime or expected_fingerprint) and (schema_v != INDEX_SCHEMA_VERSION or parser_v != PARSER_VERSION):
+            return cls(load_error="legacy_index_rebuild_required")
+        index = None
+        try:
+            if int(meta["node_count"]) <= 0:
+                raise ValueError("empty_index")
+            index = cls(
+                game_version=game_v, map_fingerprint=fp, parser_version=parser_v,
+                schema_version=schema_v, sqlite_path=p, meta=meta,
+            )
+            if runtime:
+                index._validate_runtime()
+                index._disk_stamp = index._file_stamp()
+            return index
+        except (sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+            if index is not None:
+                index.close()
+            return cls(load_error=f"sqlite_invalid:{type(exc).__name__}")
 
     @classmethod
     def load_file(
@@ -511,7 +676,7 @@ class MapIndex:
         fp = str(raw.get("map_fingerprint", ""))
         if expected_version and version and version != expected_version:
             return cls(load_error=f"game_version_mismatch:{version}!={expected_version}")
-        if expected_fingerprint and fp and fp != expected_fingerprint:
+        if expected_fingerprint and fp != expected_fingerprint:
             return cls(load_error=f"map_fingerprint_mismatch:{fp}!={expected_fingerprint}")
 
         nodes = {int(k): (float(v[0]), float(v[1])) for k, v in raw.get("nodes", {}).items()}
@@ -1063,9 +1228,7 @@ class MapIndex:
         z2: float,
     ) -> tuple[bool, str]:
         """Verify that consecutive resolved route nodes `(uid1 -> uid2)` do not jump across an untrusted sector or disconnected gap."""
-        if self.is_world_point_in_untrusted_sector(x2, z2):
-            return (False, "entered_untrusted_sector")
-        if self.is_world_point_in_untrusted_sector(0.5 * (x1 + x2), 0.5 * (z1 + z2)):
+        if self.first_untrusted_fraction(x1, z1, x2, z2) is not None:
             return (False, "crossed_untrusted_sector")
         # On SQLite indices (where all map roads are indexed), reject long synthetic chords (>250m)
         # that have neither a connecting road nor shared prefab membership.
@@ -1199,6 +1362,10 @@ class MapIndex:
                 break
             step_ok, step_err = self._is_valid_contiguous_step(prev_u, prev_x, prev_z, uk, xyk[0], xyk[1])
             if not step_ok:
+                if step_err == "crossed_untrusted_sector":
+                    fraction = self.first_untrusted_fraction(prev_x, prev_z, xyk[0], xyk[1])
+                    length, _ = self._segment_arc_length(prev_u, prev_x, prev_z, uk, xyk[0], xyk[1])
+                    acc_dist += length * (fraction or 0.0)
                 safe_end_dist_m = round(max(0.0, acc_dist), 2)
                 break_reason = step_err
                 break

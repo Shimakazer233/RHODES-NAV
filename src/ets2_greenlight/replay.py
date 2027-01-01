@@ -13,6 +13,7 @@ from typing import Any
 
 from .config import AppConfig
 from .green_wave import GreenWaveController
+from .degradation import DynamicDegradationArbiter
 from .map_index import MapIndex
 from .matcher import LaneTrafficLightMatcher
 from .models import (
@@ -201,6 +202,9 @@ def replay_session_file(
         for gid, (mode, otg) in seed_verified_timings.items():
             timing.register_verified_timing(gid, mode=mode, orange_to_green_sec=otg)
     sm = AnnouncementStateMachine(cfg, session_id="replay")
+    if cfg.map_compat_mode:
+        map_index = None
+    arbiter = DynamicDegradationArbiter(cfg, map_index=map_index, cross_file_policy=cfg.cross_file_policy)
     preview_engine = IntersectionPreviewEngine(cfg, map_index=map_index)
     gw_ctrl = GreenWaveController(cfg)
 
@@ -249,8 +253,10 @@ def replay_session_file(
                         t_est = est
 
             decision = sm.step(now_mono, tel, match, t_est)
+            arbiter.begin_frame(now_mono, tel, route, is_stopped=sm.is_stopped_locked, camera_pose=None)
             prev = preview_engine.update(
-                now_mono, tel, sems.items, route, match, timing, is_stopped=sm.is_stopped_locked
+                now_mono, tel, sems.items, route, match, timing, is_stopped=sm.is_stopped_locked,
+                degradation_arbiter=arbiter,
             )
             gw = gw_ctrl.step(now_mono, tel, prev, route, is_stopped=sm.is_stopped_locked)
 

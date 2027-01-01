@@ -1,0 +1,216 @@
+{
+  "python": "3.11.8",
+  "system": "Windows",
+  "distances": [
+    100,
+    200,
+    300,
+    400,
+    500,
+    806
+  ],
+  "lag_s": [
+    0.0,
+    0.2,
+    0.5,
+    1.0,
+    1.422,
+    2.0,
+    null
+  ],
+  "lag_origin": "third sample",
+  "step_s": 0.1,
+  "artificial_speed_mps": 20,
+  "connector": "z=18*u^2*(3-2*u), u=x/60, x=0..60, step 1m",
+  "map_speed_mps": 15,
+  "old_states": 12,
+  "windows": {
+    "passed": 220,
+    "skipped": 0,
+    "failed": 0
+  },
+  "reference_s": 18.357,
+  "official": {
+    "side": {
+      "sectors": 1148,
+      "prefabs": 74580,
+      "members": 211477,
+      "shared_nodes": 13631,
+      "seconds": 18.786,
+      "bytes": 19439616
+    },
+    "fingerprint": "e2096b38298f21dced82",
+    "schema": "2.3",
+    "parser": "ets2_v907_ppd25_v6",
+    "game": "1.62.4.2s",
+    "risk": "none",
+    "audit": {
+      "prior_complete": 572,
+      "affected": 43,
+      "lost_members": 52,
+      "member_restored": 52,
+      "lost_restored": 84
+    },
+    "weigh": {
+      "3515017781040185345": [
+        "no_action",
+        [
+          "weigh",
+          "weight_check"
+        ]
+      ],
+      "5361385171379290113": [
+        "no_action",
+        [
+          "weight_check"
+        ]
+      ],
+      "6759420122438500353": [
+        "no_action",
+        []
+      ],
+      "6759441424956194816": [
+        "no_action",
+        []
+      ]
+    },
+    "french": {
+      "net_gap": 536,
+      "entry_gap": 679.54,
+      "starts": [
+        [
+          381877441177059329,
+          497.8
+        ],
+        [
+          381781013964521473,
+          497.3
+        ]
+      ]
+    }
+  },
+  "active": {
+    "side": {
+      "isolated": 6,
+      "sectors": 1143,
+      "prefabs": 74350,
+      "members": 210834,
+      "shared_nodes": 13587,
+      "seconds": 48.028,
+      "bytes": 19378176
+    },
+    "fingerprint": "54842faefcd0fc9c2f0c",
+    "schema": "2.3",
+    "parser": "ets2_v907_ppd25_v6",
+    "game": "1.62.4.2s",
+    "risk": "cross_file_possible",
+    "audit": {
+      "prior_complete": 567,
+      "affected": 43,
+      "lost_members": 52,
+      "member_restored": 52,
+      "lost_restored": 84
+    },
+    "weigh": {
+      "3515017781040185345": [
+        "no_action",
+        [
+          "weigh",
+          "weight_check"
+        ]
+      ],
+      "5361385171379290113": [
+        "no_action",
+        [
+          "weight_check"
+        ]
+      ],
+      "6759420122438500353": [
+        "no_action",
+        []
+      ],
+      "6759441424956194816": [
+        "no_action",
+        []
+      ]
+    },
+    "french": {
+      "net_gap": 536,
+      "entry_gap": 679.54,
+      "starts": [
+        [
+          381877441177059329,
+          497.8
+        ],
+        [
+          381781013964521473,
+          497.3
+        ]
+      ]
+    }
+  },
+  "captures": [
+    {
+      "fingerprint": "54842faefcd0fc9c2f0c",
+      "parser": "ets2_v907_ppd25_v6",
+      "mode": "partial_isolated",
+      "game": "1.62.4.2s",
+      "sha256": "840fa5edffb83cab524a117346765893008a9dd3e4ab8e131592b228da987f45",
+      "frames": 4168,
+      "stop": 2342,
+      "elapsed": 419.921,
+      "paused": 1116,
+      "snapshots": [
+        [
+          1,
+          15,
+          "663f86ea428a"
+        ],
+        [
+          139,
+          26,
+          "a60fad16c441"
+        ],
+        [
+          3640,
+          31,
+          "c30066ad7f31"
+        ]
+      ]
+    },
+    {
+      "fingerprint": "54842faefcd0fc9c2f0c",
+      "parser": "ets2_v907_ppd25_v6",
+      "mode": "partial_isolated",
+      "game": "1.62.4.2s",
+      "sha256": "c4612f2b91f2a587b9b1456fb606a196c8ee998bf084b2f830f7eeb9593a15e0",
+      "frames": 4164,
+      "stop": 1614,
+      "elapsed": 419.922,
+      "paused": 2446,
+      "snapshots": [
+        [
+          1,
+          26,
+          "896747cece1c"
+        ],
+        [
+          1084,
+          132,
+          "a04bb03cb017"
+        ]
+      ],
+      "far_m": 13628.6
+    }
+  ],
+  "phase2": {
+    "passed": 12,
+    "skipped": 0,
+    "failed": 0
+  },
+  "phase3": {
+    "passed": 19,
+    "skipped": 0,
+    "failed": 0
+  }
+}

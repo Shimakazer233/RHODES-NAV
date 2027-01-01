@@ -38,6 +38,13 @@ README_PORTABLE_ZH = f"""=======================================================
   RHODES NAV {RELEASE_VERSION} · 欧卡2 信号灯、绿波与高速导航助手（绿色便携版）
 ================================================================
 
+【高速收费站提前提醒】
+- 在设置页启用「高速收费站提醒」，需要语音时另开「收费站语音播报」。两项默认关闭。
+- 首次启用会在后台准备数据。就绪后设置导航并进入驾驶模式，最远在入口前 800 米显示距离。
+- 提醒仅表示前方有收费广场。临近分岔时需先确认路线，可能较晚提示或跳过。
+- 智能兼容会按当前区域及沿途道路可信度自动降级与恢复。纯 SDK 模式停用收费站提醒。
+- 收费站语音试听命令 RHODES_NAV.exe --mode test-audio --event toll_ahead
+
 【适用环境】
 - Windows 10 / 11（64 位）
 - 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 1.62.x 版本
@@ -127,7 +134,7 @@ README_PORTABLE_ZH = f"""=======================================================
 【自定义语音包】
 - 打开完整设置窗口 -> 点击「语音与地图」即可「导入语音包」或「替换这一条」
 - 支持本机离线 WAV / MP3 / 文件夹 / ZIP，绝不上传个人录音，绝不删除原文件
-- 内置 51 条默认中文语音（含 12 档限速预告整句、3 条限速拼接短语、3 条绿波 V2 动作短句与 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
+- 内置 52 条默认中文语音（含收费站提醒、12 档限速预告整句、3 条限速拼接短语、3 条绿波 V2 动作短句与 15 条高速导航语音），空白语音包模板位于本目录的 voice_pack_template\\
 - 独立试听限速辅助语音：双击本目录的 `试听限速辅助语音.bat`（或命令行运行 `RHODES_NAV.exe --mode test-audio --event speed_limit_all`）
 - 独立试听绿波 V2 三条语音：双击本目录的 `试听绿波V2语音.bat`（或命令行运行 `RHODES_NAV.exe --mode test-audio --event greenwave_v2_all`）
 
@@ -140,7 +147,7 @@ README_PORTABLE_ZH = f"""=======================================================
 【合规、开源许可、语音来源与隐私说明】
 - 驾驶辅助离线运行。仅主动检查、下载或自行开启启动检查时连接 Gitee，个人资料留在本机。
 - 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
-- 内置默认中文语音（51 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
+- 内置默认中文语音（52 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
   提供，不含 Windows 系统自带 TTS 音频；仅作本工具内提示使用，不得拆出单独售卖或用于收费代配。
 - 第三方组件与开源许可详见 docs\\THIRD_PARTY_LICENSES.md。
@@ -230,7 +237,7 @@ def _audit_release_dir(release_dir: Path) -> None:
         if not (release_dir / r).exists():
             raise RuntimeError(f"Release audit failed: missing required asset {r}")
 
-    # Verify ALL 51 builtin default voice clips exist in manifest AND processed/*.wav!
+    # Verify ALL 52 builtin default voice clips exist in manifest AND processed/*.wav!
     builtin_dir = release_dir / "data" / "voice_packs" / "builtin_default"
     manifest_data = json.loads((builtin_dir / "manifest.json").read_text(encoding="utf-8"))
     provenance = json.loads((builtin_dir / "AUDIO_PROVENANCE.json").read_text(encoding="utf-8"))
@@ -253,6 +260,12 @@ def _audit_release_dir(release_dir: Path) -> None:
         rel_p = meta.get("rel_processed", "")
         if not rel_p or not (builtin_dir / rel_p).exists():
             raise RuntimeError(f"Release audit failed: missing processed audio for {k}: {rel_p}")
+
+    toll = provenance.get("toll_clip", {})
+    if (toll.get("text") != CLIP_SCRIPTS_ZH["toll_ahead"]
+            or toll.get("file") != clips_map["toll_ahead"].get("rel_processed")
+            or _compute_sha256(builtin_dir / toll["file"]).lower() != toll.get("sha256")):
+        raise RuntimeError("Release audit failed: toll_ahead.wav provenance mismatch")
 
     # Verify fallback green_soon_zh.wav uses the HachiMic preset ready.wav (zero Windows TTS bundled)
     ready_wav = builtin_dir / "processed" / "ready.wav"
@@ -308,7 +321,7 @@ def main() -> int:
     (RELEASE_DIR / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "config" / "config.example.json", RELEASE_DIR / "config" / "default_config.json")
 
-    # Builtin default voice pack (51 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
+    # Builtin default voice pack (52 HachiMic official preset AI-synthesized clips; ONLY builtin_default)
     builtin_dst = RELEASE_DIR / "data" / "voice_packs" / "builtin_default"
     _copy_clean_tree(
         ROOT / "data" / "voice_packs" / "builtin_default",
@@ -403,7 +416,7 @@ def main() -> int:
     if not (licenses / "LICENSE").exists():
         raise RuntimeError("缺少 cryptography 许可证")
 
-    # 3. Audit cleanliness & 51-clip completeness before zipping
+    # 3. Audit cleanliness & 52-clip completeness before zipping
     _audit_release_dir(RELEASE_DIR)
     print(f"发布目录合规、洁净与 {len(CLIP_SCRIPTS_ZH)} 条语音完整性检查: 通过")
 

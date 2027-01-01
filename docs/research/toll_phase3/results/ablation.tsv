@@ -1,0 +1,17 @@
+trip	version	all_valid	stop_valid	gained	lost	target_restored	lost_reasons	lost_spans
+1	baseline	841	841	0	0	0	{}	""
+1	road	1008	1008	167	0	157	{}	""
+1	combined	965	965	0	43	157	"{""competing"": 4, ""cold"": 39}"	1361-1397|1685-1687|1799-1801
+1	local	1008	1008	0	0	157	{}	""
+1	anchor	1045	1045	37	0	157	{}	""
+1	merge	1012	1012	4	0	157	{}	""
+1	simple	1049	1049	41	0	157	{}	""
+1	joint	1049	1049	41	0	157	{}	""
+2	baseline	813	813	0	0	0	{}	""
+2	road	921	921	108	0	105	{}	""
+2	combined	892	892	0	29	105	"{""competing"": 1, ""cold"": 28}"	1052-1080
+2	local	921	921	0	0	105	{}	""
+2	anchor	946	946	25	0	105	{}	""
+2	merge	921	921	0	0	105	{}	""
+2	simple	946	946	25	0	105	{}	""
+2	joint	946	946	25	0	105	{}	""

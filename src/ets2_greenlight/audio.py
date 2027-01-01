@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import queue
+from contextlib import nullcontext
 import sys
 import threading
 import time
@@ -32,6 +33,7 @@ from .voice_pack import PcmClip
 
 logger = logging.getLogger(__name__)
 
+PRIORITY_TOLL = 4
 PRIORITY_GREENWAVE = 5
 PRIORITY_SPEED_LIMIT = 6
 PRIORITY_NAV_EXIT = 7
@@ -70,6 +72,7 @@ class _PlayRequest:
     on_done: Callable[[AudioPlaybackResult], None] | None
     on_start: Callable[[float, str], None] | None = None
     tag: str = ""
+    start_guard: object | None = None
     cancel_evt: threading.Event = field(default_factory=threading.Event)
 
 
@@ -371,6 +374,7 @@ class VoiceAnnouncer:
         clip: PcmClip | None = None,
         priority: int = PRIORITY_STOP,
         tag: str = "",
+        start_guard=None,
     ) -> bool:
         req_ts = time.monotonic() if request_mono is None else request_mono
         wav_obj = _wav_from_pcm_clip(clip) if clip is not None else self._wav
@@ -411,7 +415,7 @@ class VoiceAnnouncer:
         if priority >= PRIORITY_STOP:
             self.cancel_pending(max_priority=priority, reason="preempted_by_higher_priority")
         else:
-            if priority > PRIORITY_GREENWAVE:
+            if priority >= PRIORITY_GREENWAVE:
                 self.cancel_pending(max_priority=priority - 1, reason="preempted_by_higher_priority")
             # Drop only queued equal/lower priority requests while preserving higher-priority queued items
             kept: list[_PlayRequest] = []
@@ -467,6 +471,7 @@ class VoiceAnnouncer:
             on_done=on_done,
             on_start=on_start,
             tag=tag,
+            start_guard=start_guard,
         )
         try:
             self._queue.put_nowait(new_req)
@@ -533,6 +538,8 @@ class VoiceAnnouncer:
                         cancel_evt=req.cancel_evt,
                         on_start=req.on_start,
                         tag=req.tag,
+                        start_guard=req.start_guard,
+                        recheck=req.recheck_fn,
                     )
             self.last_result = res
             if req.on_done:
@@ -547,6 +554,8 @@ class VoiceAnnouncer:
         cancel_evt: threading.Event,
         on_start: Callable[[float, str], None] | None,
         tag: str = "",
+        start_guard=None,
+        recheck=None,
     ) -> AudioPlaybackResult:
         if self._dry_run or _winmm is None:
             with self._lock:
@@ -630,34 +639,36 @@ class VoiceAnnouncer:
                     priority=priority,
                 )
 
-            if cancel_evt.is_set() or self._stop_event.is_set():
-                _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                return AudioPlaybackResult(
-                    played=False,
-                    reason="cancelled_before_write",
-                    request_mono=request_mono,
-                    clip_label=wav.label,
-                    priority=priority,
-                    preempted=True,
-                )
+            # Serialize final eligibility and successful submission with channel cancellation.
+            with start_guard or nullcontext():
+                if cancel_evt.is_set() or self._stop_event.is_set() or (start_guard and recheck and not recheck()):
+                    _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    return AudioPlaybackResult(
+                        played=False,
+                        reason="cancelled_before_write",
+                        request_mono=request_mono,
+                        clip_label=wav.label,
+                        priority=priority,
+                        preempted=True,
+                    )
 
-            start_mono = time.monotonic()
-            if on_start is not None:
-                try:
-                    on_start(start_mono, wav.label)
-                except Exception:
-                    pass
-            rc = _winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
-            if rc != 0:
-                _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                return AudioPlaybackResult(
-                    played=False,
-                    reason=f"waveOutWrite_failed_{rc}",
-                    request_mono=request_mono,
-                    clip_label=wav.label,
-                    priority=priority,
-                )
+                start_mono = time.monotonic()
+                rc = _winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                if rc != 0:
+                    _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    return AudioPlaybackResult(
+                        played=False,
+                        reason=f"waveOutWrite_failed_{rc}",
+                        request_mono=request_mono,
+                        clip_label=wav.label,
+                        priority=priority,
+                    )
 
+                if on_start is not None:
+                    try:
+                        on_start(start_mono, wav.label)
+                    except Exception:
+                        pass
             was_preempted = False
             deadline = start_mono + wav.duration_sec + 1.0
             while not (hdr.dwFlags & _WHDR_DONE):

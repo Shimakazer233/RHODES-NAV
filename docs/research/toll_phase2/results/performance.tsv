@@ -1,0 +1,17 @@
+map	method	cold_sql	warm_sql	median_us	p95_us
+official	A2	163	0	76.7	173.4
+official	A32	174	0	101.8	165.2
+official	B	211	0	81.6	168.6
+official	B1	304	0	76.8	114.3
+official	B2	304	0	77.5	114.3
+official	B3	316	0	156.1	288.6
+official	original	330	4000	649.2	1263.6
+official	combined	646	4000	825.7	1502.3
+active	A2	163	0	127.2	241.7
+active	A32	174	0	147.3	242.9
+active	B	211	0	110.0	226.2
+active	B1	304	0	120.8	224.5
+active	B2	304	0	122.8	215.6
+active	B3	316	0	236.1	426.9
+active	original	330	4000	908.9	1583.7
+active	combined	646	4000	1229.5	1940.1

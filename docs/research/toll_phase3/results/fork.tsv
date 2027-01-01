@@ -1,0 +1,7 @@
+trip	arm	margin	first	confirmed	first_s	confirmed_s	reroute_frame	reroute_delay	eligible_frames	after_confirmation	closest_m	last_frame	consecutive_inside_500
+1	left	1.5	1379	1381	138.875	139.078			507	505	0.6	1931	True
+1	left	2.0	1380	1382	138.968	139.171			506	504	0.6	1931	True
+1	left	3.0	1382	1384	139.171	139.375			504	502	0.6	1931	True
+2	right	1.5	1068	1070	107.516	107.719	1084	1.625	13	11	768.9	1080	False
+2	right	2.0	1069	1071	107.625	107.813	1084	1.516	12	10	768.9	1080	False
+2	right	3.0	1072	1074	107.922	108.125	1084	1.219	9	7	768.9	1080	False

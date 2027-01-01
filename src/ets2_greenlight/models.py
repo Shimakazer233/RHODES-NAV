@@ -629,6 +629,20 @@ class DynamicDegradationSnapshot:
 
 
 @dataclass
+class TollAdvice:
+    reason: str = "disabled"
+    station: str = ""
+    occurrence: int = -1
+    distance_m: float | None = None
+    branch: str = ""
+    show: bool = False
+    token: int = 0
+    visible: bool = False
+    audio: str = ""
+    index_state: str = ""
+
+
+@dataclass
 class EngineFrame:
     timestamp_mono: float
     session_id: str
@@ -645,6 +659,7 @@ class EngineFrame:
     speed_assist: SpeedAssistSnapshot = field(default_factory=SpeedAssistSnapshot)
     audio_event: dict[str, Any] | None = None
     degradation: DynamicDegradationSnapshot = field(default_factory=DynamicDegradationSnapshot)
+    toll: TollAdvice = field(default_factory=TollAdvice)
 
     def to_dict(self, *, compact: bool = False, include_route_snapshot: bool = False) -> dict[str, Any]:
         return {
@@ -663,4 +678,5 @@ class EngineFrame:
             "speed_assist": self.speed_assist.to_dict(),
             "audio_event": self.audio_event,
             "degradation": self.degradation.to_dict(),
+            "toll": asdict(self.toll),
         }

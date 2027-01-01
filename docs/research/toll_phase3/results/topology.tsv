@@ -1,0 +1,29 @@
+map	case	station	entry	exit	confirmed500	projection_m	category	first_action_m	last_action_m	barrier	ticket	payment
+official	S-out	578167865197002753	1	0	1	500.0	all	64.912	65.433	unknown	unknown	unknown
+official	M-out	578126092744589312	1	0	1	500.0	all	118.559	135.318	unknown	unknown	unknown
+official	E-out	582175604209418241	0	1	1	500.0	all	130.72	136.281	unknown	unknown	unknown
+official	E-back	582175604209418241	1	0	1	500.0	all	116.174	130.305	unknown	unknown	unknown
+official	M-back	578126092744589312	0	1	1	500.0	all	129.368	135.457	unknown	unknown	unknown
+official	S-back	578167865197002753	0	1	1	500.0	all	61.172	64.984	unknown	unknown	unknown
+official	PL-01	11599704195348495	0	1	0		no_action			unknown	unknown	unknown
+official	PL-10	11599704195348495	1	0	0		no_action			unknown	unknown	unknown
+official	GR	5962819252942941451	0	1	1	500.0	all	35.225	35.733	unknown	unknown	unknown
+official	GR	5962819252942941451	1	0	1	500.0	all	35.172	35.634	unknown	unknown	unknown
+official	GR	5962819256935910615	0	1	1	500.0	all	33.288	33.583	unknown	unknown	unknown
+official	GR	5962819256935910615	1	0	1	500.0	all	36.24	36.595	unknown	unknown	unknown
+official	GR	5962819257237900505	0	1	1	500.0	all	35.428	35.702	unknown	unknown	unknown
+official	GR	5962819257237900505	1	0	1	500.0	all	41.896	43.966	unknown	unknown	unknown
+active	S-out	578167865197002753	1	0	1	500.0	all	64.912	65.433	unknown	unknown	unknown
+active	M-out	578126092744589312	1	0	1	500.0	all	118.559	135.318	unknown	unknown	unknown
+active	E-out	582175604209418241	0	1	1	500.0	all	130.72	136.281	unknown	unknown	unknown
+active	E-back	582175604209418241	1	0	1	500.0	all	116.174	130.305	unknown	unknown	unknown
+active	M-back	578126092744589312	0	1	1	500.0	all	129.368	135.457	unknown	unknown	unknown
+active	S-back	578167865197002753	0	1	1	500.0	all	61.172	64.984	unknown	unknown	unknown
+active	PL-01	11599704195348495	0	1	0		no_action			unknown	unknown	unknown
+active	PL-10	11599704195348495	1	0	0		no_action			unknown	unknown	unknown
+active	GR	5962819252942941451	0	1	1	500.0	all	35.225	35.733	unknown	unknown	unknown
+active	GR	5962819252942941451	1	0	1	500.0	all	35.172	35.634	unknown	unknown	unknown
+active	GR	5962819256935910615	0	1	1	500.0	all	33.288	33.583	unknown	unknown	unknown
+active	GR	5962819256935910615	1	0	1	500.0	all	36.24	36.595	unknown	unknown	unknown
+active	GR	5962819257237900505	0	1	1	500.0	all	35.428	35.702	unknown	unknown	unknown
+active	GR	5962819257237900505	1	0	1	500.0	all	41.896	43.966	unknown	unknown	unknown

@@ -7,6 +7,7 @@
   ],
   "description": "可将任意一条或多条 WAV/MP3 放入此目录后打包 ZIP 或直接选择文件夹导入。",
   "clips": {
+    "toll_ahead": "前方收费站，请注意减速。",
     "ready": "即将绿灯",
     "greenwave_hold": "保持车速，可不停车过灯。",
     "greenwave_accelerate": "稍加速，可不停车过灯。",

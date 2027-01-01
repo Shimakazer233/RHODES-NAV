@@ -1,0 +1,113 @@
+trip	version	frame	reason	segment	angle	lat	M_m
+1	baseline	969		2	4.444	2.184	1212.52
+1	baseline	970	pose	3	45.765	1.899	""
+1	baseline	971	cold	3	44.734	1.413	""
+1	baseline	974	cold	3	41.371	0.227	""
+1	baseline	1911	competing	21	24.048	8.287	""
+1	baseline	1912	competing	21	24.055	8.843	""
+1	road	969		2	0.839	2.307	1212.31
+1	road	970	pose	3	45.765	1.899	""
+1	road	971	cold	3	44.734	1.413	""
+1	road	974	cold	3	41.371	0.227	""
+1	road	1911	competing	21	24.048	8.287	""
+1	road	1912	competing	21	24.055	8.843	""
+1	combined	969		2	0.839	2.307	1212.31
+1	combined	970	pose	3	45.765	1.899	""
+1	combined	971	cold	3	44.734	1.413	""
+1	combined	974	cold	3	41.371	0.227	""
+1	combined	1911	competing	21	24.048	8.287	""
+1	combined	1912	competing	21	24.055	8.843	""
+1	local	969		2	0.839	2.307	1212.31
+1	local	970	competing	3	0.488	1.899	""
+1	local	971	cold	3	0.543	1.413	""
+1	local	974	cold	3	41.371	0.227	""
+1	local	1911	competing	21	24.048	8.287	""
+1	local	1912	competing	21	24.055	8.843	""
+1	anchor	969		2	0.839	2.307	1212.31
+1	anchor	970	pose	3	45.765	1.899	""
+1	anchor	971	cold	3	44.734	1.413	""
+1	anchor	974		3	41.371	0.227	1207.67
+1	anchor	1911	competing	21	24.048	8.287	""
+1	anchor	1912	competing	21	24.055	8.843	""
+1	merge	969		2	0.839	2.307	1212.31
+1	merge	970	pose	3	45.765	1.899	""
+1	merge	971	cold	3	44.734	1.413	""
+1	merge	974	cold	3	41.371	0.227	""
+1	merge	1911		21	24.048	8.287	33.05
+1	merge	1912		21	24.055	8.843	31.81
+1	simple	969		2	0.839	2.307	1212.31
+1	simple	970	pose	3	45.765	1.899	""
+1	simple	971	cold	3	44.734	1.413	""
+1	simple	974		3	41.371	0.227	1207.67
+1	simple	1911		21	24.048	8.287	33.05
+1	simple	1912		21	24.055	8.843	31.81
+1	joint	969		2	0.839	2.307	1212.31
+1	joint	970	competing	3	0.488	1.899	""
+1	joint	971	cold	3	0.543	1.413	""
+1	joint	974		3	41.371	0.227	1207.67
+1	joint	1911		21	24.048	8.287	33.05
+1	joint	1912		21	24.055	8.843	31.81
+2	baseline	670	competing	4	41.342	0.998	""
+2	baseline	671	cold	4	39.368	0.481	""
+2	baseline	674	cold	4	33.103	0.834	""
+2	baseline	1068		8	13.659	5.839	786.97
+2	baseline	1070		8	14.909	6.668	783.99
+2	baseline	1080		8	19.813	11.826	768.9
+2	baseline	1081	pose	8	19.715	12.366	""
+2	baseline	1084	pose	0	1.582	28.203	""
+2	road	670	competing	4	41.342	0.998	""
+2	road	671	cold	4	39.368	0.481	""
+2	road	674	cold	4	33.103	0.834	""
+2	road	1068		8	13.659	5.839	786.97
+2	road	1070		8	14.909	6.668	783.99
+2	road	1080		8	19.813	11.826	768.9
+2	road	1081	pose	8	19.715	12.366	""
+2	road	1084	pose	0	10.086	28.203	""
+2	combined	670	competing	4	41.342	0.998	""
+2	combined	671	cold	4	39.368	0.481	""
+2	combined	674	cold	4	33.103	0.834	""
+2	combined	1068	cold	8	9.698	2.772	""
+2	combined	1070	cold	8	10.876	3.391	""
+2	combined	1080	cold	8	18.02	7.679	""
+2	combined	1081	cold	8	18.21	8.175	""
+2	combined	1084	pose	0	10.086	28.203	""
+2	local	670	competing	4	3.935	0.998	""
+2	local	671	cold	4	5.909	0.481	""
+2	local	674	cold	4	33.103	0.834	""
+2	local	1068		8	13.659	5.839	786.97
+2	local	1070		8	14.909	6.668	783.99
+2	local	1080		8	19.813	11.826	768.9
+2	local	1081	pose	8	19.715	12.366	""
+2	local	1084	pose	0	10.086	28.203	""
+2	anchor	670	competing	4	41.342	0.998	""
+2	anchor	671	cold	4	39.368	0.481	""
+2	anchor	674		4	33.103	0.834	1206.95
+2	anchor	1068		8	13.659	5.839	786.97
+2	anchor	1070		8	14.909	6.668	783.99
+2	anchor	1080		8	19.813	11.826	768.9
+2	anchor	1081	pose	8	19.715	12.366	""
+2	anchor	1084	pose	0	10.086	28.203	""
+2	merge	670	competing	4	41.342	0.998	""
+2	merge	671	cold	4	39.368	0.481	""
+2	merge	674	cold	4	33.103	0.834	""
+2	merge	1068		8	13.659	5.839	786.97
+2	merge	1070		8	14.909	6.668	783.99
+2	merge	1080		8	19.813	11.826	768.9
+2	merge	1081	pose	8	19.715	12.366	""
+2	merge	1084	pose	0	10.086	28.203	""
+2	simple	670	competing	4	41.342	0.998	""
+2	simple	671	cold	4	39.368	0.481	""
+2	simple	674		4	33.103	0.834	1206.95
+2	simple	1068		8	13.659	5.839	786.97
+2	simple	1070		8	14.909	6.668	783.99
+2	simple	1080		8	19.813	11.826	768.9
+2	simple	1081	pose	8	19.715	12.366	""
+2	simple	1084	pose	0	10.086	28.203	""
+2	joint	670	competing	4	3.935	0.998	""
+2	joint	671	cold	4	5.909	0.481	""
+2	joint	674		4	33.103	0.834	1206.95
+2	joint	1068		8	13.659	5.839	786.97
+2	joint	1070		8	14.909	6.668	783.99
+2	joint	1080		8	19.813	11.826	768.9
+2	joint	1081	pose	8	19.715	12.366	""
+2	joint	1084	pose	0	10.086	28.203	""

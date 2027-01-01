@@ -1,0 +1,4 @@
+trip	station	entry_s	min_m	max_m	barrier	ticket	payment
+1	S	121.203	64.912	65.433	unknown	unknown	unknown
+1	M	194.406	118.559	135.318	unknown	unknown	unknown
+2	S	87.781	64.912	65.433	unknown	unknown	unknown

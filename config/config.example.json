@@ -25,6 +25,8 @@
   "highway_straight_hud_enabled": true,
   "highway_straight_voice_enabled": true,
   "always_on_top": true,
+  "toll_enabled": false,
+  "toll_voice_enabled": false,
   "speed_assist_enabled": false,
   "road_limit_notice_enabled": true,
   "road_limit_voice_enabled": true,

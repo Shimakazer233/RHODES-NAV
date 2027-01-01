@@ -1,39 +1,45 @@
 # RHODES NAV · 欧卡 2 信号灯、绿波与高速导航助手
 
-> **当前公开版** `v1.5.0-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta)<br>
+> **当前公开版** `v1.5.1-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta)<br>
 > **适用平台**：Windows 10 / 11（64 位） · 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 `1.62.x`  
 > 驾驶辅助默认离线，只读游戏信息，不接管车辆，不修改游戏本体与存档。主动检查、下载更新或自行启用启动检查时才连接 Gitee，录音、遥测、配置及日志留在本机。
 
 ---
 
-## v1.5.0-beta · 便携版检查更新
+## v1.5.1-beta · 高速收费站提前提醒
 
-1. **本次请手动下载安装 v1.5.0-beta，后续版本可通过内置更新器升级。** 退出旧版，将 win64 ZIP 完整解压到独立可写文件夹。保留旧目录作备份。
+在设置页打开「高速收费站提醒」，需要语音时同时开启「收费站语音播报」。两个选项默认关闭。设置页和驾驶 HUD 会提示收费站数据正在校验或构建，期间收费提醒暂不可用。数据就绪后，使用有效导航并进入驾驶模式，距可信广场入口 800 米内持续确认 1.2 秒后显示图标和米数。语音按速度与减速趋势独立判断，高速匀速 90 km/h 时约在 600 米处提示「前方收费站，请注意减速。」
+
+提醒对象为收费广场，停车、取票和缴费请以游戏现场为准。外部分岔有歧义时等待选路，确认过晚可能跳过。标准模式遵循全局风险保护，智能兼容在局部可信时工作并自动降级恢复，纯 SDK 模式停用。缺图可能导致误报或漏报，旧自定义包缺少专用语音时仅显示。[验收记录与已知限制](docs/testing/V1.5.1_TOLL_ACCEPTANCE.md)
+
+## 便携版检查更新
+
+1. **使用 v1.5.0-beta 的玩家可直接从设置窗口检查更新。** 首次安装或使用更早版本时，请将 win64 ZIP 完整解压到独立可写文件夹，保留旧目录作备份。
 2. 想沿用原设置，在第一次打开新程序前复制旧版 `config/default_config.json`，再复制 `data/voice_packs/` 中自己创建的语音包子目录。保留新版 `builtin_default`。使用外部语音目录时保留原路径。
 3. 打开 `RHODES_NAV.exe`，在设置窗口顶部点 **检查更新**。可选启动时每天自动检查一次，跳过此版本只关闭对应提醒。可在下载中取消。附件同步中请稍后重试。
 4. 发现已通过签名验证的新版后，暂停或退出游戏，等语音和建图完成，点 **立即更新**。安装后会在原位置重启，个人资料和日志随迁。遇到冲突请查看完整备份。
 5. 安装失败时助手会尝试恢复旧版。如果意外中断导致快捷方式失效，先关闭助手，打开安装目录旁本次生成的 `RHODES-更新恢复-编号` 文件夹，双击其中的 `RHODES_Updater.exe`。确认正常启动且资料齐全后再清理该目录及其中的 `backup`。
 
-客户端用内置 Ed25519 公钥验证发行清单，再核对 ZIP 文件名、大小和 SHA-256。附件未同步齐全时稍后重试，签名或摘要不符时停止安装。[本次实测](docs/testing/V1.5.0_UPDATER_TEST_REPORT.md)
+客户端用内置 Ed25519 公钥验证发行清单，再核对 ZIP 文件名、大小和 SHA-256。附件未同步齐全时稍后重试，签名或摘要不符时停止安装。[更新器验收](docs/testing/V1.5.0_UPDATER_TEST_REPORT.md)
 
 ## 地图自动检测、分区降级与恢复
 
 **智能兼容模式仍属于 Beta 功能。** 进入受保护地图区域时，助手可以切换到 SDK 实时数据。回到可信区域后，满足恢复条件即可继续使用可用的地图辅助。默认使用标准模式。
 
-升级前备份旧版配置与数据，完整解压到新目录。待游戏加载存档和模组后重建地图索引。返程请重新设置导航，旧路线方向不匹配时可能只在进入降限路段后播报当前限速。[更新日志](docs/releases/CHANGELOG.md) · [实测记录及后续观察清单](docs/testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
+建议升级前备份配置与个人数据。地图组合变化时，待游戏加载存档和模组后检查地图索引。返程请重新设置导航，旧路线方向不匹配时可能只在进入降限路段后播报当前限速。[更新日志](docs/releases/CHANGELOG.md) · [实测记录及后续观察清单](docs/testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
-## 下载 v1.5.0-beta
+## 下载 v1.5.1-beta
 
 | Windows x64 便携版 | 下载 | 校验文件 |
 |---|---|---|
-| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) | [RHODES_NAV_v1.5.0-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip.sha256) |
-| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) | [RHODES_NAV_v1.5.0-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip.sha256) |
+| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) | [RHODES_NAV_v1.5.1-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip.sha256) |
+| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) | [RHODES_NAV_v1.5.1-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip.sha256) |
 
-选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.0-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
+选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.1-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
 
 ## 选择地图模式
 
-默认使用标准模式。可在向导或「语音与地图」切换。三种模式均需 SDK，有效遥测下保留红绿灯、停车语音、实时绿波、周期学习、当前限速、入段提醒、超速视觉提示、HUD 与诊断。高速出口及前方降限还需要有效导航和相应可信数据。
+默认使用标准模式。可在向导或「语音与地图」切换。三种模式均需 SDK，有效遥测下保留红绿灯、停车语音、实时绿波、周期学习、当前限速、入段提醒、超速视觉提示、HUD 与诊断。收费站提醒、高速出口及前方降限还需要有效导航和相应可信数据。
 
 | 模式 | 地图使用与恢复 |
 |---|---|
@@ -49,7 +55,7 @@
    - **前方降限预告与动态距离**：基于 Schema v2.3 本地地图索引收录的 **32,571 个**带方向/高度限速标志及国家卡车/英制限速定义，严格沿当前导航路线过滤对向、平行匝道与跨层立交干扰，按 `clamp(车速 m/s × 12, 100, 300)` 米动态提前预告前方降限，并在屏幕右上角通过双圆形限速牌（当前限速 → 前方限速）与实时递减距离提示；入段后自动切换为单块入段限速牌，限速升高保持短显静默。
    - **无声超速视觉提醒**：严格仅以当前已生效的道路限速判定超速（绝不按前方预告限速提前判定），超速容忍值默认 `+5 km/h`（可调 `0～20`），触发后以无声醒目红圈限速牌提示（默认显示 `8 s`，可调 `3～15 s`），持续超速一次事件仅提醒一次、计时结束后隐藏并锁定静默，直至车速稳定回落至限速以内 2 秒后才重新武装，并针对 ETS2 路段拼接处短暂掉 0 限速做静默过滤。
    - **独立分级开关与静音保留视觉**：主界面「限速辅助」卡片提供总开关（默认关闭），下设独立的「道路限速提示」「└ 限速语音播报」（默认开启，关闭道路提示时自动置灰并保留原勾选）与「超速视觉提醒」；关闭「限速语音播报」后完整保留双限速牌、动态距离、入段限速牌与超速视觉提示，仅禁用限速语音且不影响其它模块，运行中关闭立即取消队列中待播限速语音，重新开启不追播历史事件。
-   - **多模块音频优先级与队列隔离**：统一音频调度层级 `STOP(10) > NAV_EXIT(7) > SPEED_LIMIT(6) > GREENWAVE(5)`，支持按模块标签独立取消队列，绝不误伤停车起步或高速导航播报。
+   - **多模块音频优先级与队列隔离**：统一音频调度层级 `STOP(10) > NAV_EXIT(7) > SPEED_LIMIT(6) > GREENWAVE(5) > TOLL(4)`，支持按模块标签独立取消队列，绝不误伤停车起步或高速导航播报。
 2. **全新绿波通行 V2（`v1.2.0-beta` 全面重构）**
    - **连续速度区间 + 方向指示**：结合前方单路口（A）或连续双路口（A + B）绿灯窗口与当前道路限速，以可通行整数速度区间搭配方向箭头（`↑` 稍加速、`→` 保持车速、`↓` 平缓减速）呈现，减少精确控速负担；双路口交集失效时同帧平滑降级为单路口 A，不闪烁清空。
    - **运动学校验与防龟速保护**：完整计入反应时间（`1.5 s`）、温和加减速能力（`+0.5 / -1.2 m/s²`）、距离误差与启绿/末段安全裕量；默认 70% 限速下限与温和降速幅度上限（`20%` 与 `10 km/h` 取较小值）避免长距离龟速爬行，最大温和提速 `≤ +10 km/h` 且绝不超限速；遇到限速骤降冲突、急刹、重规划或停车时立即安全撤销。
@@ -70,8 +76,8 @@
    - 支持最长 6,000 节点长途路线连续滑动追踪与跨层立交/回头弯/偏航重定位。
    - 纯 Python 只读解析玩家本机正版欧卡 2 地图档案，生成本地 SQLite 轻量索引（Schema v2.3），支持**导航弯道/转弯后路口精准归属、真实道路弧长累计、远距离灰色路口预告、改道即时清理、高速分岔拓扑与 32,571 个限速标志投影**，并按内容自动识别官方地图 DLC 与当前档案启用的地图 Mod；同时支持直接读取本机地图与国家信号灯配时定义（经实时倒计时一致性核验后首次经过新路口即可启用绿波）。
    - 方向或信号灯无法唯一确认时，极简驾驶窗支持**多方向分灯中性展示**并自动暂停绿波建议与提前播报。
-6. **本机离线自定义语音包（51 条默认中文语音）**
-   - 内置 **51 条**标准中文语音（含 12 档限速预告整句、3 条限速拼接短语、3 条绿波 V2 动作引导语音与 15 条高速出口/分流/直行/连续出口语音），支持单条 WAV / MP3、文件夹、ZIP 安全导入，响度统一与 20 ms 首尾防截断留白，支持单条即时替换；缺失左向语音时绝不以右向语音替代，绝不删除用户原录音文件。
+6. **本机离线自定义语音包（52 条默认中文语音）**
+   - 内置 **52 条**标准中文语音（含收费站提醒、12 档限速预告整句、3 条限速拼接短语、3 条绿波 V2 动作引导语音与 15 条高速出口/分流/直行/连续出口语音），支持单条 WAV / MP3、文件夹、ZIP 安全导入，响度统一与 20 ms 首尾防截断留白，支持单条即时替换；缺失左向语音时绝不以右向语音替代，绝不删除用户原录音文件。
 
 ---
 
@@ -79,7 +85,7 @@
 
 ### 方式一：绿色便携版（推荐普通玩家，免安装 Python）
 
-1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.0-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
+1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.1-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
 2. 双击 **`RHODES_NAV.exe`**，首次启动会自动打开中文三步初始化向导：
    - **第 1 步**：自动识别欧卡 2 安装目录（支持手动选择）；
    - **第 2 步**：在游戏关闭状态下点击 **「一键安装插件」**（自动备份原有清单，绝不触碰 `soham_carplay.dll` 等其他第三方插件）；
@@ -123,7 +129,7 @@
 
 ## 本地构建绿色便携版
 
-准备好 `pyinstaller`、`miniaudio`、`cryptography`、`vendor/ets2la_sdk_1.62/` 与 51 条默认语音后，在本机执行以下命令。
+准备好 `pyinstaller`、`miniaudio`、`cryptography`、`vendor/ets2la_sdk_1.62/` 与 52 条默认语音后，在本机执行以下命令。
 
 ```powershell
 python scripts\build_portable_release.py
@@ -156,11 +162,11 @@ python scripts\build_portable_release.py
 ├── docs/THIRD_PARTY_LICENSES.md     # 第三方组件、许可与外部资源获取说明
 ├── samples/synthetic_ab_demo.jsonl  # 合成双路口离线回放测试样本
 ├── scripts/                         # PyInstaller 打包脚本与双平台发布同步脚本
-├── src/ets2_greenlight/             # 核心源码（共享内存/地图索引/绿波/高速导航/限速辅助/矢量HUD/语音）
+├── src/ets2_greenlight/             # 核心源码（共享内存/地图索引/绿波/高速导航/收费站提醒/限速辅助/矢量HUD/语音）
 ├── tests/                           # 自动化回归 193 项，独立专项 50 项
 ├── tools/                           # 语音生成、合成样本与插件管理工具
 ├── vendor/ets2la_sdk_1.62/          # 外部插件清单（DLL 见获取说明）
-├── voice_pack_template/             # 空白自定义语音包模板与 51 条中文台词清单
+├── voice_pack_template/             # 空白自定义语音包模板与 52 条中文台词清单
 ├── docs/releases/CHANGELOG.md                     # 版本更新日志
 └── docs/MASTER_HANDOFF.md           # 当前主交接书
 ```
@@ -171,5 +177,5 @@ python scripts\build_portable_release.py
 
 - **开源许可证**：RHODES NAV 的自有源代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识为 `GPL-3.0-only`）。分发本程序或修改版时，请保留版权和许可声明，随附许可证全文，并按 GPL 第 3 版提供完整的对应源代码。
 - **第三方内容**：第三方依赖、游戏插件和语音素材各自遵循原许可，详见 [第三方许可说明](docs/THIRD_PARTY_LICENSES.md)。
-- **内置默认语音来源（AI 合成内容标识）**：绿色便携版内置的 **51 条**默认中文提示语音及兜底语音均由开源项目 **[HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic)** 的官方预设音色（`kimi`）AI 合成生成，依据其[官方音色使用许可](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md)免费随本工具提供（绿色版已完全移除 Windows 系统自带 TTS 音频）；请勿将内置语音拆出单独售卖或用于收费代配服务。
+- **内置默认语音来源（AI 合成内容标识）**：绿色便携版内置的 **52 条**默认中文提示语音及兜底语音均由开源项目 **[HachiMic（哈基麦）](https://github.com/Hajimi0721owo/HachiMic)** 的官方预设音色（`kimi`）AI 合成生成，依据其[官方音色使用许可](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md)免费随本工具提供（绿色版已完全移除 Windows 系统自带 TTS 音频）；请勿将内置语音拆出单独售卖或用于收费代配服务。
 - 全部第三方开源组件、插件与参考协议详见 [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)。

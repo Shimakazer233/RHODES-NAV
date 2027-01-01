@@ -56,6 +56,13 @@ HUD_STRAIGHT = "#4CE0B3"
 HUD_MUTED = "#6D8BA8"
 HUD_GHOST_BRANCH = "#3A5774"
 
+TOLL_INDEX_NOTICES = {
+    "checking": ("收费站数据校验中 · 提醒暂不可用", HUD_AMBER),
+    "building": ("收费站数据构建中 · 提醒暂不可用", HUD_AMBER),
+    "failed": ("收费站数据异常 · 请重新启用", HUD_RED),
+    "stale": ("收费站地图已变化 · 等待重新加载", HUD_AMBER),
+}
+
 # Win32 constants
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
@@ -1068,6 +1075,103 @@ class SpeedLimitHudOverlay:
             self.win.destroy()
 
 
+def _booth_photo(size: int) -> tk.PhotoImage:
+    """RHODES-NAV • SPDX-License-Identifier: GPL-3.0-only. Supersampled booth and striped barrier."""
+    bg, roof, body, stripe = map(_hex_to_rgb, (HUD_BG, HUD_CYAN, HUD_FG_MAIN, HUD_AMBER))
+
+    def color(x, y):
+        if 3 <= y < 8 and 3 - (y - 3) * .4 <= x <= 20 + (y - 3) * .4:
+            return roof
+        if 4 <= x < 19 and 9 <= y < 28:
+            if 6 <= x < 17 and 11 <= y < 18:
+                return bg
+            return body
+        if 20 <= x < 31 and 15 <= y < 18:
+            return stripe if int((x + y) / 3) % 2 else body
+        if 21 <= x < 24 and 18 <= y < 28:
+            return stripe
+        if 1 <= x < 31 and 28 <= y < 30:
+            return roof
+        return bg
+
+    image = tk.PhotoImage(width=size, height=size)
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            pixels = [color((x + dx) * 32 / size, (y + dy) * 32 / size)
+                      for dx in (.125, .375, .625, .875) for dy in (.125, .375, .625, .875)]
+            row.append("#%02x%02x%02x" % tuple(sum(channel) // 16 for channel in zip(*pixels)))
+        rows.append("{" + " ".join(row) + "}")
+    image.put(" ".join(rows))
+    return image
+
+
+class TollHudOverlay:
+    def __init__(self, speed, presented):
+        self.speed = speed
+        self.presented = presented
+        self.token = None
+        self.scale = None
+        self.win = tk.Toplevel(speed.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=HUD_BG, highlightbackground=HUD_BORDER_IDLE, highlightthickness=1)
+        self.icon = tk.Label(self.win, bg=HUD_BG, bd=0)
+        self.icon.grid(row=0, column=0, rowspan=2)
+        self.name = tk.Label(self.win, text="收费站", fg=HUD_CYAN, bg=HUD_BG, anchor="w")
+        self.name.grid(row=0, column=1, sticky="sw")
+        self.distance = tk.Label(self.win, fg=HUD_FG_MAIN, bg=HUD_BG, anchor="w")
+        self.distance.grid(row=1, column=1, sticky="nw")
+
+    def hide(self):
+        if self.token is not None:
+            self.win.withdraw()
+            if self.presented:
+                self.presented(self.token, False)
+            self.token = None
+
+    def update(self, advice):
+        speed = self.speed
+        cfg = speed.cfg
+        if not cfg.toll_enabled or not advice.show or advice.distance_m is None:
+            self.hide()
+            return
+        if self.scale != cfg.hud_scale:
+            self.scale = cfg.hud_scale
+            self.photo = _booth_photo(speed._s(37))
+            self.icon.config(image=self.photo, padx=0)
+            self.icon.grid_configure(padx=speed._s(9), pady=speed._s(9))
+            self.name.config(font=("Microsoft YaHei UI", -speed._s(14), "bold"))
+            self.distance.config(font=("Microsoft YaHei UI", -speed._s(17), "bold"), width=6)
+            self.distance.grid_configure(padx=(0, speed._s(7)))
+        self.distance.config(text=f"{max(1, round(advice.distance_m))} 米")
+        self.win.update_idletasks()
+        width, height = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        screen = speed.root.winfo_screenwidth()
+        if speed._window_mapped:
+            right = speed.win.winfo_rootx() - speed._s(10)
+            y = speed.win.winfo_rooty()
+        else:
+            right = screen - 36 if cfg.speed_hud_x < 0 else cfg.speed_hud_x + speed._s(80)
+            y = cfg.speed_hud_y
+        x = min(screen - 4, right) - width
+        if x < 0 or y < 0 or y + height > speed.root.winfo_screenheight():
+            self.hide()
+            return
+        self.win.geometry(f"+{x}+{y}")
+        self.win.attributes("-alpha", cfg.hud_opacity)
+        if self.token != advice.token:
+            self.token = advice.token
+            self.win.update_idletasks()
+            show_win32_no_activate(self.win)
+            apply_win32_overlay_styles(self.win, click_through=cfg.hud_click_through, no_activate=True)
+            self.win.update_idletasks()
+            if not self.win.winfo_viewable() or (self.presented and not self.presented(self.token, True)):
+                self.hide()
+
+
 class DrivingHudOverlay:
     """Borderless, translucent, click-through minimalist HUD for in-game driving."""
 
@@ -1076,6 +1180,7 @@ class DrivingHudOverlay:
         root: tk.Tk,
         cfg: AppConfig,
         *,
+        on_toll_presented: Callable[[int, bool], bool] | None = None,
         on_config_changed: Callable[[], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
         on_edit_mode_changed: Callable[[bool], None] | None = None,
@@ -1095,6 +1200,8 @@ class DrivingHudOverlay:
         self._fade_job: str | None = None
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._last_frame: EngineFrame | None = None
+        self._system_notice = ("", HUD_AMBER)
+        self._toll_ready_until = 0.0
         self._notice_text: str = ""
         self._notice_color: str = HUD_AMBER
         self._last_hw_arrow_sig: tuple[str, int, str] | None = None
@@ -1129,6 +1236,8 @@ class DrivingHudOverlay:
             on_open_settings=on_open_settings,
             on_edit_mode_changed=on_edit_mode_changed,
         )
+
+        self.toll_hud = TollHudOverlay(self.speed_hud, on_toll_presented)
 
     @property
     def is_active(self) -> bool:
@@ -1493,6 +1602,7 @@ class DrivingHudOverlay:
 
     def deactivate(self) -> None:
         """Completely disable and hide driving HUD overlay."""
+        self.toll_hud.hide()
         self.speed_hud.deactivate()
         self._active = False
         self._edit_mode = False
@@ -1599,8 +1709,8 @@ class DrivingHudOverlay:
 
     def set_system_notice(self, text: str, *, accent_color: str = HUD_AMBER) -> None:
         """Display or clear a compact non-blocking system status strip (e.g. map index auto-rebuild)."""
-        self._notice_text = text.strip()
-        self._notice_color = accent_color
+        self._system_notice = (text.strip(), accent_color)
+        self._notice_text, self._notice_color = self._system_notice
         if not self.win.winfo_exists():
             return
         if self._notice_text:
@@ -1610,7 +1720,26 @@ class DrivingHudOverlay:
         if self._active and self._last_frame is not None:
             self._render_frame_content(self._last_frame)
 
+    def _sync_toll_notice(self, frame: EngineFrame, now_mono: float) -> None:
+        state = frame.toll.index_state if self.cfg.toll_enabled and not self.cfg.map_compat_mode else ""
+        if state != "ready":
+            self._toll_ready_until = 0.0
+        elif self._last_frame and self._last_frame.toll.index_state in ("checking", "building"):
+            self._toll_ready_until = now_mono + 3.0
+
+        # The main map's notices own the strip until their own expiry.
+        self._notice_text, self._notice_color = self._system_notice
+        if self._notice_text:
+            return
+        if state in TOLL_INDEX_NOTICES:
+            self._notice_text, self._notice_color = TOLL_INDEX_NOTICES[state]
+        elif state == "waiting" and frame.toll.reason in ("waiting", "environment_pending"):
+            self._notice_text = "收费站提醒等待地图加载"
+        elif now_mono < self._toll_ready_until:
+            self._notice_text, self._notice_color = "收费站数据已就绪", HUD_CYAN
+
     def update_frame(self, frame: EngineFrame, now_mono: float) -> None:
+        self._sync_toll_notice(frame, now_mono)
         self._last_frame = frame
         if not self._active or not self.win.winfo_exists():
             return
@@ -1628,6 +1757,10 @@ class DrivingHudOverlay:
             self._render_frame_content(frame)
         self._set_target_visible(should_show)
         self.speed_hud.update_snapshot(frame.speed_assist)
+        if now_mono - frame.timestamp_mono > 0.3:
+            self.toll_hud.hide()
+        else:
+            self.toll_hud.update(frame.toll)
 
     def render_frame_for_preview(self, frame: EngineFrame) -> None:
         """Render a frame synchronously (used for automated verification & HUD rendering captures)."""
@@ -1905,7 +2038,8 @@ class DrivingHudOverlay:
         self._sync_notice_and_hint_packing()
 
     def destroy(self) -> None:
-        self.speed_hud.destroy()
         self.deactivate()
+        self.toll_hud.win.destroy()
+        self.speed_hud.destroy()
         if self.win.winfo_exists():
             self.win.destroy()

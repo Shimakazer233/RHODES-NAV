@@ -25,6 +25,7 @@ from .driving_hud import (
     HUD_AMBER,
     HUD_CYAN,
     HUD_RED,
+    TOLL_INDEX_NOTICES,
     DrivingHudOverlay,
     poll_hotkey_pressed,
 )
@@ -635,7 +636,7 @@ class VoiceAndMapSettingsDialog:
                 res = self.engine.test_voice(key, pack_id=pid)
             elif key.startswith("greenwave_") and key[10:].isdigit():
                 res = self.engine.test_voice("greenwave_speed", kmh=int(key[10:]), pack_id=pid)
-            elif key in HIGHWAY_CLIP_KEYS:
+            elif key in HIGHWAY_CLIP_KEYS or key == "toll_ahead":
                 res = self.engine.test_voice(key, pack_id=pid)
             elif key in SPEED_LIMIT_AHEAD_CLIP_KEYS:
                 res = self.engine.test_voice(key, pack_id=pid)
@@ -944,6 +945,8 @@ class GreenLightWindow:
         self._hud_start_var = tk.BooleanVar(value=self.cfg.start_in_driving_mode)
 
         # Speed Limit Assist settings vars (master + 2 independent sub-switches + road voice sub-item + 3 params)
+        self._toll_var = tk.BooleanVar(value=self.cfg.toll_enabled)
+        self._toll_voice_var = tk.BooleanVar(value=self.cfg.toll_voice_enabled)
         self._sa_enabled_var = tk.BooleanVar(value=self.cfg.speed_assist_enabled)
         self._sa_road_var = tk.BooleanVar(value=self.cfg.road_limit_notice_enabled)
         self._sa_road_voice_var = tk.BooleanVar(value=self.cfg.road_limit_voice_enabled)
@@ -958,6 +961,7 @@ class GreenLightWindow:
         self.driving_hud = DrivingHudOverlay(
             self.root,
             self.cfg,
+            on_toll_presented=self.engine.toll.presented,
             on_config_changed=self._sync_hud_vars_from_cfg,
             on_open_settings=self._restore_settings_window,
             on_edit_mode_changed=self._on_hud_edit_mode_changed,
@@ -1593,6 +1597,24 @@ class GreenLightWindow:
             font=("Consolas", 8),
         ).pack(side=tk.LEFT, padx=(2, 0))
 
+        toll_box = tk.Frame(self.root, bg=BG_CARD, highlightbackground=BORDER_MUTED,
+                            highlightthickness=1, padx=10, pady=6)
+        toll_box.pack(fill=tk.X, padx=12, pady=(4, 2))
+        tk.Checkbutton(
+            toll_box, text="高速收费站提醒", variable=self._toll_var,
+            command=self._on_toll_change, bg=BG_CARD, fg=FG_ACCENT, selectcolor=BG_MAIN,
+            activebackground=BG_CARD, activeforeground=FG_ACCENT, font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        self._toll_voice_cb = tk.Checkbutton(
+            toll_box, text="收费站语音播报", variable=self._toll_voice_var,
+            command=self._on_toll_change, disabledforeground=COLOR_MUTED, **hud_cb_style,
+        )
+        self._toll_voice_cb.pack(side=tk.LEFT, padx=(8, 2))
+        self._toll_voice_cb.config(state=tk.NORMAL if self.cfg.toll_enabled else tk.DISABLED)
+        self._toll_summary = tk.Label(toll_box, bg=BG_CARD, fg=COLOR_MUTED,
+                                      font=("Microsoft YaHei UI", 8), text="已关闭")
+        self._toll_summary.pack(side=tk.RIGHT)
+
         # Independent Speed Limit Assist control card (1 master toggle + ONLY 2 independent sub-toggles)
         sa_box = tk.Frame(
             self.root,
@@ -1757,6 +1779,18 @@ class GreenLightWindow:
             font=("Microsoft YaHei UI", 8),
         )
         self._footer_lbl.pack(fill=tk.X)
+
+        # Keep the bottom controls reachable at the existing 580 x 620 minimum.
+        groups = (top, cards, self._card_a, self._card_b, hud_box, hw_box, toll_box, sa_box)
+        padding = [int(group.cget("pady")) for group in groups]
+
+        def fit_height(event):
+            if event.widget is self.root:
+                reduction = max(0, min(5, (684 - event.height + 15) // 16))
+                for group, original in zip(groups, padding):
+                    group.config(pady=max(1, original - reduction))
+
+        self.root.bind("<Configure>", fit_height, add="+")
 
         # Collapsible diagnostics panel
         self._diag_frame = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=6)
@@ -2117,6 +2151,15 @@ class GreenLightWindow:
         self._sa_road_sec_spin.config(state=state)
         self._sa_os_sec_spin.config(state=state)
 
+    def _on_toll_change(self) -> None:
+        enabled = self._toll_var.get()
+        self._toll_voice_cb.config(state=tk.NORMAL if enabled else tk.DISABLED)
+        self.engine.update_settings(toll_enabled=enabled, toll_voice_enabled=self._toll_voice_var.get())
+        if not enabled:
+            self.driving_hud.toll_hud.hide()
+        self.cfg.save()
+        self._set_footer("高速收费站提醒已保存" if enabled else "收费站提醒已关闭（已保留语音选择）")
+
     def _on_sa_setting_change(self) -> None:
         self._sync_sa_child_widget_states()
         try:
@@ -2325,6 +2368,36 @@ class GreenLightWindow:
                 fg=FG_SECONDARY,
             )
 
+        # The side database may still be loading while the game is paused.
+        reason = fr.toll.reason if self.cfg.toll_enabled else "disabled"
+        index_state = fr.toll.index_state if self.cfg.toll_enabled and not self.cfg.map_compat_mode else ""
+        status = {
+            "disabled": "已关闭", "waiting": "等待地图加载", "environment_pending": "正在核对地图环境",
+            "compat_mode_pure_sdk": "纯 SDK 模式已停用", "disconnected": "等待车辆连接",
+            "no_navigation": "等待导航", "in_untrusted_sector": "当前区域不可信，已暂停",
+            "untrusted_neighbor": "邻近道路数据不可信，已暂停",
+            "crossed_untrusted_sector": "前方经过隔离区，已暂停",
+            "road_trust": "前方道路不可信，已暂停",
+            "unknown_arm": "分岔信息不足，等待选路",
+            "sector_recovery": "正在确认可信区域", "boundary": "前方地图不完整，已暂停",
+            "corridor_recovery": "正在确认道路可信度", "branch_wait": "等待分岔选路",
+            "branch_conflict": "分岔路线不一致", "paused": "游戏暂停",
+            "cross_file_override_risk_conservative_degrade": "跨文件覆盖风险，标准模式已停用",
+        }.get(reason, "数据已就绪 · 待命" if index_state == "ready" else "待命")
+        color = COLOR_MUTED if reason == "disabled" else FG_SECONDARY
+        if self.cfg.toll_enabled and not self.engine.map_index.is_loaded and reason not in (
+            "compat_mode_pure_sdk", "disconnected", "environment_pending"
+        ):
+            status = "等待主地图索引"
+        elif index_state in TOLL_INDEX_NOTICES:
+            status, color = TOLL_INDEX_NOTICES[index_state]
+        elif index_state == "ready" and reason in ("paused", "no_navigation", "disconnected"):
+            status = f"数据已就绪 · {status}"
+        elif fr.toll.show and fr.toll.distance_m is not None and self.cfg.toll_enabled:
+            status = f"前方 {max(1, round(fr.toll.distance_m))} 米"
+        if self.cfg.toll_enabled and fr.toll.audio == "missing_clip":
+            status = "当前语音包缺少收费站语音"
+        self._toll_summary.config(text=status, fg=color)
         # Speed Limit Assist compact status summary
         sa = fr.speed_assist
         if not self.cfg.speed_assist_enabled:

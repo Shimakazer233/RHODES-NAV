@@ -4,6 +4,17 @@
 
 ---
 
+## [1.5.1-beta] - 2027-01-01
+
+[GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [Gitee 发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [对比 v1.5.0-beta](https://github.com/Shimakazer233/RHODES-NAV/compare/v1.5.0-beta...v1.5.1-beta) · [玩家升级说明](v1.5.1-beta.md)
+
+- 连续收费站按站独立提醒，已通过实驾。高速主路可绕行时，可能在驶出分岔后才播报。
+
+- 新增默认关闭的高速收费站图标、入口距离与独立哈基麦语音。仅在普通路径均经过可信收费区时接入，内部明确标记的护送专用通道可排除。
+- 根据法国实驾反馈，设置页和驾驶 HUD 增加收费数据校验、构建及就绪提示。修复连续高速路段接缝导致图标消失和语音中断的问题。图标最远显示 800 米，高速语音按 24 秒窗口计算，随速度和减速趋势调整。
+- 修复弯道和单出口接缝处相邻路段误判为竞争道路导致图标提前消失的问题，收费站图标撤销事件增加原因记录。
+- 智能兼容保留跨文件风险标记，按沿途证据与原区域恢复条件决定是否提醒。分岔有歧义时静默，限速牌优先显示。内置语音增至 52 条。[验收和已知限制](../testing/V1.5.1_TOLL_ACCEPTANCE.md)
+
 ## [1.5.0-beta] - 2027-01-01
 
 [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [Gitee 发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [对比 v1.4.0-beta](https://github.com/Shimakazer233/RHODES-NAV/compare/v1.4.0-beta...v1.5.0-beta)

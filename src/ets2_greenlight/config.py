@@ -52,6 +52,8 @@ class AppConfig:
     always_on_top: bool = True
 
     # Speed limit assist (independent module; master default False for safe upgrade)
+    toll_enabled: bool = False
+    toll_voice_enabled: bool = False
     speed_assist_enabled: bool = False
     road_limit_notice_enabled: bool = True
     road_limit_voice_enabled: bool = True

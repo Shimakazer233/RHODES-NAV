@@ -134,6 +134,7 @@ class DynamicDegradationArbiter:
         self._preview_hyst = _ChannelHysteresis()
         self._highway_hyst = _ChannelHysteresis()
         self._speed_hyst = _ChannelHysteresis()
+        self._toll_hyst = _ChannelHysteresis()
 
         self._last_mono: float | None = None
         self._last_route_hash: str = ""
@@ -196,6 +197,7 @@ class DynamicDegradationArbiter:
         self._preview_hyst.reset()
         self._highway_hyst.reset()
         self._speed_hyst.reset()
+        self._toll_hyst.reset()
         self._last_mono = None
         self._last_route_hash = ""
         self._last_route_online = False
@@ -245,6 +247,7 @@ class DynamicDegradationArbiter:
             self._preview_hyst.reset()
             self._highway_hyst.reset()
             self._speed_hyst.reset()
+            self._toll_hyst.reset()
             if self.map_index is not None and (telemetry.teleport_or_reload or route_cancelled):
                 self.map_index.reset_tracking()
 
@@ -384,6 +387,7 @@ class DynamicDegradationArbiter:
             self._preview_hyst.reset()
             self._highway_hyst.reset()
             self._speed_hyst.reset()
+            self._toll_hyst.reset()
         if blocked:
             self._global_block_reason = "in_untrusted_sector" if self._in_untrusted_sector else "sector_recovery"
             self._preview_mode = "degraded_sdk"
@@ -478,6 +482,22 @@ class DynamicDegradationArbiter:
             # Static timing is disabled per-intersection when TIMING_UNTRUSTED is set on the target projection
             self._static_timing_allowed = all(p.timing_trusted for p in diag.projections) if diag.projections else True
         return (deg, edge, rec, self._preview_reason)
+
+    def toll_corridor_blocked(self, reason: str) -> bool:
+        """Independent corridor hold, using the same driving clock as the other channels."""
+        blocked, _, _ = self._toll_hyst.step(
+            dt_drive=self._dt_drive if reason in ("", "no_plaza", "outside", "branch_wait") else 0,
+            speed_mps=self._speed_mps,
+            is_stopped=self._is_stopped,
+            untrusted=reason in ("road_trust", "unknown_road", "boundary", "topology",
+                                 "untrusted_neighbor", "untrusted_sector", "untrusted_road",
+                                 "crossed_untrusted_sector", "untrusted_road_segment", "missing_route_node"),
+            reason=reason,
+            min_sec=self.RECOVERY_MIN_SEC,
+            min_dist_m=self.RECOVERY_MIN_DIST_M,
+            stopped_min_sec=self.RECOVERY_STOPPED_MIN_SEC,
+        )
+        return blocked
 
     def evaluate_highway_exit_blocked(self, reason: str) -> tuple[bool, bool, bool]:
         """Record a hard-blocked highway exit frame and return `(degraded, degraded_edge, recovered_edge)`."""

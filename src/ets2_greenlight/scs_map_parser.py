@@ -15,7 +15,7 @@ from enum import IntEnum, IntFlag
 import math
 import re
 import struct
-from typing import Any
+from typing import Any, Callable
 
 
 _TOKEN_CHARSET = (
@@ -325,6 +325,7 @@ def _parse_item(
     *,
     allow_compound: bool,
     signs_out: list[ParsedSign] | None = None,
+    on_trigger: Callable | None = None,
 ) -> None:
     itype = r.u32()
     # Common header: uid(8) + pos(12) + posR(12) + rot(12) + pad(4) + flags(4) + viewDistance(1) = 53 bytes
@@ -435,20 +436,27 @@ def _parse_item(
     elif itype == 34:  # Trigger
         r.skip_u64_array()
         node_uids = r.read_u64_array()
-        act_n = r.u32()
-        for _ in range(act_n):
-            r.pos += 8  # action token
-            has_ov = r.i32()
-            if has_ov > 0:
-                r.pos += has_ov * 4
-            if has_ov >= 0:
-                p_n = r.u32()
-                for _ in range(p_n):
+        actions = []
+        for ordinal in range(r.u32()):
+            token = r.u64()
+            count = r.i32()
+            params = None
+            if count >= 0 and on_trigger is None:
+                r.pos += count * 4
+                for _ in range(r.u32()):
                     r.u64_str()
                 r.skip_u64_array()
-                r.pos += 8  # range(f32) + type(u32)
-        if len(node_uids) == 1:
-            r.pos += 4
+                r.pos += 8
+            elif count >= 0:
+                numbers = [r.f32() for _ in range(count)]
+                strings = [r.u64_str() for _ in range(r.u32())]
+                links = r.read_u64_array()
+                params = dict(numbers=numbers, strings=strings, links=links, range=r.f32(), type=r.u32())
+            if on_trigger is not None:
+                actions.append((ordinal, decode_token64(token), params))
+        radius = r.f32() if len(node_uids) == 1 else None
+        if on_trigger is not None:
+            on_trigger(uid, flags, node_uids, radius, actions)
     elif itype == 35:  # FuelPump
         r.pos += 16
         r.skip_u64_array()
@@ -511,7 +519,7 @@ def _parse_item(
         r.pos += 8  # nodeUid
         child_items_n = r.u32()
         for _ in range(child_items_n):
-            _parse_item(r, roads_out, prefabs_out, nodes_out, allow_compound=False, signs_out=signs_out)
+            _parse_item(r, roads_out, prefabs_out, nodes_out, allow_compound=False, signs_out=signs_out, on_trigger=on_trigger)
         child_nodes_n = r.u32()
         for _ in range(child_nodes_n):
             nodes_out.append(_read_sector_node(r))
@@ -576,7 +584,7 @@ def _parse_item(
         raise ValueError(f"Unsupported .base item type {itype} at offset {r.pos - 57}")
 
 
-def parse_sector_base(raw: bytes) -> ParsedSector:
+def parse_sector_base(raw: bytes, *, on_trigger: Callable | None = None) -> ParsedSector:
     """Parse an ETS2 v907 `.base` sector binary."""
     if len(raw) < 20:
         raise ValueError("Sector .base buffer too short")
@@ -593,7 +601,7 @@ def parse_sector_base(raw: bytes) -> ParsedSector:
 
     item_count = r.u32()
     for _ in range(item_count):
-        _parse_item(r, roads, prefabs, nodes, allow_compound=True, signs_out=signs)
+        _parse_item(r, roads, prefabs, nodes, allow_compound=True, signs_out=signs, on_trigger=on_trigger)
 
     node_count = r.u32()
     for _ in range(node_count):

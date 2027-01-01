@@ -20,6 +20,7 @@ RHODES NAV · 欧卡 2 信号灯助手 —— 自定义语音包模板
     greenwave_50.wav         -> 绿波建议时速五十公里
 
   [高速出口与高速分流提前提示（左右独立镜像，支持连续第二个出口与主路直行确认）]
+    toll_ahead.wav                       -> 前方收费站，请注意减速。
     highway_exit_right.wav               -> 前方即将驶离高速，请提前向右侧车道靠拢
     highway_exit_left.wav                -> 前方即将驶离高速，请提前向左侧车道靠拢
     highway_exit_second_right.wav        -> 前方第二个出口驶离高速，请提前向右侧车道靠拢

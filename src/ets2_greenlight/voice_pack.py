@@ -51,6 +51,7 @@ BUILTIN_PACK_ID = "builtin_default"
 
 # Standard clip keys and Chinese reference scripts
 CLIP_SCRIPTS_ZH: dict[str, str] = {
+    "toll_ahead": "前方收费站，请注意减速。",
     "ready": "即将绿灯",
     "greenwave_hold": "保持车速，可不停车过灯。",
     "greenwave_accelerate": "稍加速，可不停车过灯。",
@@ -158,7 +159,7 @@ STITCH_PART_KEYS = (
 )
 
 _CLIP_KEY_RE = re.compile(
-    r"^(ready|greenwave_hold|greenwave_accelerate|greenwave_decelerate|greenwave_\d{1,3}"
+    r"^(ready|toll_ahead|greenwave_hold|greenwave_accelerate|greenwave_decelerate|greenwave_\d{1,3}"
     r"|highway_(?:exit|split)_(?:second_)?(?:right|left)"
     r"|highway_straight(?:_then_(?:exit|split)_(?:right|left))?"
     r"|highway_keep_(?:left|right)"
@@ -683,11 +684,11 @@ class VoicePackManager:
         if existing is not None:
             # Preserve existing preset voice pack tone homogeneity; do NOT inject mismatched SAPI clips
             # for optional V2 action phrases or new speed-limit phrases.
-            optional_new = set(GREENWAVE_V2_OPTIONAL_ACTION_KEYS) | set(SPEED_LIMIT_CLIP_KEYS)
+            optional_new = {"toll_ahead"} | set(GREENWAVE_V2_OPTIONAL_ACTION_KEYS) | set(SPEED_LIMIT_CLIP_KEYS)
             required_keys = [k for k in CLIP_SCRIPTS_ZH if k not in optional_new]
             needed = [k for k in required_keys if k not in existing.clips]
         else:
-            needed = list(CLIP_SCRIPTS_ZH.keys())
+            needed = [k for k in CLIP_SCRIPTS_ZH if k != "toll_ahead"]
         if existing is not None and not needed:
             return existing
 
@@ -1102,6 +1103,7 @@ class VoicePackManager:
             "    greenwave_50.wav         -> 绿波建议时速五十公里",
             "",
             "  [高速出口与高速分流提前提示（左右独立镜像，支持连续第二个出口与主路直行确认）]",
+            "    toll_ahead.wav                       -> 前方收费站，请注意减速。",
             "    highway_exit_right.wav               -> 前方即将驶离高速，请提前向右侧车道靠拢",
             "    highway_exit_left.wav                -> 前方即将驶离高速，请提前向左侧车道靠拢",
             "    highway_exit_second_right.wav        -> 前方第二个出口驶离高速，请提前向右侧车道靠拢",
@@ -1290,6 +1292,9 @@ class VoicePackManager:
         """
         pid = pack_id or self.active_pack_id
         mode = speech_mode or self.speech_mode
+
+        if event == "toll_ahead":
+            return self._load_clip_from_pack(pid, event)
 
         if event == "ready":
             clip = self._load_clip_from_pack(pid, "ready")

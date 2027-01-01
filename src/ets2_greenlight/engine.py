@@ -40,7 +40,8 @@ from .highway_exit_logger import HighwayExitDiagLogger
 from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment, sdk_session_key
 from .map_index import MapIndex
 from .matcher import LaneTrafficLightMatcher
-from .models import ChannelStatus, EngineFrame, TimingEstimate
+from .models import ChannelStatus, EngineFrame, TimingEstimate, TollAdvice
+from .toll import TollController
 from .preview import IntersectionPreviewEngine
 from .readers.camera_reader import CameraReader
 from .readers.route_reader import RouteReader
@@ -139,6 +140,7 @@ class CoreEngine:
             max_files=self.cfg.max_session_files,
             max_total_mb=self.cfg.max_session_mb,
         )
+        self.toll = TollController(self._lock, self._detect, self.announcer, self.voice_manager, self.recorder)
         hw_diag_enabled = (self.cfg.highway_exit_diag_log_enabled and rec_enabled)
         self.highway_exit_logger = HighwayExitDiagLogger(
             self.cfg.resolve_path(self.cfg.highway_exit_diag_log_dir),
@@ -209,6 +211,8 @@ class CoreEngine:
         highway_exit_fixed_distance_m: float | None = None,
         lead_time_sec: float | None = None,
         audio_path: str | None = None,
+        toll_enabled: bool | None = None,
+        toll_voice_enabled: bool | None = None,
         active_voice_pack: str | None = None,
         voice_missing_fallback: str | None = None,
         greenwave_speech_mode: str | None = None,
@@ -222,6 +226,16 @@ class CoreEngine:
         speed_assist_debug_log_enabled: bool | None = None,
     ) -> None:
         with self._lock:
+            if toll_enabled is not None:
+                self.cfg.toll_enabled = bool(toll_enabled)
+                if not toll_enabled:
+                    self.toll.disable()
+            if toll_voice_enabled is not None:
+                self.cfg.toll_voice_enabled = bool(toll_voice_enabled)
+                if not toll_voice_enabled:
+                    self.toll.mute()
+            if active_voice_pack is not None or voice_enabled is False:
+                self.toll.cancel(True)
             if voice_enabled is not None:
                 self.cfg.voice_enabled = bool(voice_enabled)
                 if not self.cfg.voice_enabled:
@@ -232,11 +246,11 @@ class CoreEngine:
                 self.cfg.greenwave_enabled = bool(greenwave_enabled)
                 if not self.cfg.greenwave_enabled:
                     self.green_wave.reset()
-                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+                    self.announcer.cancel_by_tag("green_wave")
             if greenwave_voice_enabled is not None:
                 self.cfg.greenwave_voice_enabled = bool(greenwave_voice_enabled)
                 if not self.cfg.greenwave_voice_enabled:
-                    self.announcer.cancel_pending(max_priority=PRIORITY_GREENWAVE)
+                    self.announcer.cancel_by_tag("green_wave")
             if greenwave_use_map_timing is not None:
                 self.cfg.greenwave_use_map_timing = bool(greenwave_use_map_timing)
             if greenwave_near_onset_enabled is not None:
@@ -408,6 +422,7 @@ class CoreEngine:
 
     def _install_index(self, index: MapIndex) -> None:
         """Caller owns the engine lock. Revoke old guidance before publishing the new index."""
+        self.toll.reset()
         old = self.map_index
         self.map_index = index
         self.degradation_arbiter.set_cross_file_policy(self.cfg.cross_file_policy)
@@ -592,6 +607,7 @@ class CoreEngine:
     def cancel_map_index_build(self) -> None:
         with self._lock:
             self._map_generation += 1
+            self.toll.reset()
             self.map_builder.cancel()
             if self.map_index.load_error == "rebuilding_swap":
                 self._install_index(MapIndex(load_error="cancelled_by_user"))
@@ -829,8 +845,8 @@ class CoreEngine:
                     )
                 if sa_snap.cancel_conflicting_greenwave:
                     # Cancel conflicting queued/active Green Wave cue (e.g. "accelerate" right before a speed drop)
-                    self.announcer.cancel_pending(
-                        max_priority=PRIORITY_GREENWAVE,
+                    self.announcer.cancel_by_tag(
+                        "green_wave",
                         reason="suppressed_by_speed_limit_drop",
                         abort_active=True,
                     )
@@ -850,8 +866,8 @@ class CoreEngine:
                             "speed_limit_drop_conflict",
                         )
                     )
-                    self.announcer.cancel_pending(
-                        max_priority=PRIORITY_GREENWAVE,
+                    self.announcer.cancel_by_tag(
+                        "green_wave",
                         abort_active=hard_abort_gw,
                     )
 
@@ -1090,6 +1106,7 @@ class CoreEngine:
                         request_mono=ts,
                         clip=gw_clip,
                         priority=PRIORITY_GREENWAVE,
+                        tag="green_wave",
                         recheck_fn=lambda: self._can_still_play_greenwave_now(expected_wkey, expected_ev),
                         on_done=_on_gw_audio_done,
                     )
@@ -1100,6 +1117,17 @@ class CoreEngine:
                         "request_mono": round(ts, 4),
                         "window_key": expected_wkey,
                     }
+
+            try:
+                toll = self.toll.step(ts, tel, route, self.cfg, self.map_index, self.detected_env,
+                                      self.degradation_arbiter)
+            except Exception as exc:
+                self.toll.clear(reason="failed")
+                self.toll.store.fail()
+                logger.warning("收费站通道已停用 %s", type(exc).__name__)
+                toll = TollAdvice(reason="failed")
+            # Loading continues independently of driving state, including while paused.
+            toll.index_state = self.toll.store.state
 
             frame = EngineFrame(
                 timestamp_mono=ts,
@@ -1115,6 +1143,7 @@ class CoreEngine:
                 green_wave=gw_advice,
                 highway_exit=hw_advice,
                 speed_assist=sa_snap,
+                toll=toll,
                 audio_event=audio_event,
                 degradation=deg_snap,
             )
@@ -1192,11 +1221,16 @@ class CoreEngine:
         with self._lock:
             self._stop_event.set()
             self._map_generation += 1
+            self.toll.reset()
             self.map_builder.cancel()
             self._watch_wake.set()
         if self._watch_thread:
             self._watch_thread.join(timeout=2.0)
         self.map_builder.wait(2.0)
+        with self._lock:
+            workers = list(self.toll.store.workers)
+        for worker in workers:
+            worker.join(timeout=5.0)
         if self._http_server is not None:
             self._http_server.shutdown()
             self._http_server.server_close()

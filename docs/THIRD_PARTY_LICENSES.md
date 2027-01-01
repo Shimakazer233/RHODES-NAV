@@ -51,7 +51,7 @@
 | **官方许可** | [哈基米录音与配文使用许可（presets/LICENSE.md）](https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md) |
 | **授权范围** | 全球、非独占、免许可费；官方明确允许将合成语音用于视频、游戏等作品并发布/发行，也允许免费分享 |
 | **使用限制与声明** | 本语音为 **AI 合成内容**，不代表获得 HachiMic 官方背书，不得冒充他人；未经原授权方书面同意，不得出售/出租该音色素材或基于其提供付费配音/代配服务。欢迎支持 HachiMic 原项目及原作者。 |
-| **随包范围** | 绿色便携版（`RHODES_NAV_v1.1.0-beta-gwv2-rc2_win64.zip`）内置的全部 **36 条**默认语音（含 21 条红绿灯/绿波语音，其中 Green Wave V2 三条动作短句 `greenwave_accelerate.wav`「稍加速，可不停车过灯。」、`greenwave_decelerate.wav`「稍减速，可不停车过灯。」、`greenwave_hold.wav`「保持车速，可不停车过灯。」与 15 条高速出口/分流/主路直行/连续出口语音，位于 `data/voice_packs/builtin_default/`，合成参数与来源详见 `data/voice_packs/builtin_default/AUDIO_PROVENANCE.json`）及兜底语音（`assets/audio/green_soon_zh.wav`）**均统一使用 HachiMic 官方预设音色（`kimi`）合成版本**；源码仓库仍保持纯文本轻量化，不直接提交 `.wav` 二进制。 |
+| **随包范围** | v1.5.1-beta 便携版内置 52 条 HachiMic 官方预设 kimi 语音，含红绿灯与绿波 21 条、高速出口与分流 15 条、限速 15 条、收费站 1 条。新增 `toll_ahead.wav` 使用本机 HachiMic 0.4.0 合成「前方收费站，请注意减速。」来源、参数与摘要见随包 `data/voice_packs/builtin_default/AUDIO_PROVENANCE.json`。兜底语音沿用同一预设，源码仓库不直接提交 WAV。 |
 
 ### 4.2 Windows 系统自带 TTS 语音核查结论（已从发行包移除）
 

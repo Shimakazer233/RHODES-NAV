@@ -372,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         "--event",
         default="ready",
         choices=(
+            "toll_ahead",
             "ready",
             "hold_speed",
             "greenwave_hold",

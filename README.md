@@ -1,23 +1,35 @@
 # RHODES NAV · 欧卡 2 信号灯、绿波与高速导航助手
 
-> **当前版本** `v1.4.0-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.4.0-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.4.0-beta)<br>
+> **当前公开版** `v1.5.0-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta)<br>
 > **适用平台**：Windows 10 / 11（64 位） · 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 `1.62.x`  
-> **设计原则**：纯本机只读、不改游戏本体与存档、不接管油门/刹车/定速巡航、不使用截图/OCR/大模型、不联网、不上传任何个人录音或行驶数据。
+> 驾驶辅助默认离线，只读游戏信息，不接管车辆，不修改游戏本体与存档。主动检查、下载更新或自行启用启动检查时才连接 Gitee，录音、遥测、配置及日志留在本机。
 
 ---
 
-## v1.4.0-beta · 地图自动检测、分区降级与恢复
+## v1.5.0-beta · 便携版检查更新
+
+1. **本次请手动下载安装 v1.5.0-beta，后续版本可通过内置更新器升级。** 退出旧版，将 win64 ZIP 完整解压到独立可写文件夹。保留旧目录作备份。
+2. 想沿用原设置，在第一次打开新程序前复制旧版 `config/default_config.json`，再复制 `data/voice_packs/` 中自己创建的语音包子目录。保留新版 `builtin_default`。使用外部语音目录时保留原路径。
+3. 打开 `RHODES_NAV.exe`，在设置窗口顶部点 **检查更新**。可选启动时每天自动检查一次，跳过此版本只关闭对应提醒。可在下载中取消。附件同步中请稍后重试。
+4. 发现已通过签名验证的新版后，暂停或退出游戏，等语音和建图完成，点 **立即更新**。安装后会在原位置重启，个人资料和日志随迁。遇到冲突请查看完整备份。
+5. 安装失败时助手会尝试恢复旧版。如果意外中断导致快捷方式失效，先关闭助手，打开安装目录旁本次生成的 `RHODES-更新恢复-编号` 文件夹，双击其中的 `RHODES_Updater.exe`。确认正常启动且资料齐全后再清理该目录及其中的 `backup`。
+
+客户端用内置 Ed25519 公钥验证发行清单，再核对 ZIP 文件名、大小和 SHA-256。附件未同步齐全时稍后重试，签名或摘要不符时停止安装。[本次实测](docs/testing/V1.5.0_UPDATER_TEST_REPORT.md)
+
+## 地图自动检测、分区降级与恢复
 
 **智能兼容模式仍属于 Beta 功能。** 进入受保护地图区域时，助手可以切换到 SDK 实时数据。回到可信区域后，满足恢复条件即可继续使用可用的地图辅助。默认使用标准模式。
 
 升级前备份旧版配置与数据，完整解压到新目录。待游戏加载存档和模组后重建地图索引。返程请重新设置导航，旧路线方向不匹配时可能只在进入降限路段后播报当前限速。[更新日志](docs/releases/CHANGELOG.md) · [实测记录及后续观察清单](docs/testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
+## 下载 v1.5.0-beta
+
 | Windows x64 便携版 | 下载 | 校验文件 |
 |---|---|---|
-| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.4.0-beta) | [RHODES_NAV_v1.4.0-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.4.0-beta/RHODES_NAV_v1.4.0-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.4.0-beta/RHODES_NAV_v1.4.0-beta_win64.zip.sha256) |
-| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.4.0-beta) | [RHODES_NAV_v1.4.0-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.4.0-beta/RHODES_NAV_v1.4.0-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.4.0-beta/RHODES_NAV_v1.4.0-beta_win64.zip.sha256) |
+| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) | [RHODES_NAV_v1.5.0-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip.sha256) |
+| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) | [RHODES_NAV_v1.5.0-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.0-beta/RHODES_NAV_v1.5.0-beta_win64.zip.sha256) |
 
-选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.4.0-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
+选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.0-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
 
 ## 选择地图模式
 
@@ -67,7 +79,7 @@
 
 ### 方式一：绿色便携版（推荐普通玩家，免安装 Python）
 
-1. 在页首下载 `RHODES_NAV_v1.4.0-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
+1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.0-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
 2. 双击 **`RHODES_NAV.exe`**，首次启动会自动打开中文三步初始化向导：
    - **第 1 步**：自动识别欧卡 2 安装目录（支持手动选择）；
    - **第 2 步**：在游戏关闭状态下点击 **「一键安装插件」**（自动备份原有清单，绝不触碰 `soham_carplay.dll` 等其他第三方插件）；
@@ -111,13 +123,13 @@
 
 ## 本地构建绿色便携版
 
-在已安装 `pyinstaller` 与 `miniaudio`、且 `vendor/ets2la_sdk_1.62/` 与 51 条默认语音包就绪的本机环境中执行：
+准备好 `pyinstaller`、`miniaudio`、`cryptography`、`vendor/ets2la_sdk_1.62/` 与 51 条默认语音后，在本机执行以下命令。
 
 ```powershell
 python scripts\build_portable_release.py
 ```
 
-构建脚本会自动审计并排除本地地图索引、个人配置、个人语音、日志、备份与测试数据，输出至 `dist/RHODES_NAV_<版本号>_win64.zip` 与 `dist/RHODES_NAV_<版本号>_win64.zip.sha256`。双平台同步发布流程见 [docs/releases/DUAL_PLATFORM_RELEASE.md](docs/releases/DUAL_PLATFORM_RELEASE.md)。
+构建脚本会自动审计并排除本地地图索引、个人配置、个人语音、日志、备份与测试数据，在 `dist/` 生成便携 ZIP、同名 `.sha256` 和本地审计用 `.files.json`。发布者需对最终 ZIP 的更新清单签名，将 `.zip.manifest.json`、`.zip.sig` 与 ZIP 及校验文件一并分发。[签名与备份](docs/releases/UPDATER_SIGNING.md) · [双平台同步](docs/releases/DUAL_PLATFORM_RELEASE.md)
 
 ---
 

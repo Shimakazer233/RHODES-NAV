@@ -151,6 +151,7 @@ def sanitize_text(text: str, *, extra_redactions: tuple[str, ...] = ()) -> str:
         return text
     try:
         out = str(text)
+        out = re.sub(r"(?i)https://(?:foruda\.)?gitee\.com/[^\s\"'<>]*\?[^\s\"'<>]*", "<GITEE_URL>", out)
         homes, users, hosts = _collect_sensitive_literals()
 
         # Remove the full home segment even for names containing spaces.

@@ -2,7 +2,16 @@
 
 [协作规范](../AGENTS.md) · [主交接书](MASTER_HANDOFF.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [使用说明](../README.md) · [软件许可](../LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)
 
-## 当前版本 v1.4.0-beta
+## 当前版本 v1.5.0-beta
+
+2027-01-01 · 项目负责人已批准发布。首次手动安装，后续可通过内置更新器升级。[发布说明](releases/v1.5.0-beta.md) · [更新日志](releases/CHANGELOG.md)
+
+- [开发任务书](plans/RHODES-NAV_v1.5.0-beta_内置更新器开发任务书.md) · [Codex 交接及候选位置](handoffs/v1.5/V1.5.0_CODEX_HANDOFF.md)
+- [正式签名候选、篡改测试、220 项回归、真实查询、隔离换版与中断恢复](testing/V1.5.0_UPDATER_TEST_REPORT.md)
+- [生产签名、密钥备份与恢复](releases/UPDATER_SIGNING.md) · [双平台发布](releases/DUAL_PLATFORM_RELEASE.md)
+- [Gitee 预研任务书](plans/RHODES-NAV_Gitee自动更新预研与实测任务书.md) · [预研报告](research/GITEE_AUTO_UPDATE_FEASIBILITY.md)
+
+## 历史版本 v1.4.0-beta
 
 2027-01-01 项目负责人已接受剩余实机验收风险，批准发布。智能兼容模式仍为 Beta。[便携版实驾记录](testing/V1.4.0_REGRESSION_REPORT.md#便携版实驾记录) · [后续观察清单](testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
@@ -11,6 +20,7 @@
 - [T01～T50、原失败 24 项、新增 21 项及待实驾路线](testing/V1.4.0_REGRESSION_REPORT.md)
 - [Beyond 双向实驾记录](testing/V1.4.0_REGRESSION_REPORT.md#beyond-实驾记录) · [Beyond 实驾路线与检查点](testing/V1.4.0_REGRESSION_REPORT.md#beyond-实驾路线) · [西巴尔干 #4 进、#5 出路线图](testing/Beyond_v140_route_4_5.png)
 - [Codex 最终交接、便携候选位置和校验值](handoffs/v1.4/V1.4.0_CODEX_HANDOFF.md)
+- [Gitee 自动更新实测、三版本串联与回滚](research/GITEE_AUTO_UPDATE_FEASIBILITY.md) · [本地外置助手](research/gitee_update_lab/run.py) · [离线故障测试](research/gitee_update_lab/faults.py)
 
 ## 已迁移资料
 

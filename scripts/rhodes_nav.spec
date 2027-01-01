@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller onedir spec for RHODES NAV v1.4.0-beta (Windows x64)."""
+"""PyInstaller onedir spec for RHODES NAV (Windows x64)."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 ROOT_DIR = Path(SPECPATH).resolve().parent
 SRC_DIR = ROOT_DIR / "src"
+import sys
+sys.path.insert(0, str(SRC_DIR))
+from ets2_greenlight.update_release import TAG
 
 ma_datas, ma_binaries, ma_hidden = collect_all("miniaudio")
 cffi_datas, cffi_binaries, cffi_hidden = collect_all("cffi")
@@ -91,5 +94,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="RHODES_NAV_v1.4.0-beta_win64",
+    name=f"RHODES_NAV_{TAG}_win64",
 )

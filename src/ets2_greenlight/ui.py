@@ -953,6 +953,8 @@ class GreenLightWindow:
         self._sa_os_sec_var = tk.IntVar(value=int(round(self.cfg.overspeed_display_sec)))
 
         self._build_widgets()
+        from .update_ui import Updates
+        self.updates = Updates(self, self._update_btn)
         self.driving_hud = DrivingHudOverlay(
             self.root,
             self.cfg,
@@ -976,11 +978,18 @@ class GreenLightWindow:
 
         tk.Label(
             top,
-            text="RHODES NAV // 设置与开发模式",
+            text="RHODES NAV",
             bg=BG_MAIN,
             fg=FG_ACCENT,
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT)
+
+        self._update_btn = tk.Button(
+            top, text="检查更新", command=lambda: self.updates.open(),
+            bg="#173A54", fg=FG_ACCENT, activebackground=BORDER_ACCENT,
+            relief=tk.FLAT, padx=7, pady=2, font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._update_btn.pack(side=tk.LEFT, padx=(6, 0))
 
         init_badge_txt, init_badge_bg, init_badge_fg = format_runtime_mode_badge(self.cfg, self.engine.map_index, None)
         self._mode_badge = tk.Label(
@@ -2440,6 +2449,7 @@ class GreenLightWindow:
             self._diag_text.config(state=tk.DISABLED)
 
     def _on_close(self) -> None:
+        self.updates.close()
         for aid in self._pending_after_ids:
             try:
                 self.root.after_cancel(aid)

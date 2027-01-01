@@ -64,6 +64,8 @@ promo_video/
 *.key
 *.pem
 *.p12
+*.pfx
+*.dpapi
 *.tmp
 .DS_Store
 Thumbs.db

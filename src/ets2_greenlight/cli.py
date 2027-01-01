@@ -304,7 +304,8 @@ def _cmd_probe_or_record(cfg: AppConfig, *, record_only: bool, duration_sec: flo
     return 0
 
 
-def _cmd_ui(cfg: AppConfig, *, mutex_name: str | None = None) -> int:
+def _cmd_ui(cfg: AppConfig, *, mutex_name: str | None = None, health: str | None = None,
+            portable_config: bool = True) -> int:
     guard = SingleInstanceGuard(mutex_name or r"Local\ETS2GreenLightAssistantMutex")
     if not guard.acquire():
         msg = "RHODES NAV 信号灯助手已在运行中。\n\n请在 Windows 任务栏点击图标，或按 Ctrl + Alt + S 呼出设置窗口。"
@@ -327,6 +328,10 @@ def _cmd_ui(cfg: AppConfig, *, mutex_name: str | None = None) -> int:
 
         engine = CoreEngine(cfg)
         win = GreenLightWindow(engine, cfg)
+        win.updates.portable_config = portable_config
+        if health:
+            from .update_install import report_ready
+            win.root.after(1200, report_ready, win, health)
         win.run()
         return 0
     finally:
@@ -389,9 +394,35 @@ def main(argv: list[str] | None = None) -> int:
         help="build-map 模式允许隔离受保护/缺失资源并生成 Schema v2.3 部分索引（默认严格模式）",
     )
     parser.add_argument("--mutex-name", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--update-health", help=argparse.SUPPRESS)
+    updates = parser.add_mutually_exclusive_group()
+    updates.add_argument("--check-update", action="store_true", help="主动检查 Gitee，仅查询")
+    updates.add_argument("--verify-release", type=Path, metavar="DIR", help="离线验证当前版本四个发行附件")
     parser.add_argument("--verbose", action="store_true", help="启用调试日志")
 
     args = parser.parse_args(argv)
+    if args.check_update or args.verify_release:
+        from .update_client import Client
+        from .update_release import TAG, UpdateError, verify_files
+        report = {"local": TAG}
+        try:
+            if args.verify_release:
+                archive = verify_files(args.verify_release, TAG)
+                report.update(verified=True, filename=archive.name, size=archive.stat().st_size)
+            else:
+                remote, offer = Client().check()
+                report.update(remote=remote, available=bool(offer), size=offer.size if offer else 0)
+        except UpdateError as exc:
+            report["error"] = str(exc)
+        except OSError:
+            report["error"] = "无法读取完整发行附件"
+        raw = json.dumps(report, ensure_ascii=False)
+        if args.report_file:
+            Path(args.report_file).write_text(raw, encoding="utf-8")
+        if sys.stdout:
+            print(raw)
+        return int("error" in report)
+
     _setup_logging(verbose=args.verbose)
     logger.info(
         "RHODES NAV v%s startup (mode=%s, frozen=%s, py=%s)",
@@ -418,7 +449,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.input:
             parser.error("--mode replay 需要指定 --input <session.jsonl>")
         return _cmd_replay(cfg, args.input, args.json_out)
-    return _cmd_ui(cfg, mutex_name=args.mutex_name)
+    return _cmd_ui(cfg, mutex_name=args.mutex_name, health=args.update_health,
+                   portable_config=Path(args.config).resolve() == DEFAULT_CONFIG_PATH)
 
 
 if __name__ == "__main__":

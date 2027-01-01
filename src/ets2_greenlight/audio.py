@@ -176,6 +176,10 @@ class VoiceAnnouncer:
         self.reload(self._wav_path)
 
     @property
+    def busy(self) -> bool:
+        return self._playback_lock.locked() or not self._queue.empty()
+
+    @property
     def is_ready(self) -> bool:
         return self._wav is not None
 

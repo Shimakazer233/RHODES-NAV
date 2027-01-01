@@ -1,4 +1,4 @@
-"""PyInstaller entrypoint for RHODES NAV v1.4.0-beta portable Windows executable."""
+"""PyInstaller entrypoint for RHODES NAV and its out-of-tree updater."""
 
 from __future__ import annotations
 
@@ -15,6 +15,10 @@ def _run() -> int:
         src_dir = Path(__file__).resolve().parents[1] / "src"
         if str(src_dir) not in sys.path:
             sys.path.insert(0, str(src_dir))
+
+    if getattr(sys, "frozen", False) and Path(sys.executable).name.casefold() == "rhodes_updater.exe":
+        from ets2_greenlight.update_install import helper
+        return helper(sys.argv[1:])
 
     from ets2_greenlight.cli import main
 
@@ -46,6 +50,8 @@ if __name__ == "__main__":
             err_file.write_text(tb_safe, encoding="utf-8")
         except Exception:
             err_file = None
+        if "--update-health" in sys.argv:
+            raise SystemExit(1)
         try:
             import tkinter as tk
             from tkinter import messagebox

@@ -16,6 +16,14 @@
 
 ## 当前状态与交接入口
 
+**2027-01-01 · main 基线 `32ef618` · v1.5.0-beta 签名包已通过本地验收并获准发布。** 使用 `dist/candidate-20270101-v150-signed-6fed6323/` 内的 ZIP、校验文件、清单与 Ed25519 签名。正式客户端已内置生产公钥，独立验签与 EXE 验签通过，四份附件分别篡改均被拒绝。完整回归 220/220，同机恢复副本已核验，跨设备备份待负责人设置口令并离线导出。GitHub → Gitee 同步已用真实签名附件本地模拟。按授权直接使用已验签的四份附件。玩家首次需手动下载安装。[发布说明](releases/v1.5.0-beta.md)
+
+[本轮交接与源码入口](handoffs/v1.5/V1.5.0_CODEX_HANDOFF.md) · [验收和复跑](testing/V1.5.0_UPDATER_TEST_REPORT.md) · [签名接入](releases/UPDATER_SIGNING.md) · [双平台流程](releases/DUAL_PLATFORM_RELEASE.md)
+
+### v1.4.0-beta 与前期预研
+
+**2027-01-01 · main `32ef618` · Gitee 自动更新本地预研。** 独立助手匿名发现并下载 v1.4.0-beta，隔离升级 v1.3.3-beta 后启动和同版复查通过。另一份 v1.3.2-beta 升至 v1.3.3-beta 后下载核验 v1.4.0-beta，停在安装前。启动失败及自检异常均演练自动回滚。该阶段使用单独取得的助手，正式集成和签名验收见上方 v1.5 记录。[实测证据与复跑入口](research/GITEE_AUTO_UPDATE_FEASIBILITY.md)
+
 **2027-01-01 · v1.4.0-beta · 项目负责人接受剩余实机验收风险，批准发布。** 分支 `feat/phase-3c-v1.4.0-beta`，接手基点 `4fee6df`，对照标签 `v1.3.2-beta`。18 项已完成本地修复和对应验证，原失败 24 项复测通过。源码版已取得 Beyond 正向无导航、反向有导航跨区记录。便携版有双向跨区记录，返程留有旧路线节点。智能兼容模式仍为 Beta。[后续观察清单](testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
 [文档索引](INDEX.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [原始技术审查](audits/V1.4.0_TECHNICAL_AUDIT.md) · [逐项修复报告](fixes/V1.4.0_FIX_REPORT.md) · [回归与实驾清单](testing/V1.4.0_REGRESSION_REPORT.md) · [本轮 Codex 交接](handoffs/v1.4/V1.4.0_CODEX_HANDOFF.md) · [历史主交接](handoffs/v1.3/MASTER_HANDOFF_v1.3.3-beta.md)

@@ -1,12 +1,12 @@
 """Dual-platform release & Gitee mirror synchronization tool for RHODES-NAV.
 
 Supports:
-1. `publish`: Full local dual-platform release workflow (tests -> single build ->
-   SHA256 verification -> GitHub & Gitee non-force push + idempotent Release &
+1. `publish`: Local dual-platform release workflow (tests -> prepared artifacts ->
+   SHA256 and signature verification -> non-force push + idempotent Release &
    attachment upload -> cross-platform verification), with single-platform retry
    via `--target github|gitee|both`.
 2. `sync-from-github`: Sync an already-published GitHub Release (branch, tag,
-   release metadata, ZIP + SHA256 assets) to Gitee using Gitee Official OpenAPI v5
+   release metadata and version-specific assets) via Gitee Official OpenAPI v5
    (designed for GitHub Actions and local single-platform Gitee retry).
 3. `verify`: Cross-platform consistency check (commit SHA, tag, release metadata,
    attachment byte size & SHA256, plus unauthenticated Gitee access/download probe).
@@ -28,6 +28,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -41,6 +42,10 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+from ets2_greenlight import update_release
+from sign_release import verify as verify_signature
 DEFAULT_GITHUB_OWNER = "Shimakazer233"
 DEFAULT_GITHUB_REPO = "RHODES-NAV"
 DEFAULT_GITEE_OWNER = "Shimakazer233"
@@ -675,17 +680,19 @@ def download_url_to_file(url: str, dest: Path, *, headers: dict[str, str] | None
     return report["sha256"]
 
 
-def probe_anonymous_url(url: str, *, download_and_hash_if_direct: bool = False, timeout: int = 45) -> dict[str, Any]:
+def probe_anonymous_url(url: str, *, download_and_hash_if_direct: bool = False, timeout: int = 45,
+                        save_to: Path | None = None) -> dict[str, Any]:
     """Follow public redirects without credentials and never log signed CDN URLs."""
+    if save_to is not None:
+        return retry(lambda: _download(url, save_to, None, timeout), f"Anonymous GET {url}", attempts=2)
     with tempfile.TemporaryDirectory(prefix="rhodes_anonymous_") as td:
         dest = Path(td) / "attachment" if download_and_hash_if_direct else None
         return retry(lambda: _download(url, dest, None, timeout), f"Anonymous GET {url}", attempts=2)
 
 
 def package_assets(release: dict[str, Any], tag: str) -> dict[str, dict[str, Any]]:
-    zip_name = f"RHODES_NAV_{tag}_win64.zip"
     assets = {}
-    for name in (zip_name + ".sha256", zip_name):
+    for name in update_release.asset_names(tag):
         matches = [a for a in release.get("assets") or [] if a.get("name") == name]
         if (
             len(matches) != 1
@@ -746,8 +753,12 @@ def verify_cross_platform(
             f"Release title mismatch: github={gh_rel.get('name')!r}, gitee={gt_rel.get('name')!r}"
         )
 
+    signed = len(gh_assets) == 4
+    signature_verified = False
     with tempfile.TemporaryDirectory(prefix="rhodes_verify_") as td:
         tmp = Path(td)
+        public = tmp / "public"
+        public.mkdir()
         for name, gh_a in sorted(gh_assets.items()):
             gt_a = gt_attach.get(name)
             gh_size = int(gh_a.get("size") or 0)
@@ -796,6 +807,7 @@ def verify_cross_platform(
             anon_probe = probe_anonymous_url(
                 entry["gitee_browser_download_url"],
                 download_and_hash_if_direct=True,
+                save_to=public / name if signed else None,
             )
             entry["anonymous_download_probe"] = anon_probe
             public_match = (
@@ -808,6 +820,13 @@ def verify_cross_platform(
                 errors.append(f"Anonymous download failed size or SHA256 verification for {name}")
             entry["sha256_match"] = public_match and entry["sha256_match"] is not False
             asset_checks.append(entry)
+
+        if signed and not errors:
+            try:
+                verify_signature(public, tag)
+                signature_verified = True
+            except (update_release.UpdateError, OSError, ValueError, KeyError) as exc:
+                errors.append(f"Public Gitee release signature verification failed ({type(exc).__name__})")
 
     repo_anon = probe_anonymous_url(f"https://gitee.com/{gitee_owner}/{gitee_repo}")
     rel_anon = probe_anonymous_url(f"https://gitee.com/{gitee_owner}/{gitee_repo}/releases/tag/{tag}")
@@ -838,6 +857,7 @@ def verify_cross_platform(
             "anonymous_release_page_access": rel_anon,
         },
         "assets": asset_checks,
+        "signature_verified": signature_verified if signed else None,
     }
     return report
 
@@ -871,13 +891,12 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
             dest = tmp_dir / name
             # Reuse local dist file if provided and matches exact size & SHA256
             reused = False
-            if args.local_dist_dir:
+            if args.local_dist_dir and gh_sha:
                 candidate = Path(args.local_dist_dir) / name
                 if candidate.is_file() and candidate.stat().st_size == expected_size:
-                    cand_sha = compute_sha256(candidate)
-                    if not gh_sha or cand_sha == gh_sha:
-                        dest = candidate
-                        reused = True
+                    # Upload the same snapshot that passes digest and signature checks.
+                    shutil.copyfile(candidate, dest)
+                    reused = compute_sha256(dest) == gh_sha
             if not reused:
                 dl_headers = {"Authorization": f"Bearer {github_token}"} if github_token else None
                 dl_sha = download_url_to_file(dl_url, dest, headers=dl_headers)
@@ -894,6 +913,8 @@ def cmd_sync_from_github(args: argparse.Namespace) -> int:
         by_name = {path.name: path for path in local_files}
         zip_name = f"RHODES_NAV_{args.tag}_win64.zip"
         verified_pair = verify_local_package_pair(by_name[zip_name], by_name[zip_name + ".sha256"])
+        if len(assets) == 4:
+            verify_signature(tmp_dir, args.tag)
         progress(f"[3/6] Push refs to Gitee, ZIP verified {verified_pair['zip_sha256']}")
 
         # Push branch (if requested) and tag to Gitee (strictly non-force)
@@ -991,10 +1012,15 @@ def _write_github_step_summary(path: Path, report: dict[str, Any]) -> None:
         f"- **GitHub Tag SHA**: `{report['github']['tag_commit_sha']}`",
         f"- **Gitee Tag SHA**: `{report['gitee']['tag_commit_sha']}`",
         f"- **Gitee Release**: {report['gitee']['release_url']}",
+    ]
+    if report.get("signature_verified") is not None:
+        status = "PASS" if report["signature_verified"] else "UNVERIFIED"
+        lines.append(f"- **Public Ed25519 signature**: {status}")
+    lines.extend([
         "",
         "| Asset | GitHub Size | Gitee Size | SHA256 Match | Anonymous Download |",
         "|---|---:|---:|:---:|---|",
-    ]
+    ])
     for a in report.get("assets", []):
         anon = a.get("anonymous_download_probe") or {}
         anon_desc = (
@@ -1062,7 +1088,7 @@ def _upsert_github_release_cli(
             continue
         _run_cmd(["gh", "release", "upload", tag, str(path), "--clobber"])
         uploaded.append({"name": path.name, "action": "uploaded"})
-    # The Release event must see both assets even on the first workflow run.
+    # Publish the draft only after every required asset is uploaded.
     cmd = [
         "gh", "release", "edit", tag, "--title", title, "--notes-file", str(notes_file),
         f"--prerelease={'true' if prerelease else 'false'}",
@@ -1081,6 +1107,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if not tag.startswith("v"):
         raise ReleaseSyncError(f"Tag must start with 'v' (e.g. v1.3.2-beta), got {tag!r}")
 
+    if tag != update_release.TAG:
+        raise ReleaseSyncError("The publish tag must match the source version")
     # Confirm local tag exists
     tag_check = _run_cmd(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], check=False)
     if tag_check.returncode != 0:
@@ -1092,16 +1120,22 @@ def cmd_publish(args: argparse.Namespace) -> int:
     else:
         print("[1/6] Skipping tests (--skip-tests).")
 
+    if args.dist_dir and not args.skip_build:
+        raise ReleaseSyncError("--dist-dir requires --skip-build to reuse the signed release")
     if not args.skip_build:
         print("[2/6] Building single audited Windows portable ZIP & SHA256...")
         _run_cmd([sys.executable, str(ROOT / "scripts" / "build_portable_release.py")], capture=False)
     else:
         print("[2/6] Skipping build (--skip-build); reusing existing dist artifacts.")
 
-    zip_path = ROOT / "dist" / f"RHODES_NAV_{tag}_win64.zip"
-    sha_path = ROOT / "dist" / f"RHODES_NAV_{tag}_win64.zip.sha256"
+    dist = args.dist_dir or ROOT / "dist"
+    zip_path = dist / update_release.filename(tag)
+    sha_path = zip_path.with_suffix(".zip.sha256")
     print("[3/6] Verifying local ZIP and SHA256 pair...")
     pair_info = verify_local_package_pair(zip_path, sha_path)
+    files = [zip_path.parent / name for name in update_release.asset_names(tag)]
+    if len(files) == 4:
+        verify_signature(zip_path.parent, tag)
 
     notes_path = Path(args.notes_file) if args.notes_file else None
     if notes_path and not notes_path.is_file():
@@ -1122,7 +1156,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             title=args.title or f"RHODES-NAV {tag}",
             notes_file=notes_path,
             prerelease=bool(args.prerelease),
-            files=[zip_path, sha_path],
+            files=files,
             dry_run=args.dry_run,
         )
 
@@ -1176,7 +1210,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     target_commitish=args.sync_branch or "main",
                     prerelease=prerelease_flag,
                 )
-                gt.sync_attachments_idempotent(int(gt_rel["id"]), [zip_path, sha_path])
+                gt.sync_attachments_idempotent(int(gt_rel["id"]), files)
 
     if args.dry_run:
         print(json.dumps({"dry_run": True, "tag": tag, "target": args.target, "pair": pair_info}, indent=2))
@@ -1251,6 +1285,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pub.add_argument("--gitee-via-actions", action="store_true", help="Trigger GitHub Actions instead of direct Gitee upload")
     sp_pub.add_argument("--skip-tests", action="store_true")
     sp_pub.add_argument("--skip-build", action="store_true")
+    sp_pub.add_argument("--dist-dir", type=Path, help="Existing signed package directory (with --skip-build)")
     sp_pub.add_argument("--dry-run", action="store_true")
     sp_pub.set_defaults(func=cmd_publish)
 
@@ -1267,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except ReleaseSyncError as exc:
+    except (ReleaseSyncError, update_release.UpdateError) as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
         return 1
 

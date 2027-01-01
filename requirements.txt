@@ -6,5 +6,8 @@
 # 可选：离线 MP3 语音包导入解码（MIT 许可）
 miniaudio>=1.70
 
+# 更新清单 Ed25519 签名与验证，便携版内置
+cryptography>=43
+
 # 可选：打包免安装 Windows 绿色便携版（仅构建期使用，GPLv2 含运行时例外）
 # pyinstaller>=6.0

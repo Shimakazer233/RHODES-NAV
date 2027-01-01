@@ -1,11 +1,4 @@
-"""Build script for RHODES NAV v1.4.0-beta portable Windows x64 dev/test package (PyInstaller onedir).
-
-Strictly preserves all files in the source workspace (never deletes user configs,
-local SQLite indexes, logs, backups, or tests), assembles only clean redistributable
-assets into `dist/RHODES_NAV_v1.4.0-beta_win64/`, audits cleanliness and 51-clip voice
-completeness, zips to `dist/RHODES_NAV_v1.4.0-beta_win64.zip`, and writes
-`dist/RHODES_NAV_v1.4.0-beta_win64.zip.sha256`.
-"""
+"""Build one versioned portable ZIP and its file inventory. Sign the final bytes separately."""
 
 from __future__ import annotations
 
@@ -28,7 +21,10 @@ from ets2_greenlight.voice_pack import (
 )
 
 
-RELEASE_VERSION = "v1.4.0-beta"
+from ets2_greenlight.update_release import TAG, TRUSTED_KEYS, SIGNING_KEY_ID, encode
+from ets2_greenlight.update_package import FILES, MAIN, HELPER, layout
+
+RELEASE_VERSION = TAG
 RELEASE_NAME = f"RHODES_NAV_{RELEASE_VERSION}_win64"
 BUILD_WORK = ROOT / "build" / "pyinstaller"
 DIST_ROOT = ROOT / "dist"
@@ -56,7 +52,15 @@ README_PORTABLE_ZH = f"""=======================================================
 3. 完成后启动欧卡2（首次会弹出 SDK 插件确认框，点确认），点击界面右上角
    「进入极简驾驶模式」即可开始跑车！
 
-【v1.4.0-beta 三种运行模式与动态降级说明（开发区测试版）】
+【更新与旧版导入】
+{"" if TRUSTED_KEYS else "仅供测试，缺少正式公钥，自动安装已禁用。"}
+- 首次解压到独立空目录。启动前可复制旧 config/default_config.json 及 data/voice_packs 中自建文件夹。
+  保留新版 builtin_default，不覆盖新版运行库或 DLL。外部语音目录继续使用原路径。
+- 选择「检查更新」，确认「立即更新」后下载并重启。可自行开启每天一次的启动检查。
+- 意外中断时退出助手，在安装目录旁最新的 RHODES-更新恢复-编号 内双击 RHODES_Updater.exe。
+  此处的 backup 是完整旧版。确认新版正常后再清理该恢复目录。
+
+【三种运行模式与动态降级说明】
 - 标准模式（默认）：使用完整可信地图索引，遇到受保护/加密关键拓扑时保守中止并提示选择。
 - 智能兼容模式（实验性）：允许隔离受保护/缺失资源构建 Schema v2.3 部分索引，启用 cautious_partial
   策略，按路口预览、高速出口、前方降限各自所需距离独立判断可信度，进入不可信路段立即降级至纯 SDK，
@@ -134,7 +138,7 @@ README_PORTABLE_ZH = f"""=======================================================
 - 地图 DLC 自动适配：新购官方地图 DLC 或地图 Mod 只需在界面点「重建地图索引」即可自动识别。
 
 【合规、开源许可、语音来源与隐私说明】
-- 仅只读消费本机游戏共享内存与本机正版游戏地图文件；不接管车辆、不改存档、不联网。
+- 驾驶辅助离线运行。仅主动检查、下载或自行开启启动检查时连接 Gitee，个人资料留在本机。
 - 本软件自有源代码遵循 GNU GPL v3.0（GPL-3.0-only），许可证全文见本目录 LICENSE。
 - 内置默认中文语音（51 条）由开源项目 HachiMic（哈基麦）官方预设音色 AI 合成生成，依官方预设
   许可（https://github.com/Hajimi0721owo/HachiMic/blob/main/presets/LICENSE.md）免费随作品
@@ -269,6 +273,11 @@ def main() -> int:
     print(f"=== 构建 {RELEASE_NAME} ===")
     if any(path.exists() for path in (RELEASE_DIR, ZIP_PATH, SHA256_PATH)):
         raise FileExistsError("同名候选已存在，请在独立源码副本构建，保留历史包")
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if TRUSTED_KEYS:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(TRUSTED_KEYS[SIGNING_KEY_ID]))
+    else:
+        print("仅供测试，未配置正式公钥")
     builtin = ROOT / "data" / "voice_packs" / "builtin_default"
     if not (builtin / "AUDIO_PROVENANCE.json").is_file():
         raise FileNotFoundError("缺少内置语音来源记录，请先运行 scripts/prepare_test_resources.py")
@@ -382,15 +391,37 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    # Both entry points use this exact frozen runtime. The helper is copied out before switching.
+    shutil.copyfile(RELEASE_DIR / MAIN, RELEASE_DIR / HELPER)
+    from importlib.metadata import distribution
+    licenses = RELEASE_DIR / "docs/cryptography"
+    licenses.mkdir()
+    package = distribution("cryptography")
+    for resource in package.files or ():
+        if resource.name.startswith("LICENSE") and ".dist-info" in str(resource):
+            shutil.copyfile(package.locate_file(resource), licenses / resource.name)
+    if not (licenses / "LICENSE").exists():
+        raise RuntimeError("缺少 cryptography 许可证")
+
     # 3. Audit cleanliness & 51-clip completeness before zipping
     _audit_release_dir(RELEASE_DIR)
     print(f"发布目录合规、洁净与 {len(CLIP_SCRIPTS_ZH)} 条语音完整性检查: 通过")
 
+    files = {}
+    for path in sorted(RELEASE_DIR.rglob("*")):
+        if path.is_file():
+            if path.suffix.lower() in (".key", ".pem", ".pfx", ".p12", ".dpapi", ".log", ".env"):
+                raise RuntimeError(f"禁止打包敏感文件 {path.name}")
+            files[path.relative_to(RELEASE_DIR).as_posix()] = _compute_sha256(path).lower()
+    inventory = dict(project="RHODES-NAV", version=TAG, signing_key=SIGNING_KEY_ID,
+                     trusted_keys=TRUSTED_KEYS, files=files)
+    (RELEASE_DIR / FILES).write_bytes(encode(inventory))
+    layout(RELEASE_DIR, TAG, full=True)
+    shutil.copyfile(RELEASE_DIR / FILES, DIST_ROOT / f"{RELEASE_NAME}.files.json")
+
     # 4. Create distributable ZIP & SHA-256 checksum file
-    if ZIP_PATH.exists():
-        ZIP_PATH.unlink()
     file_count = 0
-    with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(ZIP_PATH, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in sorted(RELEASE_DIR.rglob("*")):
             if p.is_file():
                 arc = Path(RELEASE_NAME) / p.relative_to(RELEASE_DIR)

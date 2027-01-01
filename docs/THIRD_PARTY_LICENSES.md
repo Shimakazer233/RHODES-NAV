@@ -8,7 +8,8 @@
 
 | 组件 | 版本 / 来源 | 许可证 | 用途与分发说明 |
 |---|---|---|---|
-| **Python Runtime & Standard Library** | Python 3.10+（打包测试使用 3.11.8） | PSF License 2.0 | 核心程序 100% 基于标准库运行；绿色便携版内嵌运行时 |
+| **Python Runtime & Standard Library** | Python 3.10+（打包测试使用 3.11.8） | PSF License 2.0 | 绿色便携版内嵌运行时 |
+| **cryptography** | >=43，测试版 50.0.2 | Apache 2.0 或 BSD，随包 docs/cryptography 提供许可 | 更新器 Ed25519 签名验证 |
 | **Tcl / Tk** | Python 内置 | Tcl/Tk License (BSD-like) | 桌面设置界面与极简驾驶悬浮窗 |
 | **`miniaudio`** | `>= 1.70`（测试版 `1.73`，Irmen de Jong / 底层 C 库 David Reid） | MIT License（底层 C 库 Public Domain / MIT-0） | 可选依赖，用于本机离线解码 MP3 自定义语音 |
 | **`cffi`** | `2.1.1`（`miniaudio` 依赖） | MIT License | `miniaudio` 原生扩展调用桥接 |

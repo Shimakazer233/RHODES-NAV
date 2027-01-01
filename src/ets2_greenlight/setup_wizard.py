@@ -57,6 +57,88 @@ def confirm_smart_compat_first_use(parent: tk.Misc, cfg: AppConfig) -> bool:
     return bool(ok)
 
 
+def prompt_mod_review(parent: tk.Misc, issues: list[str]) -> str:
+    reasons = {
+        "missing_workshop_mod": "未找到创意工坊目录",
+        "empty_workshop_mod": "工坊目录为空，或未找到匹配当前游戏版本的资源包",
+        "missing_local_mod": "未找到本地模组文件",
+        "mod_unreadable": "无法读取模组目录或版本信息",
+        "aem_archive": "暂不支持 AEM 封装",
+        "mod_open_failed": "无法挂载归档",
+    }
+    choice = "cancel"
+    previous = parent.grab_current()
+    dlg = tk.Toplevel(parent, bg=BG_MAIN)
+    dlg.title("检测到部分模组无法读取")
+    if parent.winfo_viewable():
+        dlg.transient(parent)
+    dlg.withdraw()
+
+    def finish(value: str) -> None:
+        nonlocal choice
+        choice = value
+        dlg.destroy()
+
+    scale = dlg.winfo_fpixels("1i") / 96
+    width = min(int(680 * scale), dlg.winfo_screenwidth() - 40)
+    pad = int(16 * scale)
+    body = tk.Frame(dlg, bg=BG_MAIN, padx=pad, pady=pad)
+    body.pack(fill="both", expand=True)
+    font = ("Microsoft YaHei UI", 10)
+    for row, text in (
+        (0, "以下模组无法正常加载，可能影响地图索引的完整性。"),
+        (2, "如果您确认上述模组不涉及地图、道路、交通设施或红绿灯配时修改，可以选择忽略并继续构建。"),
+        (3, "忽略地图相关模组可能导致错误播报、道路识别异常或部分辅助功能失效。如不确定，建议使用纯 SDK 模式。"),
+    ):
+        label = tk.Label(body, text=text, font=font, bg=BG_MAIN, fg=COLOR_AMBER if row == 3 else FG_PRIMARY,
+                         justify="left", anchor="w", wraplength=width - 2 * pad - 8)
+        label.grid(row=row, column=0, sticky="ew", pady=(0, pad // 2))
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(1, weight=1)
+    listing = tk.Frame(body, bg=BG_CARD)
+    listing.grid(row=1, column=0, sticky="nsew", pady=(0, pad))
+    scrollbar = ttk.Scrollbar(listing)
+    scrollbar.pack(side="right", fill="y")
+    box = tk.Text(listing, wrap="char", width=1, height=3, padx=10, pady=8, relief="flat",
+                  bg=BG_CARD, fg=FG_PRIMARY, font=font, yscrollcommand=scrollbar.set)
+    scrollbar.configure(command=box.yview)
+    box.pack(fill="both", expand=True)
+    box.tag_configure("reason", foreground=FG_SECONDARY, spacing3=8)
+    for issue in issues:
+        code, _, name = issue.partition(":")
+        box.insert("end", name + "\n")
+        box.insert("end", reasons.get(code, code) + "\n", "reason")
+    box.configure(state="disabled")
+
+    actions = tk.Frame(body, bg=BG_MAIN)
+    actions.grid(row=4, column=0, sticky="ew")
+    for option, title in (("ignore", "忽略并继续构建"), ("pure_sdk", "使用纯 SDK 模式（推荐）"), ("cancel", "取消")):
+        primary = option == "pure_sdk"
+        button = tk.Button(actions, text=title, font=font, padx=10, pady=6, relief="flat",
+                           bg=FG_ACCENT if primary else BG_CARD_ALT, fg=BG_MAIN if primary else FG_PRIMARY,
+                           default="active" if primary else "normal", command=lambda val=option: finish(val))
+        button.pack(side="left", fill="x", expand=True, padx=3)
+        if primary:
+            default_button = button
+    dlg.protocol("WM_DELETE_WINDOW", lambda: finish("cancel"))
+    dlg.bind("<Escape>", lambda event: finish("cancel"))
+    dlg.bind("<Return>", lambda event: finish("pure_sdk"))
+    dlg.update_idletasks()
+    width = max(width, dlg.winfo_reqwidth())
+    height = min(dlg.winfo_screenheight() - 80, dlg.winfo_reqheight() + int(110 * scale))
+    dlg.minsize(width, min(height, dlg.winfo_reqheight()))
+    x = max(0, (dlg.winfo_screenwidth() - width) // 2)
+    y = max(0, (dlg.winfo_screenheight() - height) // 2)
+    dlg.geometry(f"{width}x{height}+{x}+{y}")
+    dlg.deiconify()
+    dlg.grab_set()
+    default_button.focus_set()
+    parent.wait_window(dlg)
+    if previous and previous.winfo_exists():
+        previous.grab_set()
+    return choice
+
+
 def prompt_map_failure_mode_choice(parent: tk.Misc, err_text: str) -> str:
     """Modal Rhodes-Blue dialog offering Smart Compat (Experimental) vs Pure SDK on build failure.
 
@@ -557,7 +639,15 @@ class FirstRunWizardDialog:
             self._smart_compat_btn.config(text="智能兼容(实验)", state=tk.NORMAL)
 
         mode_prefix = "智能兼容模式（实验性）" if eff_mode == "smart_compat" else "标准模式"
-        if st.state == "building":
+        if idx.is_loaded and idx.index_mode == "unverified_mods":
+            self._map_progress_var.set(100.0)
+            self._map_status_var.set(f"{mode_prefix} · 已忽略异常模组，地图未完全验证 · 隔离扇区 {len(idx.untrusted_sectors)} 个")
+            self._map_status_lbl.config(fg=COLOR_AMBER)
+        elif self.engine.detected_env and self.engine.detected_env.needs_review:
+            self._map_progress_var.set(0.0)
+            self._map_status_var.set("有异常模组待确认，点击「开始 / 重建索引」可重新选择。")
+            self._map_status_lbl.config(fg=COLOR_AMBER)
+        elif st.state == "building":
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"{mode_prefix} · 正在构建地图索引 ({st.progress_pct:.0f}%)：{st.stage}")
             self._map_status_lbl.config(fg=FG_ACCENT)
@@ -806,7 +896,7 @@ class FirstRunWizardDialog:
             self.engine.set_map_compat_mode(False)
             self.cfg.save()
         started = self.engine.rebuild_map_index_async()
-        if not started and self.on_status_msg:
+        if not started and self.on_status_msg and not self.engine.pending_mod_review():
             self.on_status_msg("地图索引正在后台构建中...")
 
     def _on_cancel_map(self) -> None:

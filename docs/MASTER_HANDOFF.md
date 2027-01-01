@@ -16,13 +16,17 @@
 
 ## 当前状态与交接入口
 
+**2027-01-01 · v1.5.2-beta 已完成裁剪与回归。** 仅保留手动清缓存、用户确认跳过异常模组。基准 `aac5070`，智能兼容与纯 SDK 沿用 v1.5.1。未知区域扩展延期。主套件 263 项及收费独立 12、19 项全部通过。[最终范围](versions/v1.5.2-beta/DEVELOPMENT_PLAN.md) · [本版交接与验收](versions/v1.5.2-beta/HANDOFF.md) · [玩家说明](releases/v1.5.2-beta.md)
+
+**模组选择。** 已确认的相同环境按 `approved_mod_environment` 复用。忽略后标记 `unverified_mods`，有效归档与收费附表保持一致。错误忽略可能导致识别偏差。早期 Lightfix 缺包与 AEM 打开失败发生在不同阶段，原始调查保存在本地 `docs/research/AEM_COMPATIBILITY_INVESTIGATION.md`。实包待验证。
+
+**手动清理。** 在「语音与地图」设置页点击「清除缓存」，二次确认后执行。详见[清理边界与测试](#手动清除缓存)。
+
 **2027-01-01 · v1.5.1-beta 双平台已公开发布。** 两端附注标签均指向发行恢复点 [`aac5070`](https://github.com/Shimakazer233/RHODES-NAV/commit/aac5070aacee24b24aef435282531a525583a329)。GitHub 与 Gitee 各四份附件匿名下载均成功，与签名原件逐字节一致。Gitee 通过浏览器补齐附件后，正式同步复核通过，`signature_verified=true`。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [同步复核](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/53131597260)
 
 **升级验收。** v1.5.0-beta 正式客户端在本机检查更新遇到 Gitee 列表 API 限流，切换网络后仍为 HTTP 403。分段验证中，旧版按公开发行页和远程标签选中新版，真实下载、验签、隔离安装和新版启动健康检查通过。配置与自定义语音一致，零冲突。待接口恢复后复核旧版界面在线发现与进程交接。[双平台发布与升级验收](testing/V1.5.1_TOLL_ACCEPTANCE.md#双平台发布与升级验收)
 
 **2027-01-01 · v1.5.1-beta 开发与缺陷修复结项。** 高速收费站图标和语音默认关闭。独立附表绑定活动地图，由原有模式仲裁和局部信任判定控制。普通道路接缝、弯道与单出口连接处的误撤销已修复。玩家确认连续收费站实驾通过。05 号塞尔维亚样本存在外部绕行，直到驶出分岔才确认必经，实际提前 6.33 秒开播，作为正常晚报保留。[最终验收](testing/V1.5.1_TOLL_ACCEPTANCE.md#最终实现与实驾结论) · [玩家说明](releases/v1.5.1-beta.md)
-
-**下一阶段 P0 · 地图索引重建产生散落缓存文件。** 本轮仅登记，后续单独排查生成位置、生命周期和清理边界。
 
 ### v1.5.1 开发过程记录
 
@@ -98,6 +102,13 @@ RHODES NAV 是本机 Windows x64 上的 ETS2 轻量驾驶辅助，当前离线�
 - `data/map_index_v2.sqlite` 使用 Schema 2.3 与 `ets2_v907_ppd25_v6`。实时加载统一经 `MapIndex.load_runtime`，核对游戏版本、活动环境指纹、信任摘要、表列、隔离计数、JSON 和页检查。2.1、2.2 只供离线读取。构建失败继续使用 SDK。
 - `data/dlc_scan_cache.json` 缓存 DLC 分类。来源、挂载次序、文件属性与内容摘要共同参与环境识别。大档案为有界采样，保留属性并仅改未采样位置仍有风险。
 - `data/verified_timings.<指纹>.json` 保存学习记录，旧通用缓存需重新学习。语音包在 `data/voice_packs/`。`logs/` 存应用、建图和可选会话记录，原始数据不入公开仓库。
+
+### 手动清除缓存
+
+- 仅由用户确认触发。扫描当前安装的 `data/` 顶层，匹配 `map_index.sqlite`、`map_index_v2.sqlite`、对应的 `.toll.sqlite`、旧式 `.tmp`、现行 `.<32 位小写十六进制 UUID>.tmp`、这些数据库及临时库的 `-journal`、`-wal`、`-shm`，以及 `dlc_scan_cache.json`。保留配时学习、配置、语音、日志、诊断、更新器文件和备份。自定义路径、子目录、游戏和模组目录均在扫描范围外。[文件白名单](../src/ets2_greenlight/map_cache.py)
+- 地图检测、建图、收费附表校验或生成、驾驶使用本地索引时拒绝清理。引擎在采样锁内释放空闲连接。Windows 先独占全部候选，发现占用、链接或重解析点时整批停止。删除失败逐项记日志，数据库删除失败时保留配套辅助文件。弹窗按成功删除的文件大小合计，显示清理与失败数量。[引擎](../src/ets2_greenlight/engine.py) · [设置页](../src/ets2_greenlight/ui.py)
+- 当前主库清除后，重启程序按原模式重建。纯 SDK 需切回地图模式，收费附表在功能启用且主库满足准入条件时按需生成。DLC 扫描缓存可在下一次环境检测时重新生成。
+- Windows 隔离副本执行 `python -B -X utf8 -m unittest discover -s tests`，249 项通过，含新增 8 项。测试使用完整内置语音资源。Tk 销毁时仍有历史线程提示。另在 100%、125%、150% 缩放的最小设置窗口核验按钮、取消和确认，验证真实只读文件、SQLite 占用与目录联接保护。清理验证仅使用临时目录。[专项测试](../tests/test_map_cache.py)
 
 ## 验证、构建和下一步
 

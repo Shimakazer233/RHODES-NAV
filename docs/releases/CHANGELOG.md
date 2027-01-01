@@ -4,6 +4,13 @@
 
 ---
 
+## [1.5.2-beta] - 2027-01-01
+
+[GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) · [Gitee 发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) · [玩家升级说明](v1.5.2-beta.md) · [验收记录](../versions/v1.5.2-beta/HANDOFF.md)
+
+- 「语音与地图」支持手动清理地图索引、收费站附表和可再生临时缓存，提供占用保护和释放空间统计。
+- 建图遇到可跳过的第三方模组异常时，列出名称和原因。玩家可忽略并继续、使用纯 SDK 或取消。忽略后提示地图未完全验证，模组环境变化后重新评估。
+
 ## [1.5.1-beta] - 2027-01-01
 
 [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [Gitee 发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [对比 v1.5.0-beta](https://github.com/Shimakazer233/RHODES-NAV/compare/v1.5.0-beta...v1.5.1-beta) · [玩家升级说明](v1.5.1-beta.md)

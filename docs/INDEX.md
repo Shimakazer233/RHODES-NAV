@@ -2,11 +2,19 @@
 
 [协作规范](../AGENTS.md) · [主交接书](MASTER_HANDOFF.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [使用说明](../README.md) · [软件许可](../LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)
 
+## v1.5.2-beta 手动清理缓存与异常模组选择
+
+2027-01-01 · [最终范围](versions/v1.5.2-beta/DEVELOPMENT_PLAN.md) · [交接与验收](versions/v1.5.2-beta/HANDOFF.md) · [玩家说明](releases/v1.5.2-beta.md) · [更新日志](releases/CHANGELOG.md) · [异常模组专项](../tests/test_mod_review.py)
+
+前期 AEM 兼容性调查保存在本地 `research/AEM_COMPATIBILITY_INVESTIGATION.md`。实现边界见本版交接。
+
+2027-01-01 · 「语音与地图」设置页增加手动清理、占用检查和释放空间统计。[清理范围与验收](MASTER_HANDOFF.md#手动清除缓存) · [文件白名单](../src/ets2_greenlight/map_cache.py) · [专项测试](../tests/test_map_cache.py)
+
 ## v1.5.1-beta 高速收费站提前提醒
 
 2027-01-01 · 双平台公开发行，恢复点 `aac5070`。272 项回归、双平台匿名下载、验签及隔离升级通过。Gitee 列表 API 限流影响本机在线发现。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) · [发行包摘要](testing/V1.5.1_TOLL_ACCEPTANCE.md#签名发行包与回归) · [同步与升级验收](testing/V1.5.1_TOLL_ACCEPTANCE.md#双平台发布与升级验收)
 
-2027-01-01 · 收费站功能结项。连续收费站实驾通过，保留塞尔维亚近岔晚报限制。下一阶段 P0 为地图索引重建散落缓存治理。[玩家说明](releases/v1.5.1-beta.md) · [最终实现与实驾结论](testing/V1.5.1_TOLL_ACCEPTANCE.md#最终实现与实驾结论) · [主交接书](MASTER_HANDOFF.md)
+2027-01-01 · 收费站功能结项。连续收费站实驾通过，保留塞尔维亚近岔晚报限制。[玩家说明](releases/v1.5.1-beta.md) · [最终实现与实驾结论](testing/V1.5.1_TOLL_ACCEPTANCE.md#最终实现与实驾结论) · [主交接书](MASTER_HANDOFF.md)
 
 2027-01-01 · 黑山 06 波德戈里察两处弯道实驾通过，另修正入口前约 125 米处的单出口接缝误判，实车轨迹回放持续显示至进站。[实驾事件与弯道修正](testing/V1.5.1_TOLL_ACCEPTANCE.md#黑山波德戈里察弯道修正) · [复测与入口接缝](testing/V1.5.1_TOLL_ACCEPTANCE.md#黑山复测与入口接缝)
 

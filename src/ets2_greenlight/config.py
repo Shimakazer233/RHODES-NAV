@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, fields
 import json
 from pathlib import Path
 import sys
+import uuid
 from typing import Any
 
 
@@ -130,6 +131,7 @@ class AppConfig:
     map_compat_mode: bool = False  # Pure SDK compatibility mode (highest-priority safety flag)
     smart_compat_notice_ack: bool = False  # One-time acknowledgment for experimental Smart Compat Mode
     timing_cache_path: str = "data/verified_timings.json"
+    approved_mod_environment: str = ""  # Explicit consent for exactly one ordered environment
     map_index_path: str = "data/map_index_v2.sqlite"
     ets2_game_dir: str = ""
     ets2_docs_dir: str = ""
@@ -366,6 +368,11 @@ class AppConfig:
         self.validate()
         cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        with cfg_path.open("w", encoding="utf-8") as fh:
-            json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+        temp = cfg_path.with_name(uuid.uuid4().hex + ".tmp")
+        try:
+            with temp.open("x", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+            temp.replace(cfg_path)
+        finally:
+            temp.unlink(missing_ok=True)
         return cfg_path

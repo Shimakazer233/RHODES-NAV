@@ -65,7 +65,10 @@ def _cmd_selfcheck(cfg: AppConfig, *, report_file: str | None = None) -> int:
         _emit("MP3 解码后端: 未找到 miniaudio（仅回退系统 ffmpeg）")
 
     # Environment & Map index check
-    env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+    env = detect_ets2_environment(
+        game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir,
+        approved_mod_environment=cfg.approved_mod_environment,
+    )
     _emit(f"自动识别 ETS2 版本: {env.game_version or '未检测到'} | 已识别档案: {bool(env.active_profile)} | 档案数: {len(env.archives)}")
     db_path = cfg.resolve_path(cfg.map_index_path)
     if cfg.map_compat_mode:
@@ -150,8 +153,14 @@ def _safe_print(msg: str) -> None:
 
 
 def _cmd_build_map(cfg: AppConfig, *, allow_partial: bool = False) -> int:
-    env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+    env = detect_ets2_environment(
+        game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir,
+        approved_mod_environment=cfg.approved_mod_environment,
+    )
     _safe_print(f"检测到 ETS2 {env.game_version}，共 {len(env.archives)} 个档案。")
+    if env.needs_review:
+        _safe_print("请在程序界面确认异常模组：" + "、".join(env.mod_issues))
+        return 1
     logger.info(
         "CLI build-map start: game_version=%s archives=%d allow_partial=%s",
         env.game_version or "unknown",
@@ -341,7 +350,10 @@ def _cmd_ui(cfg: AppConfig, *, mutex_name: str | None = None, health: str | None
 def _cmd_replay(cfg: AppConfig, input_path: str, json_out: str | None) -> int:
     idx = None
     if not cfg.map_compat_mode:
-        env = detect_ets2_environment(game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir)
+        env = detect_ets2_environment(
+            game_dir_override=cfg.ets2_game_dir, docs_dir_override=cfg.ets2_docs_dir,
+            approved_mod_environment=cfg.approved_mod_environment,
+        )
         idx = MapIndex.load_runtime(cfg.resolve_path(cfg.map_index_path), env)
     try:
         rep = replay_session_file(input_path, config=cfg, map_index=idx if idx and idx.is_loaded else None)

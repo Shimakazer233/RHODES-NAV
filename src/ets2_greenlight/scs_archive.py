@@ -20,6 +20,10 @@ import zlib
 logger = logging.getLogger(__name__)
 
 
+class AemArchiveError(ValueError):
+    """The container has no supported public directory."""
+
+
 class EncryptedArchiveError(RuntimeError):
     """Raised when an archive entry is encrypted/locked (never decrypted or cracked)."""
 
@@ -303,7 +307,11 @@ class ScsArchive:
         self._entries: dict[int, _HashFsEntry] = {}
         self._zip_names: dict[str, str] = {}
         self._zip_encrypted_names: set[str] = set()
-        self._open()
+        try:
+            self._open()
+        except Exception:
+            self.close()
+            raise
 
     @property
     def has_encrypted_entries(self) -> bool:
@@ -353,6 +361,8 @@ class ScsArchive:
                     if bool(info.flag_bits & 0x1) or info.compress_type == 99:
                         self._zip_encrypted_names.add(norm)
             return
+        if magic == b"AEM!":
+            raise AemArchiveError(f"Unsupported AEM container: {self.path.name}")
         if magic != b"SCS#":
             raise ValueError(f"Unsupported archive magic in {self.path.name}: {magic!r}")
 

@@ -488,9 +488,19 @@ class MapIndex:
         """The only disk admission path for live use. Offline readers can inspect older formats."""
         if not env or not env.game_dir or not env.game_version or not env.map_fingerprint or env.errors:
             return cls(load_error="map_environment_unverified")
-        return cls.load_sqlite(
+        index = cls.load_sqlite(
             path, expected_version=env.game_version, expected_fingerprint=env.map_fingerprint, runtime=True,
         )
+        if index.is_loaded and (
+            (index.index_mode == "unverified_mods") != bool(env.ignored_mods)
+            or index.integrity_summary.get("ignored_mods", []) != env.ignored_mods
+            or (env.ignored_mods and index.meta.get("archives_json") != json.dumps(
+                [p.name for p in env.archives], ensure_ascii=False
+            ))
+        ):
+            index.close()
+            return cls(load_error="mod_approval_mismatch")
+        return index
 
     def _file_stamp(self) -> tuple[int, int, int] | None:
         if self._sqlite_path is None:
@@ -519,7 +529,7 @@ class MapIndex:
             raise ValueError("index_changed_during_open")
         summary = self._integrity_summary
         for key, allowed in (
-            ("index_mode", {"complete", "partial_isolated"}),
+            ("index_mode", {"complete", "partial_isolated", "unverified_mods"}),
             ("unknown_override_risk", {"none", "same_file_shadowed", "cross_file_possible"}),
             ("speed_sign_integrity", {"complete", "partial", "untrusted"}),
         ):

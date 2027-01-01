@@ -1,12 +1,19 @@
 # RHODES NAV · 欧卡 2 信号灯、绿波与高速导航助手
 
-> **当前公开版** `v1.5.1-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta)<br>
+> **当前公开版** `v1.5.2-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta)<br>
 > **适用平台**：Windows 10 / 11（64 位） · 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 `1.62.x`  
 > 驾驶辅助默认离线，只读游戏信息，不接管车辆，不修改游戏本体与存档。主动检查、下载更新或自行启用启动检查时才连接 Gitee，录音、遥测、配置及日志留在本机。
 
 ---
 
-## v1.5.1-beta · 高速收费站提前提醒
+## v1.5.2-beta · 手动清理缓存与异常模组选择
+
+- 在「语音与地图」点击 **清除缓存**，确认后会显示清理结果和释放空间。建图或文件占用时请稍后重试。重启后按当前模式重建所需索引。配置、语音、学习记录和日志会保留。
+- 第三方模组缺失、工坊版本不匹配或归档无法打开时，先核对弹窗中的名称和原因。确认与地图无关后可选 **忽略并继续构建**。选择仅对相同环境有效。涉及道路、交通设施或配时的模组被忽略后，可能漏报、误报或丢失部分地图功能。拿不准时选 **使用纯 SDK 模式**，也可取消后处理模组。
+
+[版本说明](docs/releases/v1.5.2-beta.md)
+
+## 高速收费站提前提醒
 
 在设置页打开「高速收费站提醒」，需要语音时同时开启「收费站语音播报」。两个选项默认关闭。设置页和驾驶 HUD 会提示收费站数据正在校验或构建，期间收费提醒暂不可用。数据就绪后，使用有效导航并进入驾驶模式，距可信广场入口 800 米内持续确认 1.2 秒后显示图标和米数。语音按速度与减速趋势独立判断，高速匀速 90 km/h 时约在 600 米处提示「前方收费站，请注意减速。」
 
@@ -14,7 +21,7 @@
 
 ## 便携版检查更新
 
-1. **使用 v1.5.0-beta 的玩家可直接从设置窗口检查更新。** 首次安装或使用更早版本时，请将 win64 ZIP 完整解压到独立可写文件夹，保留旧目录作备份。
+1. **使用 v1.5.0-beta 或 v1.5.1-beta 的玩家可直接从设置窗口检查更新。** 首次安装或使用更早版本时，请将 win64 ZIP 完整解压到独立可写文件夹，保留旧目录作备份。
 2. 想沿用原设置，在第一次打开新程序前复制旧版 `config/default_config.json`，再复制 `data/voice_packs/` 中自己创建的语音包子目录。保留新版 `builtin_default`。使用外部语音目录时保留原路径。
 3. 打开 `RHODES_NAV.exe`，在设置窗口顶部点 **检查更新**。可选启动时每天自动检查一次，跳过此版本只关闭对应提醒。可在下载中取消。附件同步中请稍后重试。
 4. 发现已通过签名验证的新版后，暂停或退出游戏，等语音和建图完成，点 **立即更新**。安装后会在原位置重启，个人资料和日志随迁。遇到冲突请查看完整备份。
@@ -28,14 +35,14 @@
 
 建议升级前备份配置与个人数据。地图组合变化时，待游戏加载存档和模组后检查地图索引。返程请重新设置导航，旧路线方向不匹配时可能只在进入降限路段后播报当前限速。[更新日志](docs/releases/CHANGELOG.md) · [实测记录及后续观察清单](docs/testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
-## 下载 v1.5.1-beta
+## 下载 v1.5.2-beta
 
 | Windows x64 便携版 | 下载 | 校验文件 |
 |---|---|---|
-| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) | [RHODES_NAV_v1.5.1-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip.sha256) |
-| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.1-beta) | [RHODES_NAV_v1.5.1-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.1-beta/RHODES_NAV_v1.5.1-beta_win64.zip.sha256) |
+| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) | [RHODES_NAV_v1.5.2-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.2-beta/RHODES_NAV_v1.5.2-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.2-beta/RHODES_NAV_v1.5.2-beta_win64.zip.sha256) |
+| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) | [RHODES_NAV_v1.5.2-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.2-beta/RHODES_NAV_v1.5.2-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.2-beta/RHODES_NAV_v1.5.2-beta_win64.zip.sha256) |
 
-选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.1-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
+选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.2-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
 
 ## 选择地图模式
 
@@ -85,7 +92,7 @@
 
 ### 方式一：绿色便携版（推荐普通玩家，免安装 Python）
 
-1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.1-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
+1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.2-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
 2. 双击 **`RHODES_NAV.exe`**，首次启动会自动打开中文三步初始化向导：
    - **第 1 步**：自动识别欧卡 2 安装目录（支持手动选择）；
    - **第 2 步**：在游戏关闭状态下点击 **「一键安装插件」**（自动备份原有清单，绝不触碰 `soham_carplay.dll` 等其他第三方插件）；

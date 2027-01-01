@@ -880,6 +880,8 @@ def write_map_build_failure_report(
                 "archive_issues": archive_issues[:100],
                 "active_mods": list(detected.active_mods) if detected is not None else [],
                 "env_notes": list(detected.notes) if detected is not None else [],
+                "ignored_mods": detected.ignored_mods if detected else [],
+                "mod_issues": detected.mod_issues if detected else [],
                 "missing_sectors_count": len(ms_list),
                 "missing_sectors_sample": ms_list[:30],
             },
@@ -1025,6 +1027,7 @@ def export_diagnostics_bundle(
                 detected = detect_ets2_environment(
                     game_dir_override=eff_cfg.ets2_game_dir,
                     docs_dir_override=eff_cfg.ets2_docs_dir,
+                    approved_mod_environment=eff_cfg.approved_mod_environment,
                 )
             except Exception as exc:
                 logger.warning("Diagnostics env detection error: %s", exc)
@@ -1171,6 +1174,9 @@ def export_diagnostics_bundle(
                 "active_mods": list(detected.active_mods),
                 "notes": list(detected.notes),
                 "errors": list(detected.errors),
+                "mod_issues": detected.mod_issues,
+                "ignored_mods": detected.ignored_mods,
+                "needs_mod_review": detected.needs_review,
             }
 
         cfg_dict = eff_cfg.to_dict() if hasattr(eff_cfg, "to_dict") else {}

@@ -31,12 +31,14 @@ from .driving_hud import (
 )
 from .engine import CoreEngine
 from .map_builder import MapBuildStatus
+from .map_cache import CacheBusy
 from .map_index import MapIndex
 from .models import ChannelStatus, DynamicDegradationSnapshot, EngineFrame, TrafficLightState
 from .setup_wizard import (
     FirstRunWizardDialog,
     confirm_smart_compat_first_use,
     prompt_map_failure_mode_choice,
+    prompt_mod_review,
 )
 from .voice_pack import (
     BUILTIN_PACK_ID,
@@ -89,6 +91,11 @@ def format_runtime_mode_badge(
     eff_mode = cfg.effective_map_runtime_mode
     if eff_mode == "pure_sdk" or (deg is not None and deg.overall_mode == "forced_pure_sdk"):
         return ("纯SDK兼容模式", "#3B2F12", COLOR_AMBER)
+
+    if map_index is not None and map_index.index_mode == "unverified_mods":
+        if deg and deg.overall_mode == "degraded_pure_sdk":
+            return ("自动降级(纯SDK)", "#4A2B12", COLOR_AMBER)
+        return ("地图未完全验证", "#4A2B12", COLOR_AMBER)
 
     if deg is not None:
         om = deg.overall_mode
@@ -188,12 +195,15 @@ class VoiceAndMapSettingsDialog:
         eff_mode = self.cfg.effective_map_runtime_mode
         if eff_mode == "pure_sdk":
             return (
-                "当前：纯 SDK 兼容模式（原有本地索引已彻底隔离且未删除）\n"
+                "当前：纯 SDK 兼容模式（本地地图索引已隔离）\n"
                 "不可用功能：高速出口与分流提醒、前方降限速预告、静态地图拓扑/配时预测"
             )
         mode_zh = _configured_mode_zh(eff_mode)
         idx = self.engine.map_index
         if idx.is_loaded:
+            if idx.index_mode == "unverified_mods":
+                count = len(idx.integrity_summary.get("ignored_mods", []))
+                return f"{mode_zh} · 已忽略 {count} 个异常模组，地图未完全验证 · 隔离扇区 {len(idx.untrusted_sectors)} 个"
             if idx.is_partial_index or idx.unknown_override_risk != "none":
                 return (
                     f"{mode_zh} · 部分地图索引 [{idx.index_version_tag}] | "
@@ -417,6 +427,18 @@ class VoiceAndMapSettingsDialog:
             padx=8,
             font=("Microsoft YaHei UI", 8, "bold"),
         ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._clear_cache_btn = tk.Button(
+            row_m1,
+            text="清除缓存",
+            command=self._on_clear_cache,
+            bg="#173A54",
+            fg=FG_ACCENT,
+            relief=tk.FLAT,
+            padx=8,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self._clear_cache_btn.pack(side=tk.RIGHT, padx=(4, 0))
 
         self._cancel_map_btn = tk.Button(
             row_m1,
@@ -765,6 +787,8 @@ class VoiceAndMapSettingsDialog:
             except Exception:
                 pass
 
+        if self.engine.pending_mod_review():
+            return True
         if target_mode == "pure_sdk":
             self.on_status_msg("已切换至纯 SDK 兼容模式（静态地图索引已隔离）")
             if show_dialogs:
@@ -831,11 +855,49 @@ class VoiceAndMapSettingsDialog:
             self.on_status_msg("当前处于纯 SDK 兼容模式，请先切换至标准模式或智能兼容模式再重建索引")
             return
         started = self.engine.rebuild_map_index_async(allow_partial=self.cfg.allow_partial_map_index)
-        if not started:
+        if not started and not self.engine.pending_mod_review():
             self.on_status_msg("地图索引正在后台构建中...")
 
     def _on_cancel_map_build(self) -> None:
         self.engine.cancel_map_index_build()
+
+    def _on_clear_cache(self) -> None:
+        if str(self._clear_cache_btn["state"]) == tk.DISABLED:
+            return
+        self._clear_cache_btn.config(state=tk.DISABLED)
+        try:
+            if not messagebox.askyesno(
+                "清除缓存",
+                "清除缓存后，下次启动时将重新构建相关索引，可能需要额外时间。是否继续？",
+                parent=self.win,
+                default=messagebox.NO,
+            ):
+                return
+            try:
+                result = self.engine.clear_cache()
+            except CacheBusy as exc:
+                messagebox.showwarning("未清除缓存", str(exc), parent=self.win)
+                return
+            except OSError:
+                logger.exception("无法访问缓存目录")
+                messagebox.showerror("清除缓存失败", "请检查缓存目录的访问权限，详情见运行日志。", parent=self.win)
+                return
+
+            size = result.freed_bytes
+            space = f"{size / 1048576:.2f} MiB" if size >= 1048576 else f"{size:,} 字节"
+            summary = f"已清除 {len(result.removed)} 个文件，释放 {space}。"
+            self.on_status_msg(summary)
+            if result.failed:
+                summary += f"\n未清除 {len(result.failed)} 个文件，详情见运行日志。"
+            if result.removed:
+                summary += "\n请重启程序，相关索引将按当前设置重新构建。"
+                if self.cfg.map_compat_mode:
+                    summary += "\n纯 SDK 模式下，切回地图模式后才会建图。"
+            show = messagebox.showwarning if result.failed else messagebox.showinfo
+            show("清除缓存", summary, parent=self.win)
+        finally:
+            if self.win.winfo_exists():
+                self._clear_cache_btn.config(state=tk.NORMAL)
 
     def _on_export_diagnostics(self) -> None:
         prompt_export_diagnostics_ui(
@@ -864,7 +926,15 @@ class VoiceAndMapSettingsDialog:
             self.win.after(250, self._poll_map_build)
             return
 
-        if st.state == "building":
+        if self.engine.detected_env and self.engine.detected_env.needs_review:
+            self._map_progress_var.set(0.0)
+            self._map_status_var.set("有异常模组待确认，点击「重建地图索引」可重新选择。")
+            self._map_status_lbl.config(fg=COLOR_AMBER)
+        elif self.engine.map_index.is_loaded and self.engine.map_index.index_mode == "unverified_mods":
+            self._map_progress_var.set(100.0)
+            self._map_status_var.set(self._format_map_status())
+            self._map_status_lbl.config(fg=COLOR_AMBER)
+        elif st.state == "building":
             self._map_progress_var.set(st.progress_pct)
             self._map_status_var.set(f"后台构建中 ({st.progress_pct:.0f}%): {st.stage}")
             self._map_status_lbl.config(fg=FG_ACCENT)
@@ -902,6 +972,8 @@ class GreenLightWindow:
         self._diag_open = False
         self._settings_dlg: VoiceAndMapSettingsDialog | None = None
         self._wizard_dlg: FirstRunWizardDialog | None = None
+        self._review_open = False
+        self._review_after = time.monotonic() + 0.5
         self._hotkey_l_prev = False
         self._hotkey_s_prev = False
         self._last_map_task = 0
@@ -1840,7 +1912,9 @@ class GreenLightWindow:
             fr = self.engine.latest_frame
             deg = fr.degradation if fr is not None else None
             if idx.is_loaded:
-                if deg is not None:
+                if idx.index_mode == "unverified_mods":
+                    map_txt = "已忽略异常模组 · 地图未完全验证"
+                elif deg is not None:
                     map_txt = f"{_configured_mode_zh(eff_mode)} · {_overall_mode_zh(deg.overall_mode)}"
                 elif idx.is_partial_index:
                     map_txt = f"{_configured_mode_zh(eff_mode)} · 部分索引(隔离{len(idx.untrusted_sectors)}扇区)"
@@ -1874,7 +1948,36 @@ class GreenLightWindow:
             return "本地索引缺失"
         return reason or "索引未就绪"
 
+    def _review_mods(self) -> None:
+        # One owner across the main window, first-run wizard and map settings.
+        try:
+            env = self.engine.pending_mod_review()
+            if not env:
+                return
+            parent = self.root
+            for dialog in (self._wizard_dlg, self._settings_dlg):
+                if dialog and dialog.win.winfo_exists():
+                    parent = dialog.win
+                    break
+            choice = prompt_mod_review(parent, env.mod_issues)
+            if not self.engine.resolve_mod_review(env.review_key, choice):
+                return
+            if choice != "cancel":
+                try:
+                    self.cfg.save()
+                except OSError:
+                    messagebox.showwarning("无法保存选择", "本次选择已生效，请检查配置目录的写入权限。", parent=parent)
+            if self._settings_dlg and self._settings_dlg.win.winfo_exists():
+                self._settings_dlg._sync_compat_ui_state()
+            self._refresh_mode_indicators()
+            if choice == "cancel":
+                self._set_footer("已取消建图，可在「语音与地图」点击重建重新选择。")
+        finally:
+            self._review_open = False
+
     def _check_and_auto_rebuild_map_index(self) -> None:
+        if self.engine.pending_mod_review():
+            return
         if self.cfg.map_compat_mode:
             self._refresh_mode_indicators()
             self.driving_hud.set_system_notice("纯SDK兼容模式 · 红绿灯/绿波/限速可用", accent_color=HUD_AMBER)
@@ -1948,11 +2051,13 @@ class GreenLightWindow:
             self._last_map_task = st.task_id
             is_part = st.index_mode != "complete" or self.engine.map_index.is_partial_index
             tag_zh = "部分地图索引（谨慎自动降级）" if is_part else "完整地图索引"
+            if st.index_mode == "unverified_mods":
+                tag_zh = "已忽略异常模组，地图未完全验证 · "
             self._set_footer(
                 f"{tag_zh}重建完成 ({st.build_sec:.1f}s，信号灯路口 {st.traffic_light_prefab_count} 个)"
             )
             self.driving_hud.set_system_notice(
-                "部分地图索引已就绪 · 自动降级生效" if is_part else "地图索引已更新 · 已恢复导航路线预告",
+                tag_zh + "已就绪" if is_part else "地图索引已更新 · 已恢复导航路线预告",
                 accent_color=HUD_CYAN,
             )
             self._map_notice_clear_mono = now_mono + 3.5
@@ -2246,6 +2351,9 @@ class GreenLightWindow:
         now_mono = time.monotonic()
         self._poll_global_hotkeys()
         self._sync_map_build_notices(now_mono)
+        if now_mono >= self._review_after and not self._review_open and self.engine.pending_mod_review():
+            self._review_open = True
+            self.root.after_idle(self._review_mods)
         fr = self.engine.latest_frame
         if fr is not None:
             if self.driving_hud.is_active:

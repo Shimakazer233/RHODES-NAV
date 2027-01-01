@@ -29,7 +29,7 @@ from typing import Any, Callable, ContextManager
 from .config import PROJECT_ROOT
 from .diagnostics import sanitize_path, write_map_build_failure_report
 from .geometry import semaphore_direction_xz
-from .scs_archive import LayeredScsFs, MapTopologyCompatibilityError, ScsArchive
+from .scs_archive import AemArchiveError, LayeredScsFs, MapTopologyCompatibilityError, ScsArchive
 from .scs_map_parser import (
     PREFAB_TOPO_UNTRUSTED_MASK,
     TRAFFIC_LIGHT_SEMAPHORE_TYPES,
@@ -109,6 +109,17 @@ class DetectedEts2Env:
     map_fingerprint: str = ""
     notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    mod_issues: list[str] = field(default_factory=list)
+    review_key: str = ""
+    approved: bool = False
+
+    @property
+    def needs_review(self) -> bool:
+        return bool(self.review_key and not self.approved)
+
+    @property
+    def ignored_mods(self) -> list[str]:
+        return self.mod_issues if self.approved else []
 
 
 @dataclass
@@ -206,7 +217,9 @@ _PKG_NAME_RE = re.compile(r'package_name\s*:\s*"([^"]+)"', re.IGNORECASE)
 _COMPAT_VER_RE = re.compile(r'compatible_versions\[\]\s*:\s*"([^"]+)"', re.IGNORECASE)
 
 
-def _parse_game_log_active_mods(log_path: Path, errors: list[str] | None = None) -> tuple[str, str, list[tuple[str, str]]]:
+def _parse_game_log_active_mods(
+    log_path: Path, errors: list[str] | None = None, workshop_names: dict[str, str] | None = None,
+) -> tuple[str, str, list[tuple[str, str]]]:
     """Extract `(game_version, active_profile, ordered_active_mods)` preserving exact load order.
 
     Each entry in `ordered_active_mods` is `("local", mod_name)` or `("workshop", workshop_id)`
@@ -244,12 +257,18 @@ def _parse_game_log_active_mods(log_path: Path, errors: list[str] | None = None)
             expected = int(header.group(1)) if header else None
             seen.clear()
             ordered_mods.clear()
+            if workshop_names is not None:
+                workshop_names.clear()
             continue
         if "[mods] Active " not in line:
             continue
         m_wm = _WORKSHOP_MOD_LINE_RE.search(line)
         if m_wm:
             key = ("workshop", m_wm.group(1).strip())
+            if workshop_names is not None:
+                title = re.search(r"\(name:\s*(.+?)(?:,\s*(?:version|author):|\)\s*$)", line)
+                if title:
+                    workshop_names[key[1]] = title.group(1).strip()
             if key not in seen:
                 seen.add(key)
                 ordered_mods.append(key)
@@ -328,8 +347,8 @@ def _resolve_workshop_mod_packages(wdir: Path, game_version: str = "") -> list[P
             if not nm:
                 continue
             pkg_name = nm.group(1).strip()
-            if not pkg_name:
-                continue
+            if not pkg_name or Path(pkg_name).name != pkg_name or pkg_name in (".", ".."):
+                return []
             compat = [c.strip() for c in _COMPAT_VER_RE.findall(body) if c.strip()]
             if not compat:
                 if pkg_name not in universal_pkgs:
@@ -381,7 +400,7 @@ def _archive_signature(path: Path, size: int) -> str:
         if magic[:2] == b"PK":
             stream.seek(max(0, size - 65557))
             tail = stream.read()
-            end = tail.rfind(b"PK\\x05\\x06")
+            end = tail.rfind(b"PK\x05\x06")
             if end >= 0 and len(tail) >= end + 22:
                 directory_size, offset = struct.unpack_from("<II", tail, end + 12)
                 if offset + directory_size <= size and offset != 0xFFFFFFFF:
@@ -420,12 +439,11 @@ def _fingerprint_archive_entry(p: Path) -> list[Any]:
         children.sort()
         for name in sorted(names):
             path = Path(folder) / name
-            if path.suffix.lower() not in {".sii", ".sui", ".ppd", ".base", ".mbd", ".aux", ".data"}:
-                continue
             st = path.stat()
             rel = path.relative_to(p).as_posix().lower()
             digest.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}|".encode())
-            digest.update(_archive_signature(path, st.st_size).encode())
+            if path.suffix.lower() in {".sii", ".sui", ".ppd", ".base", ".mbd", ".aux", ".data", ".zip", ".scs"}:
+                digest.update(_archive_signature(path, st.st_size).encode())
     return [identity, "dir", digest.hexdigest()]
 
 
@@ -521,20 +539,81 @@ def _discover_map_dlc_archives(
     return matched
 
 
+def _discover_mods(
+    env: DetectedEts2Env, ordered_mods: list[tuple[str, str]], workshop_names: dict[str, str],
+) -> list[list[Any]]:
+    """Preflight every active third-party package. Only successfully opened layers enter the map."""
+    identities = []
+    if not env.game_dir or not env.docs_dir:
+        return identities
+    local = env.docs_dir / "mod"
+    workshop = env.game_dir.parent.parent / "workshop" / "content" / "227300"
+    for kind, value in ordered_mods:
+        if Path(value).name != value or value in (".", ".."):
+            env.errors.append("invalid_mod_path")
+            continue
+        label = value
+        if kind == "workshop" and value in workshop_names:
+            label = f"{value} ({workshop_names[value]})"
+        root = workshop / value if kind == "workshop" else local / value
+        identities.append([kind, str(root)])
+        try:
+            if kind == "local":
+                choices = [local / f"{value}.scs", local / f"{value}.zip", root]
+                package = next((p for p in choices if p.exists()), None)
+                if package is None:
+                    env.mod_issues.append(f"missing_local_mod:{label}")
+                    continue
+                packages = [package]
+            else:
+                if not root.exists():
+                    env.mod_issues.append(f"missing_workshop_mod:{label}")
+                    continue
+                versions = root / "versions.sii"
+                if versions.is_file():
+                    identities.append(_fingerprint_archive_entry(versions))
+                packages = _resolve_workshop_mod_packages(root, env.game_version)
+                if not packages:
+                    identities.append(_fingerprint_archive_entry(root))
+                    env.mod_issues.append(f"empty_workshop_mod:{label}")
+                    continue
+        except OSError as exc:
+            env.mod_issues.append(f"mod_unreadable:{label} ({type(exc).__name__})")
+            continue
+
+        for path in packages:
+            name = f"workshop:{value}/{path.name}" if kind == "workshop" else f"local:{path.name}"
+            display = f"{label} / {path.name}" if kind == "workshop" else path.name
+            try:
+                identities.append(_fingerprint_archive_entry(path))
+                with ScsArchive(path):
+                    pass
+            except AemArchiveError:
+                env.mod_issues.append(f"aem_archive:{display}")
+            except Exception as exc:
+                env.mod_issues.append(f"mod_open_failed:{display} ({type(exc).__name__})")
+            else:
+                env.archives.append(path)
+                env.active_mods.append(name)
+    return identities
+
+
 def detect_ets2_environment(
     *,
     game_dir_override: str = "",
     docs_dir_override: str = "",
     dlc_cache_path: Path | None = None,
+    approved_mod_environment: str = "",
 ) -> DetectedEts2Env:
     """Auto-detect ETS2 install, active docs/profile, map DLCs (by content), and active mods."""
     env = DetectedEts2Env()
     env.game_dir = _find_ets2_game_dir(game_dir_override)
     env.docs_dir = _find_ets2_docs_dir(docs_dir_override)
 
+    workshop_names: dict[str, str] = {}
     if env.docs_dir is not None:
         log_path = env.docs_dir / "game.log.txt"
-        ver, prof, ordered_mods = _parse_game_log_active_mods(log_path, env.errors)
+        ver, prof, ordered_mods = _parse_game_log_active_mods(log_path, env.errors, workshop_names)
         env.game_version = ver
         env.active_profile = prof
     else:
@@ -559,62 +638,32 @@ def detect_ets2_environment(
             )
         )
 
-    # Resolve active mods (highest priority, applied in exact game.log interleaved load order)
-    mod_dir = (env.docs_dir / "mod") if env.docs_dir is not None else None
-    ws_root = (
-        (env.game_dir.parent.parent / "workshop" / "content" / "227300")
-        if env.game_dir is not None
-        else None
-    )
-    for m_kind, m_val in ordered_mods:
-        if m_kind == "local" and mod_dir is not None:
-            mounted_local: Path | None = None
-            for cand in (
-                mod_dir / f"{m_val}.scs",
-                mod_dir / f"{m_val}.zip",
-                mod_dir / m_val,
-            ):
-                if cand.exists():
-                    mounted_local = cand
-                    break
-            if mounted_local is not None:
-                archives.append(mounted_local)
-                env.active_mods.append(f"local:{mounted_local.name}")
-            else:
-                env.notes.append(f"missing_local_mod:{m_val}")
-        elif m_kind == "workshop" and ws_root is not None:
-            wdir = ws_root / m_val
-            if not wdir.exists():
-                env.notes.append(f"missing_workshop_mod:{m_val}")
-                continue
-            try:
-                pkgs = _resolve_workshop_mod_packages(wdir, env.game_version)
-            except OSError as exc:
-                env.errors.append(f"workshop_unreadable:{type(exc).__name__}")
-                continue
-            if not pkgs:
-                env.notes.append(f"empty_workshop_mod:{m_val}")
-                continue
-            for cand in pkgs:
-                archives.append(cand)
-                env.active_mods.append(f"workshop:{m_val}/{cand.name}")
-
+    # Only third-party layers participate in consent. Base/DLC failures remain fatal.
     env.archives = archives
-
-    # Compute deterministic fingerprint of game version + ordered archives (including dir mods)
-    env.errors.extend(note for note in env.notes if note.startswith(
-        ("missing_", "empty_workshop_mod", "dlc_stat_error", "dlc_probe_fallback")
-    ))
+    env.errors.extend(note for note in env.notes if note.startswith(("dlc_stat_error", "dlc_probe_fallback")))
     fp_items: list[Any] = [
-        env.game_version, env.active_profile, INDEX_SCHEMA_VERSION, PARSER_VERSION,
-        ordered_mods, env.active_mods, env.errors,
+        env.game_version, env.active_profile, INDEX_SCHEMA_VERSION, PARSER_VERSION, ordered_mods,
     ]
-    for p in archives:
+    for path in archives:
         try:
-            fp_items.append(_fingerprint_archive_entry(p))
+            fp_items.append(_fingerprint_archive_entry(path))
         except OSError as exc:
-            env.errors.append(f"archive_unreadable:{p.name}:{type(exc).__name__}")
-    env.map_fingerprint = hashlib.sha256(json.dumps(fp_items).encode("utf-8")).hexdigest()[:20]
+            env.errors.append(f"archive_unreadable:{path.name}:{type(exc).__name__}")
+
+    has_game_archives = bool(archives)
+    identities = _discover_mods(env, ordered_mods, workshop_names)
+    env.notes.extend(env.mod_issues)
+    fp_items.extend(["mod-review-v1", identities, env.active_mods, env.notes, env.errors])
+    identity = hashlib.sha256(json.dumps(fp_items).encode()).hexdigest()
+    if env.mod_issues:
+        if not env.errors and env.game_dir and has_game_archives:
+            env.review_key = identity
+            env.approved = approved_mod_environment == identity
+        if not env.approved:
+            env.errors.extend(env.mod_issues)
+        else:
+            identity = hashlib.sha256(("approved:" + identity).encode()).hexdigest()
+    env.map_fingerprint = identity[:20]
     return env
 
 
@@ -943,6 +992,8 @@ class MapIndexBuilder:
                 except OSError:
                     pass
 
+            if detected.needs_review:
+                raise ValueError("mod_review_required:" + ",".join(detected.mod_issues[:5]))
             if detected.errors:
                 raise ValueError("map_environment_unverified:" + ",".join(detected.errors[:5]))
             stage_code = "mount_archives"
@@ -1910,6 +1961,9 @@ class MapIndexBuilder:
                     index_mode = "partial_isolated" if has_partial_taint else "complete"
 
                     build_warnings: list[str] = []
+                    if detected.ignored_mods:
+                        index_mode = "unverified_mods"
+                        build_warnings.append(f"已按用户选择忽略 {len(detected.ignored_mods)} 个异常模组，地图未完全验证")
                     for iss in fs.issues:
                         if iss.is_encrypted and iss.fallback_used:
                             build_warnings.append(
@@ -1919,7 +1973,7 @@ class MapIndexBuilder:
                             build_warnings.append(
                                 f"加密辅助文件 [{iss.mod_name}]/{iss.inner_path} 已隔离（无低优先级同名文件，不影响核心路网拓扑）"
                             )
-                    if index_mode == "partial_isolated":
+                    if has_partial_taint:
                         build_warnings.append(
                             f"已生成部分隔离索引（可信扇区 {sectors_built}/{len(base_files)}，隔离扇区 {untrusted_sector_count}，"
                             f"不可信路口 {prefabs_topo_untrusted}，配时不可信 {prefabs_timing_untrusted}，不可信道路 {untrusted_road_count}，"
@@ -1929,6 +1983,7 @@ class MapIndexBuilder:
                     integrity_summary = {
                         "index_mode": index_mode,
                         "partial_policy": partial_policy,
+                        "ignored_mods": detected.ignored_mods,
                         "unknown_override_risk": unknown_override_risk,
                         "speed_sign_integrity": speed_sign_integrity,
                         "encrypted_archives_count": len(fs.encrypted_archives_detected),

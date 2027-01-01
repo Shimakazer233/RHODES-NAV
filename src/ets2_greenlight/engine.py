@@ -38,6 +38,7 @@ from .green_wave_logger import GreenWaveDebugLogger
 from .highway_exit import HighwayExitController
 from .highway_exit_logger import HighwayExitDiagLogger
 from .map_builder import DetectedEts2Env, MapBuildStatus, MapIndexBuilder, detect_ets2_environment, sdk_session_key
+from .map_cache import CacheBusy, CleanupResult, clear_map_cache, is_local_index
 from .map_index import MapIndex
 from .matcher import LaneTrafficLightMatcher
 from .models import ChannelStatus, EngineFrame, TimingEstimate, TollAdvice
@@ -79,6 +80,7 @@ class CoreEngine:
         self.cfg = config
         self.session_id = uuid.uuid4().hex[:8]
         self._lock = threading.RLock()
+        self._cache_lock = threading.Lock()
 
         self.telemetry_reader = telemetry_reader or TelemetryReader(
             heartbeat_timeout_sec=self.cfg.heartbeat_timeout_sec
@@ -167,6 +169,7 @@ class CoreEngine:
         self._last_audio_event: dict[str, Any] | None = None
         self._listeners: list[Callable[[EngineFrame], None]] = []
         self._auto_rebuild_attempted: bool = False
+        self._dismissed_mod_review = ""
         self._map_index_injected: bool = map_index is not None
 
         self._stop_event = threading.Event()
@@ -328,9 +331,12 @@ class CoreEngine:
 
     def _detect(self) -> DetectedEts2Env:
         try:
-            return detect_ets2_environment(
-                game_dir_override=self.cfg.ets2_game_dir, docs_dir_override=self.cfg.ets2_docs_dir,
-            )
+            # Environment detection can rewrite the DLC scan cache outside the sampling lock.
+            with self._cache_lock:
+                return detect_ets2_environment(
+                    game_dir_override=self.cfg.ets2_game_dir, docs_dir_override=self.cfg.ets2_docs_dir,
+                    approved_mod_environment=self.cfg.approved_mod_environment,
+                )
         except OSError as exc:
             return DetectedEts2Env(errors=[f"environment_io:{type(exc).__name__}"])
 
@@ -373,6 +379,7 @@ class CoreEngine:
                 self._invalidate_session()
             if changed:
                 self._auto_rebuild_attempted = False
+                self._dismissed_mod_review = ""
             self.detected_env = env
             generation = self._map_generation
         index = None if self.cfg.map_compat_mode else self._load_index(env)
@@ -451,6 +458,7 @@ class CoreEngine:
             self._map_generation += 1
             generation = self._map_generation
             self.map_builder.cancel()
+            self._dismissed_mod_review = ""
             self.cfg.map_runtime_mode = mode
             self.cfg.map_compat_mode = mode == "pure_sdk"
             self._session_pending = False
@@ -482,6 +490,39 @@ class CoreEngine:
     def set_map_compat_mode(self, enabled: bool) -> tuple[bool, str]:
         """Backward-compatible wrapper mapping `True -> pure_sdk`, `False -> standard`."""
         return self.set_map_runtime_mode("pure_sdk" if enabled else "standard")
+
+    def pending_mod_review(self) -> DetectedEts2Env | None:
+        with self._lock:
+            env = self.detected_env
+            if (self.cfg.map_compat_mode or self._session_pending or self._stop_event.is_set()
+                    or not env or not env.needs_review or env.review_key == self._dismissed_mod_review
+                    or self.map_builder.status.state == "building"):
+                return None
+            return env
+
+    def resolve_mod_review(self, review_key: str, choice: str) -> bool:
+        """Apply the answer only to the displayed batch. Re-probe before any cache use or build."""
+        with self._lock:
+            env = self.pending_mod_review()
+            if env is None or env.review_key != review_key:
+                return False
+            if choice == "cancel":
+                self._dismissed_mod_review = review_key
+                return True
+            if choice == "pure_sdk":
+                self.set_map_runtime_mode("pure_sdk")
+                return True
+            if choice != "ignore":
+                raise ValueError("invalid_mod_choice")
+            self.cfg.approved_mod_environment = review_key
+            self._dismissed_mod_review = review_key
+            self._auto_rebuild_attempted = False
+        if self._watch_thread:
+            self._watch_wake.set()
+        else:
+            self.refresh_environment()
+            self.maybe_auto_rebuild_map_index()
+        return True
 
     def needs_map_index_rebuild(self) -> tuple[bool, str]:
         """Return `(True, reason)` when local map index is missing or stale vs current ETS2 install."""
@@ -596,6 +637,10 @@ class CoreEngine:
                 self.speed_assist.reset()
             self.detected_env = env
             self._session_pending = False
+            if env and env.needs_review:
+                self._dismissed_mod_review = ""
+                self._install_index(MapIndex(load_error="mod_review_required"))
+                return False
             self._install_index(MapIndex(load_error="rebuilding_swap"))
             started = self.map_builder.build_async(
                 env=env, allow_partial=partial, on_progress=on_progress, swap_guard=guard, on_done=finished,
@@ -611,6 +656,33 @@ class CoreEngine:
             self.map_builder.cancel()
             if self.map_index.load_error == "rebuilding_swap":
                 self._install_index(MapIndex(load_error="cancelled_by_user"))
+
+    def clear_cache(self) -> CleanupResult:
+        """Release idle readers under the same lock used by sampling and index publication."""
+        if not self._cache_lock.acquire(blocking=False):
+            raise CacheBusy("正在检测地图环境或清理缓存，请稍后再试。")
+        try:
+            with self._lock:
+                if self.map_builder.status.state == "building" or self.toll.store.workers or self._session_pending:
+                    raise CacheBusy("正在构建或校验地图索引、收费站数据，请稍后再试。")
+                local = is_local_index(self._map_db_path)
+                loaded = local and self.map_index.backend_kind == "sqlite" and not self._map_index_injected
+                if loaded and self._latest_frame and self._latest_frame.telemetry.is_valid_driving_data:
+                    raise CacheBusy("驾驶中正在使用地图索引，请暂停游戏后再试。")
+
+                self._map_generation += 1
+                if loaded:
+                    self._install_index(MapIndex(load_error="缓存已清除，请重启程序"))
+                try:
+                    result = clear_map_cache()
+                finally:
+                    if loaded and self._map_db_path.exists():
+                        self._install_index(self._load_index(self.detected_env))
+                if local and self._map_db_path.name in result.removed:
+                    self._auto_rebuild_attempted = True
+                return result
+        finally:
+            self._cache_lock.release()
 
     def test_voice(
         self,

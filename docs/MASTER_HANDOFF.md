@@ -16,7 +16,7 @@
 
 ## 当前状态与交接入口
 
-**2027-01-01 · v1.5.0-beta 已发布。** 附注标签指向 [main 合并提交 `b2c633a`](https://github.com/Shimakazer233/RHODES-NAV/commit/b2c633a1282afb98c2d3004c83aebf116af80177)。本次需手动下载安装，后续可使用内置更新器。已按授权复用签名候选。自动同步完成分支、标签、发行说明与校验文件后，因上传缓慢改用浏览器补齐三份附件。两平台各四份附件匿名下载均为 HTTP 200，与原件逐字节一致，正式客户端验签通过。本机 Gitee 匿名 API 轮询触发限流，同版在线查询返回 HTTP 403。
+**2027-01-01 · v1.5.0-beta 已发布。** 附注标签指向 [main 合并提交 `b2c633a`](https://github.com/Shimakazer233/RHODES-NAV/commit/b2c633a1282afb98c2d3004c83aebf116af80177)。本次需手动下载安装，后续可使用内置更新器。已按授权复用签名候选。自动同步完成分支、标签、发行说明与校验文件后，因上传缓慢改用浏览器补齐三份附件。两平台各四份附件匿名下载均为 HTTP 200，与原件逐字节一致，正式客户端验签通过。[自动同步复核](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/53097364002)成功，四项摘要一致，`signature_verified=true`。本机 Gitee 匿名 API 轮询触发限流，同版在线查询返回 HTTP 403。
 
 [GitHub 发行页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [Gitee 发行页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [手动升级说明](releases/v1.5.0-beta.md) · [公开发行验收](testing/V1.5.0_UPDATER_TEST_REPORT.md#公开发行验收)
 

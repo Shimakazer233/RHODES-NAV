@@ -4,6 +4,7 @@ Extract trusted plaza movements from the effective resource layers, off the SDK 
 
 from __future__ import annotations
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -14,7 +15,9 @@ from . import scs_map_parser as parser
 from .map_builder import i64_to_u64 as unsigned, u64_to_i64 as signed
 from .scs_archive import LayeredScsFs
 
-SIDE_VERSION = 3
+logger = logging.getLogger(__name__)
+# v3 could miss an ambiguous command when checking duplicate definitions.
+SIDE_VERSION = 4
 TOLL = {"toll_start", "toll_end", "toll_onetime", "_pay_toll"}
 WEIGHT = {"weigh_req", "weigh_check"}
 SCHEMA = """
@@ -39,14 +42,80 @@ CREATE TABLE action(uid INTEGER, ordinal INTEGER, token TEXT, overrides TEXT,
 """
 
 
+_STRING = r'"(?:\\.|[^"\\])*"'
+_COMMENTS = re.compile(rf'{_STRING}|//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/')
+_ACTION_HEADER = re.compile(rf'{_STRING}|\btrigger_action\s*:\s*trig_action\.(\w+)\b')
+_ACTION_BODY = re.compile(r'\s*\{((?:' + _STRING + r'|[^"{}])*)\}')
+_COMMAND = re.compile(rf'{_STRING}|@include\b|\bcommand\s*:\s*(?:"(\w+)"(?=\s|$))?')
+
+
 def parse_actions(raw):
     text = raw.decode("utf8", errors="replace")
-    text = re.sub(r"(?m)^\s*(?:#|//).*", "", text)
-    for token, body in re.findall(r"trigger_action\s*:\s*trig_action\.(\w+)\s*\{([^}]*)}", text):
-        command = re.search(r'command\s*:\s*"(\w+)"', body)
-        if command:
-            defaults = re.findall(r"(?m)^\s*((?:num|str)_params)\[\]\s*:\s*([^\r\n]+)", body)
-            yield token, command[1], json.dumps(defaults)
+    # Keep quoted display text opaque, including braces and comment markers.
+    text = _COMMENTS.sub(lambda match: match[0] if match[0].startswith('"') else " ", text)
+    for match in _ACTION_HEADER.finditer(text):
+        token = match[1]
+        if not token:
+            continue
+        block = _ACTION_BODY.match(text, match.end())
+        if not block:
+            yield token, None, "[]"
+            continue
+        body = block[1]
+        commands = [m[1] for m in _COMMAND.finditer(body) if not m[0].startswith('"')]
+        # Missing, multiple or indirectly included commands cannot establish pure HUD semantics.
+        command = commands[0] if len(commands) == 1 else None
+        defaults = re.findall(r"(?m)^\s*((?:num|str)_params)\[\]\s*:\s*([^\r\n]+)", body)
+        yield token, command, json.dumps(defaults)
+
+
+@dataclass(frozen=True)
+class ActionDefinition:
+    command: str | None
+    source: int
+    location: str
+    defaults: str
+
+
+def _load_actions(db, fs, effective):
+    groups = defaultdict(list)
+    for name in sorted(fs.list_dir_merged("def/world")[1]):
+        if not (name.startswith("trigger_action") and name.endswith(".sii")):
+            continue
+        path = "def/world/" + name
+        src, data, archive = effective(path)
+        if data is None:
+            continue
+        location = f"{archive}/{path}"
+        for token, command, defaults in parse_actions(data):
+            groups[token].append(ActionDefinition(command, src, location, defaults))
+
+    definitions = {}
+    merged = []
+    rejected = []
+    for token, group in sorted(groups.items()):
+        if len(group) > 1:
+            sources = sorted(f"{item.location} ({item.command or 'unknown'})" for item in group)
+            detail = f"{token}: {', '.join(sources)}"
+            if not all(item.command == "hud_message" for item in group):
+                rejected.append(detail)
+                continue
+            merged.append(detail)
+        # Only the command affects toll classification. Preserve a reproducible
+        # source/defaults pair for equivalent HUD definitions, even in one file.
+        item = min(group, key=lambda entry: (entry.location, entry.defaults))
+        if item.command is not None:
+            definitions[token] = item.command
+            db.execute(
+                "INSERT INTO action_def VALUES(?,?,?,?)",
+                (token, item.command, item.source, item.defaults),
+            )
+
+    if merged:
+        logger.info("收费附表合并 %d 组重复动作，全部为纯 HUD 消息：%s", len(merged), " | ".join(merged))
+    if rejected:
+        raise ValueError("duplicate effective trigger action，拒绝非纯 HUD 或语义不明的重复定义：" + " | ".join(rejected))
+    return definitions
 
 
 def build_side(index, archives, dest, cancel, *, allow_partial=False):
@@ -98,27 +167,17 @@ def populate(db, index, fs, cancel):
                 if arc.is_encrypted(path):
                     stats["isolated"] += 1
                     db.execute("INSERT INTO unavailable VALUES(?)", (path,))
-                    return None, None
+                    return None, None, arc.path.name
                 data = arc.read_bytes(path)
                 if not data:
                     raise ValueError("empty effective resource")
                 source = db.execute(
                     "INSERT INTO source(layer,path) VALUES(?,?)", (layer, path)
                 ).lastrowid
-                return source, data
+                return source, data, arc.path.name
         raise ValueError("missing effective resource " + path)
 
-    definitions = {}
-    for name in fs.list_dir_merged("def/world")[1]:
-        if name.startswith("trigger_action") and name.endswith(".sii"):
-            src, data = effective("def/world/" + name)
-            if data is None:
-                continue
-            for token, command, defaults in parse_actions(data):
-                if token in definitions:
-                    raise ValueError("duplicate effective trigger action " + token)
-                definitions[token] = command
-                db.execute("INSERT INTO action_def VALUES(?,?,?,?)", (token, command, src, defaults))
+    definitions = _load_actions(db, fs, effective)
 
     sql = index._conn.execute
     attrs = {
@@ -178,7 +237,7 @@ def populate(db, index, fs, cancel):
             continue
         if cancel.is_set():
             raise InterruptedError
-        sector_id, data = effective("map/europe/" + name)
+        sector_id, data, _ = effective("map/europe/" + name)
         if data is None:
             raise ValueError("unexpected unreadable sector")
         stats["sectors"] += 1
@@ -194,7 +253,7 @@ def populate(db, index, fs, cancel):
                 stats["blocked"] += 1
                 continue
             if path not in ppds:
-                src, raw = effective(path)
+                src, raw, _ = effective(path)
                 if raw is None:
                     raise ValueError("unverified PPD")
                 ppds[path] = src, parser.parse_ppd(raw)

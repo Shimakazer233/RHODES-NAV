@@ -16,6 +16,10 @@ from .map_index import MapIndex
 from .geometry import angle_between_xz_deg
 from .toll_data import signed, unsigned, SIDE_VERSION, build_side
 
+logger = logging.getLogger(__name__)
+
+DISPLAY_ONLY = frozenset({"lateral", "lateral_diverging", "reacquiring"})
+
 
 def resolve(first, last, road):
     common = set(first) & set(last)
@@ -186,8 +190,27 @@ class PositionGate:
         self.count = 0
         self.previous_road = None
         self.hint = None
+        self.window = None
+        self.lateral_anchor = None
 
-    def check(self, index, args, y, now):
+    def _can_track_display(self, index, previous, edge, attrs):
+        """Only follow a small excursion on the same unique, directed motorway curve."""
+        w = self.window
+        if (
+            not previous or previous.best_abs_idx != w.best_abs_idx
+            or self.previous_road != edge or not attrs or attrs[0] < 4 or attrs[1] < 2
+            or w.proj_t <= previous.proj_t or w.best_ang > 12
+            or any(self.route.count(node) != 1 for node in edge)
+            or not index.line(*edge, attrs[3])
+        ):
+            return False
+        if self.lateral_anchor is None:
+            if self.count < 3 or previous.best_lat > 12:
+                return False
+            self.lateral_anchor = previous.best_lat
+        return w.best_lat - self.lateral_anchor <= 1.2 and w.best_lat - previous.best_lat <= 0.4
+
+    def check(self, index, args, y, now, *, track_display=False):
         hint, last, road = self.hint, self.last, self.previous_road
         nodes, x, z, fx, fz = args
         key = tuple(n.node_uid for n in nodes)
@@ -199,12 +222,13 @@ class PositionGate:
         if len(key) < 2 or y is None or not math.isfinite(y):
             self.reset()
             return "missing_pose"
+        previous = self.window
         w = index._project_truck_route_window(*args, track_key="pose")
         self.window = w
         if w.in_untrusted_sector:
             self.reset()
             return "untrusted_sector"
-        if w.error_reason or w.best_lat > 12 or w.best_ang > 45:
+        if w.error_reason or not math.isfinite(w.best_lat) or not 0 <= w.best_ang <= 45:
             return self.reject(now, key, last, road, "pose")
         expected = interpolate(index, w)
         if expected is None or not math.isfinite(expected) or abs(y - expected) > 2:
@@ -212,19 +236,23 @@ class PositionGate:
             return "height"
         i = w.best_abs_idx
         edge = key[i : i + 2]
+        attrs = index.get_directional_road_attrs(*edge)
+        tracking = w.best_lat > 12 or self.lateral_anchor is not None
+        if tracking and not (track_display and self._can_track_display(index, previous, edge, attrs)):
+            return self.reject(now, key, last, road, "pose")
         if self.last is not None:
             last_i, lx, lz = self.last
             if not 0 <= i - last_i <= 2 or math.hypot(x - lx, z - lz) > 12:
                 self.reset()
                 return "jump"
-        for other in index.nearby(x, z):
+        for other in index.nearby(x, z, radius=max(14, w.best_lat + 1.5)):
             if other is None:
                 self.reset()
                 return "untrusted_neighbor"
             if other.key == edge:
                 continue
             if other.error(x, y, z, fx, fz) <= w.best_lat + 1.5:
-                if continuation(index, key, i, other, self.last, x, z):
+                if not tracking and continuation(index, key, i, other, self.last, x, z):
                     continue
                 return self.reject(now, key, last, road, "competing")
         if self.previous_road and self.previous_road != edge:
@@ -233,11 +261,20 @@ class PositionGate:
                 self.reset()
                 return "discontinuous"
         self.last = (i, x, z)
-        if index.get_directional_road_attrs(*edge):
+        if w.best_lat > 12:
+            # Never count a display-only observation toward normal admission.
+            self.count = 0
+            if w.best_lat > previous.best_lat and w.best_ang >= previous.best_ang:
+                return "lateral_diverging"
+            return "lateral"
+        if attrs:
             self.previous_road = edge
         self.count += 1
         if self.count >= 3 and self.previous_road:
+            self.lateral_anchor = None
             return ""
+        if tracking:
+            return "reacquiring"
         if hint and self.last:
             stamp, route, previous, edge = hint
             pos = self.last[0]
@@ -366,11 +403,11 @@ class TollIndex(MapIndex):
             result.append(Road((b, a), q, p))
         return result
 
-    def nearby(self, x, z):
+    def nearby(self, x, z, *, radius=14):
         for (uid,) in self.side.execute(
             """SELECT uid FROM vicinity WHERE minx<=? AND maxx>=?
             AND minz<=? AND maxz>=?""",
-            (x + 14, x - 14, z + 14, z - 14),
+            (x + radius, x - radius, z + radius, z - radius),
         ):
             roads = self.roads(uid)
             if roads is None:
@@ -490,8 +527,15 @@ class TollIndex(MapIndex):
             return "branch_conflict"
         return "" if choice == dest and self.observations >= 3 else "branch_wait"
 
-    def locate(self, now, args, y):
-        reason = self.gate.check(self, args, y, now)
+    def locate(self, now, args, y, *, track_display=False):
+        reason = self.gate.check(self, args, y, now, track_display=track_display)
+        if reason in DISPLAY_ONLY:
+            # Re-scan the live corridor, including topology, isolation and fork checks.
+            hit, blocked = self.scan(self.gate.window, now, args[1:3])
+            if blocked or not hit or hit.branch:
+                self.reset_pose()
+                return None, blocked or "branch_wait"
+            return hit, reason
         if reason:
             self.fork = None
             return None, reason
@@ -619,21 +663,28 @@ class TollStore:
         index = None
         dest = path.with_suffix(".toll.sqlite")
         temp = dest.with_name(dest.name + "." + uuid.uuid4().hex + ".tmp")
+        stage = "主地图校验"
         try:
             index = TollIndex.load_runtime(path, env)
             if not index.is_loaded:
-                raise ValueError("主地图校验失败")
+                raise ValueError(f"主地图校验失败 {index.load_error}")
+            stage = "缓存校验"
             try:
                 index.validate(dest, allow_partial)
-            except (sqlite3.Error, ValueError, OSError):
+            except (sqlite3.Error, ValueError, OSError) as exc:
                 with self.lock:
                     if cancel.is_set():
                         return
                     self.state = "building"
+                if dest.exists():
+                    logger.info("收费附表缓存校验失败，重新构建 %s: %s", type(exc).__name__, exc)
+                stage = "构建临时库"
                 build_side(index, env.archives, temp, cancel, allow_partial=allow_partial)
+                stage = "临时库校验"
                 index.validate(temp, allow_partial)
             if cancel.is_set():
                 return
+            stage = "环境复核"
             current = self.detect()
             with self.lock:
                 if cancel.is_set():
@@ -646,7 +697,9 @@ class TollStore:
                     self.state = "stale"
                     return
                 if temp.exists():
+                    stage = "发布"
                     temp.replace(dest)
+                stage = "只读挂载"
                 index.attach(dest)
                 self.index = index
                 index = None
@@ -655,7 +708,7 @@ class TollStore:
             with self.lock:
                 if not cancel.is_set():
                     self.state = "failed"
-                    logging.getLogger(__name__).warning("收费附表加载失败 %s", type(exc).__name__)
+                    logger.warning("收费附表加载失败 %s [%s] %s", type(exc).__name__, stage, exc)
         finally:
             if index:
                 index.close()

@@ -4,6 +4,14 @@
 
 ---
 
+## [1.5.3-beta] - 2027-01-02
+
+[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [版本说明](v1.5.3-beta.md) · [构建与验收](../versions/v1.5.3-beta/HANDOFF.md)
+
+- 修复部分 ProMods 地图组合因重复纯 HUD 消息动作导致的收费站建库失败，汇总来源和处理原因。收费、称重、混合及未知语义的冲突仍受保护。旧收费附表按需升级至 v4。
+- 分离图标显示与语音防重复状态。连续性证据充分时，短暂定位失配后允许恢复同站图标，已完成的播报不会重复。
+- 源码版同站实驾通过，Windows x64 便携包已完成本地验签和旧版配置迁移验证，打包版实驾待验。
+
 ## [1.5.2-beta] - 2027-01-01
 
 [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) · [Gitee 发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.2-beta) · [玩家升级说明](v1.5.2-beta.md) · [验收记录](../versions/v1.5.2-beta/HANDOFF.md)

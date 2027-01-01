@@ -145,7 +145,7 @@ class TestDiagnosticsAndEncryptedMods(unittest.TestCase):
                     pass
 
     def test_version_is_current_release(self) -> None:
-        self.assertEqual(__version__, "1.5.2-beta")
+        self.assertEqual(__version__, "1.5.3-beta")
 
     def test_rotating_persistent_log_with_traceback_redaction_and_headless_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as td:

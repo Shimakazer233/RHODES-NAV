@@ -16,6 +16,10 @@
 
 ## 当前状态与交接入口
 
+**2027-01-02 · v1.5.3-beta 签名发行包已完成，打包版待实驾。** 四件套位于 `dist/candidate-20270102-v153-signed-6df1781a/`，ZIP SHA-256 为 `6df1781ad790bd985b0d438dd352d0436f537af80c3b7e6acd1bf4d4d6154272`。成品核实两项修复均已打入，完整回归 312 项通过。新版 EXE 自检、签名验证与旧版三种地图模式配置载入通过，隔离升级 `healthy`，冲突 0。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [构建与验收](versions/v1.5.3-beta/HANDOFF.md) · [版本说明](releases/v1.5.3-beta.md)
+
+**2027-01-02 · v1.5.3-beta 收费站兼容性修复，源码版法国同站实驾通过。** 欧洲 2.85 和大草原 1.7.1 的重复 HUD 消息曾使 v1.5.2-beta 建库失败。现在核对整组生效声明，仅合并全部明确为 `hud_message` 的重复动作。日志汇总合并来源，拒绝时记录具体原因。收费附表 v3 首次启用按需重建为 v4，主地图仍为 2.3 / v6。第二项修复分离图标显示状态和语音 `spoken` 锁，短暂横向失配可在连续性证据成立时恢复图标，向外发散、竞争道路、分岔、改道、高度、航向和隔离区仍撤销。四组实包共 16 次生命周期验证均进入 `ready`。故障轨迹回放覆盖两次短失配与恢复。用户确认同站同方向实驾通过，770.13 m 请求显示，连续可见 293 帧，0.91 m 因 `inside` 收起，语音完整播放一次。本趟定位稳定，未触发迟滞。`road_offset` 证据不足，暂不作为补偿量。绕行静默、节点接缝和跨隔离区恢复待实驾。[实驾与回放边界](versions/v1.5.3-beta/HANDOFF.md#旧版升级与验证边界) · [动作专项测试](../tests/test_toll_actions.py) · [显示迟滞测试](../tests/test_toll_display.py)
+
 **2027-01-01 · v1.5.2-beta 已完成裁剪与回归。** 仅保留手动清缓存、用户确认跳过异常模组。基准 `aac5070`，智能兼容与纯 SDK 沿用 v1.5.1。未知区域扩展延期。主套件 263 项及收费独立 12、19 项全部通过。[最终范围](versions/v1.5.2-beta/DEVELOPMENT_PLAN.md) · [本版交接与验收](versions/v1.5.2-beta/HANDOFF.md) · [玩家说明](releases/v1.5.2-beta.md)
 
 **模组选择。** 已确认的相同环境按 `approved_mod_environment` 复用。忽略后标记 `unverified_mods`，有效归档与收费附表保持一致。错误忽略可能导致识别偏差。早期 Lightfix 缺包与 AEM 打开失败发生在不同阶段，原始调查保存在本地 `docs/research/AEM_COMPATIBILITY_INVESTIGATION.md`。实包待验证。
@@ -111,6 +115,8 @@ RHODES NAV 是本机 Windows x64 上的 ETS2 轻量驾驶辅助，当前离线�
 - Windows 隔离副本执行 `python -B -X utf8 -m unittest discover -s tests`，249 项通过，含新增 8 项。测试使用完整内置语音资源。Tk 销毁时仍有历史线程提示。另在 100%、125%、150% 缩放的最小设置窗口核验按钮、取消和确认，验证真实只读文件、SQLite 占用与目录联接保护。清理验证仅使用临时目录。[专项测试](../tests/test_map_cache.py)
 
 ## 验证、构建和下一步
+
+v1.5.3-beta 正式回归共 312 项通过，含主套件 281 项、两套独立收费回归 12 和 19 项。打包版待实驾。[发行包与验收记录](versions/v1.5.3-beta/HANDOFF.md)
 
 v1.5.1-beta 正式回归 241 项、第二阶段 12 项、第三阶段 19 项全部通过。已签名产物位于 `dist/candidate-20270101-v151-signed-c643c52c/`。发行附件应逐字节复用。[四件套摘要和回归](testing/V1.5.1_TOLL_ACCEPTANCE.md#签名发行包与回归) · [上一版更新器验收](testing/V1.5.0_UPDATER_TEST_REPORT.md)
 

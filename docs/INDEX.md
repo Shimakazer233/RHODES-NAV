@@ -2,6 +2,12 @@
 
 [协作规范](../AGENTS.md) · [主交接书](MASTER_HANDOFF.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [使用说明](../README.md) · [软件许可](../LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)
 
+## v1.5.3-beta 收费站兼容性修复
+
+2027-01-02 · Windows x64 便携包已完成本地生产签名、验签、资源检查与 v1.5.2-beta 隔离升级。打包版实驾待验。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [构建与验收](versions/v1.5.3-beta/HANDOFF.md) · [版本说明](releases/v1.5.3-beta.md) · [更新日志](releases/CHANGELOG.md)
+
+2027-01-02 · 源码版法国同站实驾通过。纯 HUD 重复定义按组核验，收费附表升级 v4。四组实包 16 次验证均就绪。图标显示与语音锁分离，历史轨迹回放覆盖两次短失配，同站实驾连续可见 293 帧，语音一次。回归共 312 项通过。[实驾与回放边界](versions/v1.5.3-beta/HANDOFF.md#旧版升级与验证边界) · [动作冲突测试](../tests/test_toll_actions.py) · [显示迟滞测试](../tests/test_toll_display.py)
+
 ## v1.5.2-beta 手动清理缓存与异常模组选择
 
 2027-01-01 · [最终范围](versions/v1.5.2-beta/DEVELOPMENT_PLAN.md) · [交接与验收](versions/v1.5.2-beta/HANDOFF.md) · [玩家说明](releases/v1.5.2-beta.md) · [更新日志](releases/CHANGELOG.md) · [异常模组专项](../tests/test_mod_review.py)

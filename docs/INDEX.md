@@ -2,9 +2,9 @@
 
 [协作规范](../AGENTS.md) · [主交接书](MASTER_HANDOFF.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [使用说明](../README.md) · [软件许可](../LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)
 
-## 当前版本 v1.5.0-beta
+## 当前公开版本 v1.5.0-beta
 
-2027-01-01 · 项目负责人已批准发布。首次手动安装，后续可通过内置更新器升级。[发布说明](releases/v1.5.0-beta.md) · [更新日志](releases/CHANGELOG.md)
+2027-01-01 · GitHub 和 Gitee 的四份附件均通过匿名下载和验签。首次手动安装，后续可通过内置更新器升级。[发布说明](releases/v1.5.0-beta.md) · [发行验收](testing/V1.5.0_UPDATER_TEST_REPORT.md#公开发行验收) · [更新日志](releases/CHANGELOG.md)
 
 - [开发任务书](plans/RHODES-NAV_v1.5.0-beta_内置更新器开发任务书.md) · [Codex 交接及候选位置](handoffs/v1.5/V1.5.0_CODEX_HANDOFF.md)
 - [正式签名候选、篡改测试、220 项回归、真实查询、隔离换版与中断恢复](testing/V1.5.0_UPDATER_TEST_REPORT.md)

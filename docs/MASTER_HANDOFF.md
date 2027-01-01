@@ -16,7 +16,9 @@
 
 ## 当前状态与交接入口
 
-**2027-01-01 · main 基线 `32ef618` · v1.5.0-beta 签名包已通过本地验收并获准发布。** 使用 `dist/candidate-20270101-v150-signed-6fed6323/` 内的 ZIP、校验文件、清单与 Ed25519 签名。正式客户端已内置生产公钥，独立验签与 EXE 验签通过，四份附件分别篡改均被拒绝。完整回归 220/220，同机恢复副本已核验，跨设备备份待负责人设置口令并离线导出。GitHub → Gitee 同步已用真实签名附件本地模拟。按授权直接使用已验签的四份附件。玩家首次需手动下载安装。[发布说明](releases/v1.5.0-beta.md)
+**2027-01-01 · v1.5.0-beta 已发布。** 附注标签指向 [main 合并提交 `b2c633a`](https://github.com/Shimakazer233/RHODES-NAV/commit/b2c633a1282afb98c2d3004c83aebf116af80177)。本次需手动下载安装，后续可使用内置更新器。已按授权复用签名候选。自动同步完成分支、标签、发行说明与校验文件后，因上传缓慢改用浏览器补齐三份附件。两平台各四份附件匿名下载均为 HTTP 200，与原件逐字节一致，正式客户端验签通过。本机 Gitee 匿名 API 轮询触发限流，同版在线查询返回 HTTP 403。
+
+[GitHub 发行页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [Gitee 发行页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.0-beta) · [手动升级说明](releases/v1.5.0-beta.md) · [公开发行验收](testing/V1.5.0_UPDATER_TEST_REPORT.md#公开发行验收)
 
 [本轮交接与源码入口](handoffs/v1.5/V1.5.0_CODEX_HANDOFF.md) · [验收和复跑](testing/V1.5.0_UPDATER_TEST_REPORT.md) · [签名接入](releases/UPDATER_SIGNING.md) · [双平台流程](releases/DUAL_PLATFORM_RELEASE.md)
 
@@ -69,9 +71,15 @@ RHODES NAV 是本机 Windows x64 上的 ETS2 轻量驾驶辅助，当前离线�
 
 ## 验证、构建和下一步
 
-在独立源码副本校验本地同版便携 ZIP 后运行 `python scripts/prepare_test_resources.py <本地ZIP> --sha256 <预期值>`。设置 `PYTHONPATH=src`，执行 `python -X utf8 -m unittest discover -s tests -v`。本轮纯源码 192/193，缺音频来源文件。受控语音下原 172 项与新 21 项全部通过，另跑独立专项 50/50。真实地图离线准备、专项和升级演练参数见[回归报告](testing/V1.4.0_REGRESSION_REPORT.md)。
+v1.5.0-beta 的 220 项回归与便携版验收见[更新器报告](testing/V1.5.0_UPDATER_TEST_REPORT.md)。已签名产物位于 `dist/candidate-20270101-v150-signed-6fed6323/`。发行附件应逐字节复用。下一版本使用独立构建目录并按[签名流程](releases/UPDATER_SIGNING.md)核对公钥、清单与签名。两个同机加密副本依赖同一 Windows 账户和应用缓存，跨设备备份仍需负责人设置口令并导出到离线介质。
 
-在独立构建副本补入匹配的 vendor 插件 DLL，执行 `python -X utf8 scripts/build_portable_release.py`。构建必须保留历史产物，复核 SHA-256、ZIP CRC、资源清单、临时解压自检和 GUI。现有本地交付为 `dist/candidate-20270101-e1c00408/RHODES_NAV_v1.4.0-beta_win64.zip`，校验值见[交接报告](handoffs/v1.4/V1.4.0_CODEX_HANDOFF.md)。
+全新无 Python 系统、外部语音路径、真实突然断电、长期文件占用仍待验证。升级中断演练使用进程终止。真实跨版本在线安装需在下一个签名版本发布后复核。
+
+### v1.4.0-beta 验收基线与延续观察项
+
+在独立源码副本校验本地同版便携 ZIP 后运行 `python scripts/prepare_test_resources.py <本地ZIP> --sha256 <预期值>`。设置 `PYTHONPATH=src`，执行 `python -X utf8 -m unittest discover -s tests -v`。v1.4.0-beta 纯源码 192/193，缺音频来源文件。受控语音下原 172 项与新 21 项全部通过，另跑独立专项 50/50。真实地图离线准备、专项和升级演练参数见[回归报告](testing/V1.4.0_REGRESSION_REPORT.md)。
+
+在独立构建副本补入匹配的 vendor 插件 DLL，执行 `python -X utf8 scripts/build_portable_release.py`。构建必须保留历史产物，复核 SHA-256、ZIP CRC、资源清单、临时解压自检和 GUI。该版本本地交付为 `dist/candidate-20270101-e1c00408/RHODES_NAV_v1.4.0-beta_win64.zip`，校验值见[交接报告](handoffs/v1.4/V1.4.0_CODEX_HANDOFF.md)。
 
 [Beyond 实驾记录](testing/V1.4.0_REGRESSION_REPORT.md#beyond-实驾记录)显示西巴尔干 #4、#5 双向可通行。两趟共 1,173 帧隔离，均保持纯 SDK，出区后恢复谨慎。有导航时提前约 78 米全通道降级，恢复后前方 40 km/h 预告与遥测吻合。便携版返程只播报入段限速 40，待按[路线图](testing/Beyond_v140_route_4_5.png)分别补有效导航与清空节点后的自由驾驶。
 

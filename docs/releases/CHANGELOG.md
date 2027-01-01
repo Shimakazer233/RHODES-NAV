@@ -10,6 +10,8 @@
 
 **本次请手动下载安装，后续版本可通过内置更新器升级。** [发布说明](v1.5.0-beta.md)
 
+发行提交 [`b2c633a`](https://github.com/Shimakazer233/RHODES-NAV/commit/b2c633a1282afb98c2d3004c83aebf116af80177)。两平台的 ZIP、SHA-256 校验文件、清单和签名均已匿名下载核验。[双平台发布记录与验证边界](../testing/V1.5.0_UPDATER_TEST_REPORT.md#公开发行验收)
+
 - 设置窗口增加 Gitee 检查更新、可选每日提醒、跳过、稍后和取消下载。
 - 支持签名校验、便携目录切换、保留个人配置与语音、启动健康检查和外部恢复。正式版已内置生产 Ed25519 公钥，支持 `--verify-release` 离线验签。双平台流程增加对匿名回读附件的签名验证。
 - 旧版首次升级和中断恢复见[使用说明](../../README.md)。[签名接入](UPDATER_SIGNING.md) · [实测报告](../testing/V1.5.0_UPDATER_TEST_REPORT.md)

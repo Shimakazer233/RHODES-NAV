@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import sys
 import time
+import zipfile
 
 from . import __version__
 from .audio import VoiceAnnouncer
@@ -303,8 +304,9 @@ def _cmd_probe_or_record(cfg: AppConfig, *, record_only: bool, duration_sec: flo
     except KeyboardInterrupt:
         print("\n收到停止信号，正在安全关闭...")
     finally:
-        rec_path = engine.recorder.file_path
         engine.stop()
+        # The queued tail can rotate the last segment during shutdown.
+        rec_path = engine.recorder.file_path
         guard.release()
 
     if rec_path and rec_path.exists():
@@ -357,6 +359,9 @@ def _cmd_replay(cfg: AppConfig, input_path: str, json_out: str | None) -> int:
         idx = MapIndex.load_runtime(cfg.resolve_path(cfg.map_index_path), env)
     try:
         rep = replay_session_file(input_path, config=cfg, map_index=idx if idx and idx.is_loaded else None)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"读取行车日志失败：{sanitize_text(str(exc))}")
+        return 1
     finally:
         if idx is not None:
             idx.close()
@@ -376,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         help="运行模式",
     )
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
-    parser.add_argument("--input", help="replay 模式输入的 JSONL 会话文件")
+    parser.add_argument("--input", help="replay 模式输入历史 JSONL、任一会话分段或行车日志 ZIP")
     parser.add_argument("--json-out", help="replay 模式输出 JSON 报告路径")
     parser.add_argument("--out", default=None, help="export-diagnostics 模式输出的诊断压缩包路径")
     parser.add_argument("--duration", type=float, default=None, help="probe/record 模式限时运行秒数")
@@ -460,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_probe_or_record(cfg, record_only=True, duration_sec=args.duration)
     if args.mode == "replay":
         if not args.input:
-            parser.error("--mode replay 需要指定 --input <session.jsonl>")
+            parser.error("--mode replay 需要指定 --input <会话 JSONL 或行车日志 ZIP>")
         return _cmd_replay(cfg, args.input, args.json_out)
     return _cmd_ui(cfg, mutex_name=args.mutex_name, health=args.update_health,
                    portable_config=Path(args.config).resolve() == DEFAULT_CONFIG_PATH)

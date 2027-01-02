@@ -4,6 +4,14 @@
 
 ---
 
+## [1.5.4-beta] - 2027-01-02
+
+[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [版本说明](v1.5.4-beta.md) · [发行与升级验收](../versions/v1.5.4-beta/HANDOFF.md)
+
+- 优化高速接缝、局部曲线与道路纵坡高度计算，修复收费站语音中断、图标提前消失及悬浮窗负纵坐标导致的图标隐藏。收费附表升级至 v5，首次启用时自动后台重建。
+- 逐帧记录默认 20 MiB × 5 段，关键事件独立保留。各段首次有效导航保存完整路线，重算、取消和重新规划时同步更新。
+- 诊断窗口可直接选择会话，后台导出脱敏 ZIP，标明轮转和覆盖范围。离线回放兼容历史单文件、留存分段和导出包。
+
 ## [1.5.3-beta] - 2027-01-02
 
 [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [版本说明](v1.5.3-beta.md) · [构建与验收](../versions/v1.5.3-beta/HANDOFF.md)

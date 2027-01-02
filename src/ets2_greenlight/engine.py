@@ -33,6 +33,7 @@ from .audio import (
 )
 from .config import AppConfig
 from .degradation import DynamicDegradationArbiter
+from .driving_events import DrivingEvents, record_event
 from .green_wave import GreenWaveController
 from .green_wave_logger import GreenWaveDebugLogger
 from .highway_exit import HighwayExitController
@@ -141,7 +142,10 @@ class CoreEngine:
             enabled=rec_enabled,
             max_files=self.cfg.max_session_files,
             max_total_mb=self.cfg.max_session_mb,
+            config=self.cfg,
         )
+        self.driving_events = DrivingEvents(self.recorder)
+        self._record_context()
         self.toll = TollController(self._lock, self._detect, self.announcer, self.voice_manager, self.recorder)
         hw_diag_enabled = (self.cfg.highway_exit_diag_log_enabled and rec_enabled)
         self.highway_exit_logger = HighwayExitDiagLogger(
@@ -176,6 +180,16 @@ class CoreEngine:
         self._thread: threading.Thread | None = None
         self._http_server: HTTPServer | None = None
         self._http_thread: threading.Thread | None = None
+
+    def _record_context(self) -> None:
+        if self.recorder.enabled:
+            # An injected/loaded index describes actual projection coordinates.
+            # During initial construction use the detected environment instead.
+            source = self.map_index if self.map_index.is_loaded else self.detected_env or self.map_index
+            try:
+                self.recorder.update_context(self.cfg, source.map_fingerprint, source.game_version)
+            except (OSError, ValueError, TypeError):
+                logger.debug("Driving session context unavailable")
 
     def _sync_default_ready_clip(self) -> None:
         clip = self.voice_manager.resolve_event("ready")
@@ -238,7 +252,7 @@ class CoreEngine:
                 if not toll_voice_enabled:
                     self.toll.mute()
             if active_voice_pack is not None or voice_enabled is False:
-                self.toll.cancel(True)
+                self.toll.cancel(True, reason="muted" if voice_enabled is False else "voice_pack_changed")
             if voice_enabled is not None:
                 self.cfg.voice_enabled = bool(voice_enabled)
                 if not self.cfg.voice_enabled:
@@ -324,6 +338,7 @@ class CoreEngine:
             if speed_assist_debug_log_enabled is not None:
                 self.cfg.speed_assist_debug_log_enabled = bool(speed_assist_debug_log_enabled)
                 self.speed_assist_logger.set_enabled(self.cfg.speed_assist_debug_log_enabled)
+            self._record_context()
 
     def refresh_voice_packs(self) -> None:
         with self._lock:
@@ -432,6 +447,7 @@ class CoreEngine:
         self.toll.reset()
         old = self.map_index
         self.map_index = index
+        self._record_context()
         self.degradation_arbiter.set_cross_file_policy(self.cfg.cross_file_policy)
         self.degradation_arbiter.set_map_index(index)
         self.preview.set_map_index(index)
@@ -788,6 +804,7 @@ class CoreEngine:
         ts = time.monotonic() if now_mono is None else now_mono
         with self._lock:
             self._frame_seq += 1
+            self.toll.frame_seq = self._frame_seq
 
             tel = self.telemetry_reader.read(now_mono=ts)
             producer_online = tel.status == ChannelStatus.ONLINE and tel.sdk_active
@@ -945,6 +962,15 @@ class CoreEngine:
 
             audio_event: dict[str, Any] | None = None
 
+            def log_audio_start(kind: str, stamp: float) -> None:
+                if self.recorder.enabled:
+                    record_event(self.recorder, "audio_start", {
+                        "event_kind": kind,
+                        "request_mono": round(ts, 4),
+                        "mono": stamp,
+                        "frame_seq": self._frame_seq,
+                    })
+
             # Stop reminder ALWAYS takes strict priority over Green Wave!
             if decision.should_speak:
                 expected_gid = match.target_group_id
@@ -954,6 +980,9 @@ class CoreEngine:
                     ev = {
                         "event_kind": "stop_ready",
                         "played": res.played,
+                        "preempted": res.preempted,
+                        "mono": time.monotonic(),
+                        "frame_seq": self._frame_seq,
                         "reason": res.reason,
                         "clip_label": res.clip_label,
                         "request_mono": round(res.request_mono, 4),
@@ -963,13 +992,14 @@ class CoreEngine:
                     }
                     with self._lock:
                         self._last_audio_event = ev
-                    self.recorder.write_event("audio_playback", ev)
+                    record_event(self.recorder, "audio_playback", ev)
 
                 queued = self.announcer.trigger_async(
                     request_mono=ts,
                     clip=stop_clip,
                     priority=PRIORITY_STOP,
                     recheck_fn=lambda: self._can_still_play_stop_now(expected_gid),
+                    on_start=lambda stamp, label: log_audio_start("stop_ready", stamp),
                     on_done=_on_stop_audio_done,
                 )
                 audio_event = {
@@ -989,6 +1019,7 @@ class CoreEngine:
                     decision_ts = ts
 
                     def _on_hw_audio_start(start_mono: float, clip_lbl: str) -> None:
+                        log_audio_start(expected_ev, start_mono)
                         self.highway_exit_logger.log_audio_event(
                             "audio_start",
                             exit_key=expected_ekey,
@@ -1003,6 +1034,8 @@ class CoreEngine:
                             "event_kind": expected_ev,
                             "exit_key": expected_ekey,
                             "played": res.played,
+                            "mono": time.monotonic(),
+                            "frame_seq": self._frame_seq,
                             "preempted": res.preempted,
                             "reason": res.reason,
                             "clip_label": res.clip_label,
@@ -1012,7 +1045,7 @@ class CoreEngine:
                         }
                         with self._lock:
                             self._last_audio_event = ev
-                        self.recorder.write_event("audio_playback", ev)
+                        record_event(self.recorder, "audio_playback", ev)
                         self.highway_exit_logger.log_audio_event(
                             "audio_done",
                             exit_key=expected_ekey,
@@ -1069,6 +1102,7 @@ class CoreEngine:
                     exp_sa_aid = sa_snap.voice_approach_id
 
                     def _on_sa_audio_start(start_mono: float, clip_lbl: str) -> None:
+                        log_audio_start(exp_sa_ev, start_mono)
                         with self._lock:
                             self.speed_assist.on_audio_lifecycle(
                                 exp_sa_aid, "started", limit_kmh=exp_sa_lim, now_mono=start_mono
@@ -1096,6 +1130,8 @@ class CoreEngine:
                                 "approach_id": exp_sa_aid,
                                 "limit_kmh": exp_sa_lim,
                                 "played": res.played,
+                                "mono": time.monotonic(),
+                                "frame_seq": self._frame_seq,
                                 "preempted": res.preempted,
                                 "reason": res.reason,
                                 "clip_label": res.clip_label,
@@ -1104,7 +1140,7 @@ class CoreEngine:
                                 "dispatch_latency_ms": res.dispatch_latency_ms,
                             }
                             self._last_audio_event = ev
-                        self.recorder.write_event("audio_playback", ev)
+                        record_event(self.recorder, "audio_playback", ev)
                         self.speed_assist_logger.log_audio_event(
                             fin_state,
                             approach_id=exp_sa_aid,
@@ -1163,6 +1199,9 @@ class CoreEngine:
                         ev = {
                             "event_kind": expected_ev,
                             "played": res.played,
+                            "preempted": res.preempted,
+                            "mono": time.monotonic(),
+                            "frame_seq": self._frame_seq,
                             "reason": res.reason,
                             "clip_label": res.clip_label,
                             "request_mono": round(res.request_mono, 4),
@@ -1172,7 +1211,7 @@ class CoreEngine:
                         }
                         with self._lock:
                             self._last_audio_event = ev
-                        self.recorder.write_event("audio_playback", ev)
+                        record_event(self.recorder, "audio_playback", ev)
 
                     queued = self.announcer.trigger_async(
                         request_mono=ts,
@@ -1180,6 +1219,7 @@ class CoreEngine:
                         priority=PRIORITY_GREENWAVE,
                         tag="green_wave",
                         recheck_fn=lambda: self._can_still_play_greenwave_now(expected_wkey, expected_ev),
+                        on_start=lambda stamp, label: log_audio_start(expected_ev, stamp),
                         on_done=_on_gw_audio_done,
                     )
                     audio_event = {
@@ -1220,7 +1260,14 @@ class CoreEngine:
                 degradation=deg_snap,
             )
             self._latest_frame = frame
-            self.recorder.write_frame(frame)
+            try:
+                self.driving_events.observe(frame, self.toll.projection)
+            except (OSError, ValueError, TypeError, AttributeError):
+                logger.debug("Driving event observation unavailable")
+            try:
+                self.recorder.write_frame(frame)
+            except (OSError, ValueError, TypeError):
+                logger.debug("Driving frame unavailable")
             listeners = list(self._listeners)
 
         for fn in listeners:

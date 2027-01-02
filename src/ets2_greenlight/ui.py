@@ -21,6 +21,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from . import __version__
 from .config import PROJECT_ROOT, AppConfig
 from .diagnostics import prompt_export_diagnostics_ui
+from .driving_log_ui import open_driving_log
 from .driving_hud import (
     HUD_AMBER,
     HUD_CYAN,
@@ -175,7 +176,6 @@ class VoiceAndMapSettingsDialog:
         self.win.title("语音包管理与本地地图索引 // RHODES NAV")
         self.win.configure(bg=BG_MAIN)
         self.win.geometry("760x650")
-        self.win.minsize(700, 580)
         self.win.transient(parent)
 
         self._pack_var = tk.StringVar()
@@ -417,16 +417,20 @@ class VoiceAndMapSettingsDialog:
             font=("Microsoft YaHei UI", 9, "bold"),
         ).pack(side=tk.LEFT)
 
-        tk.Button(
-            row_m1,
-            text="导出诊断",
-            command=self._on_export_diagnostics,
-            bg="#173A54",
-            fg=FG_ACCENT,
-            relief=tk.FLAT,
-            padx=8,
-            font=("Microsoft YaHei UI", 8, "bold"),
-        ).pack(side=tk.RIGHT, padx=(4, 0))
+        for title, command in (
+            ("导出行车日志", lambda: open_driving_log(self.win, self.cfg, self.engine.recorder)),
+            ("导出诊断", self._on_export_diagnostics),
+        ):
+            tk.Button(
+                row_m1,
+                text=title,
+                command=command,
+                bg="#173A54",
+                fg=FG_ACCENT,
+                relief=tk.FLAT,
+                padx=8,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side=tk.RIGHT, padx=(4, 0))
 
         self._clear_cache_btn = tk.Button(
             row_m1,
@@ -463,6 +467,8 @@ class VoiceAndMapSettingsDialog:
             font=("Microsoft YaHei UI", 8, "bold"),
         )
         self._rebuild_map_btn.pack(side=tk.RIGHT)
+        row_m1.update_idletasks()
+        self.win.minsize(max(700, map_box.winfo_reqwidth() + 24), 580)
 
         row_m_mode = tk.Frame(map_box, bg=BG_CARD)
         row_m_mode.pack(fill=tk.X, pady=(6, 2))
@@ -1866,27 +1872,31 @@ class GreenLightWindow:
 
         # Collapsible diagnostics panel
         self._diag_frame = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=6)
-        diag_bar = tk.Frame(self._diag_frame, bg=BG_CARD_ALT)
-        diag_bar.pack(fill=tk.X, pady=(0, 4))
+        self._diag_anchor = ctrl
+        self._diag_bar = tk.Frame(self.root, bg=BG_CARD_ALT, padx=10, pady=4)
         tk.Label(
-            diag_bar,
+            self._diag_bar,
             text="实时运行诊断（本地脱敏 · 不联网）",
             bg=BG_CARD_ALT,
             fg=FG_SECONDARY,
             font=("Microsoft YaHei UI", 8),
         ).pack(side=tk.LEFT)
-        tk.Button(
-            diag_bar,
-            text="一键导出诊断报告 (ZIP)",
-            command=self._on_export_diagnostics,
-            bg="#173A54",
-            fg=FG_ACCENT,
-            activebackground=BORDER_ACCENT,
-            relief=tk.FLAT,
-            padx=8,
-            pady=2,
-            font=("Microsoft YaHei UI", 8, "bold"),
-        ).pack(side=tk.RIGHT)
+        for title, command in (
+            ("导出行车日志", lambda: open_driving_log(self.root, self.cfg, self.engine.recorder)),
+            ("导出诊断包", self._on_export_diagnostics),
+        ):
+            tk.Button(
+                self._diag_bar,
+                text=title,
+                command=command,
+                bg="#173A54",
+                fg=FG_ACCENT,
+                activebackground=BORDER_ACCENT,
+                relief=tk.FLAT,
+                padx=8,
+                pady=2,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side=tk.RIGHT, padx=(6, 0))
         self._diag_text = tk.Text(
             self._diag_frame,
             height=19,
@@ -2317,9 +2327,12 @@ class GreenLightWindow:
     def _toggle_diag(self) -> None:
         self._diag_open = not self._diag_open
         if self._diag_open:
+            # Keep export actions reachable when the screen is shorter than the drawer.
+            self._diag_bar.pack(fill=tk.X, padx=12, pady=(0, 4), after=self._diag_anchor)
             self._diag_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
             self.root.geometry("630x970")
         else:
+            self._diag_bar.pack_forget()
             self._diag_frame.pack_forget()
             self.root.geometry("630x660")
 

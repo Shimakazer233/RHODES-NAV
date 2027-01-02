@@ -1,10 +1,17 @@
 # RHODES NAV · 欧卡 2 信号灯、绿波与高速导航助手
 
-> **当前公开版** `v1.5.3-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta)<br>
+> **当前公开版** `v1.5.4-beta` · [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) ｜ [Gitee 国内镜像](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)<br>
 > **适用平台**：Windows 10 / 11（64 位） · 《欧洲卡车模拟 2》（Euro Truck Simulator 2）单机 `1.62.x`  
 > 驾驶辅助默认离线，只读游戏信息，不接管车辆，不修改游戏本体与存档。主动检查、下载更新或自行启用启动检查时才连接 Gitee，录音、遥测、配置及日志留在本机。
 
 ---
+
+## v1.5.4-beta · 收费站提醒修复与行车日志导出
+
+- 优化高速接缝、局部曲线和下坡高度计算，修复收费站语音中断、图标提前消失和悬浮窗负纵坐标导致的图标隐藏。收费附表升级到 v5，首次启用时自动后台重建。
+- 行车日志采用分段循环记录，关键事件独立保留。在「实时运行诊断」点击 **导出行车日志**，可选择当前或历史会话并保存为脱敏 ZIP，供离线复盘。
+
+[版本说明](docs/releases/v1.5.4-beta.md)
 
 ## v1.5.3-beta · 收费站兼容性与图标恢复
 
@@ -28,7 +35,7 @@
 
 ## 便携版检查更新
 
-1. **使用 v1.5.0-beta 至 v1.5.2-beta 的玩家可直接从设置窗口检查更新。** 首次安装或使用更早版本时，请将 win64 ZIP 完整解压到独立可写文件夹，保留旧目录作备份。
+1. **使用 v1.5.0-beta 至 v1.5.3-beta 的玩家可直接从设置窗口检查更新。** 首次安装或使用更早版本时，请将 win64 ZIP 完整解压到独立可写文件夹，保留旧目录作备份。
 2. 想沿用原设置，在第一次打开新程序前复制旧版 `config/default_config.json`，再复制 `data/voice_packs/` 中自己创建的语音包子目录。保留新版 `builtin_default`。使用外部语音目录时保留原路径。
 3. 打开 `RHODES_NAV.exe`，在设置窗口顶部点 **检查更新**。可选启动时每天自动检查一次，跳过此版本只关闭对应提醒。可在下载中取消。附件同步中请稍后重试。
 4. 发现已通过签名验证的新版后，暂停或退出游戏，等语音和建图完成，点 **立即更新**。安装后会在原位置重启，个人资料和日志随迁。遇到冲突请查看完整备份。
@@ -42,14 +49,14 @@
 
 建议升级前备份配置与个人数据。地图组合变化时，待游戏加载存档和模组后检查地图索引。返程请重新设置导航，旧路线方向不匹配时可能只在进入降限路段后播报当前限速。[更新日志](docs/releases/CHANGELOG.md) · [实测记录及后续观察清单](docs/testing/V1.4.0_REGRESSION_REPORT.md#后续观察清单)
 
-## 下载 v1.5.3-beta
+## 下载 v1.5.4-beta
 
 | Windows x64 便携版 | 下载 | 校验文件 |
 |---|---|---|
-| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) | [RHODES_NAV_v1.5.3-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.3-beta/RHODES_NAV_v1.5.3-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.3-beta/RHODES_NAV_v1.5.3-beta_win64.zip.sha256) |
-| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) | [RHODES_NAV_v1.5.3-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.3-beta/RHODES_NAV_v1.5.3-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.3-beta/RHODES_NAV_v1.5.3-beta_win64.zip.sha256) |
+| [GitHub 发布页](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) | [RHODES_NAV_v1.5.4-beta_win64.zip](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.4-beta/RHODES_NAV_v1.5.4-beta_win64.zip) | [SHA-256](https://github.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.4-beta/RHODES_NAV_v1.5.4-beta_win64.zip.sha256) |
+| [Gitee 国内发布页](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) | [RHODES_NAV_v1.5.4-beta_win64.zip](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.4-beta/RHODES_NAV_v1.5.4-beta_win64.zip) | [SHA-256](https://gitee.com/Shimakazer233/RHODES-NAV/releases/download/v1.5.4-beta/RHODES_NAV_v1.5.4-beta_win64.zip.sha256) |
 
-选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.3-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
+选择文件名含 `win64` 的 ZIP。下载后可在文件所在目录运行 `Get-FileHash .\RHODES_NAV_v1.5.4-beta_win64.zip -Algorithm SHA256`，与校验文件中的第一列比较。
 
 ## 选择地图模式
 
@@ -99,7 +106,7 @@
 
 ### 方式一：绿色便携版（推荐普通玩家，免安装 Python）
 
-1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.3-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
+1. 当前公开版可从上表下载 `RHODES_NAV_v1.5.4-beta_win64.zip`，核对 SHA-256 后完整解压到可写目录。
 2. 双击 **`RHODES_NAV.exe`**，首次启动会自动打开中文三步初始化向导：
    - **第 1 步**：自动识别欧卡 2 安装目录（支持手动选择）；
    - **第 2 步**：在游戏关闭状态下点击 **「一键安装插件」**（自动备份原有清单，绝不触碰 `soham_carplay.dll` 等其他第三方插件）；
@@ -135,9 +142,15 @@
 
 ---
 
+## 导出行车日志
+
+在主界面展开「诊断」，点击 **导出行车日志**。默认选中当前或最近一次有在线遥测的会话。查看覆盖时间、容量与数据缺失提示，选择会话后点击 **导出 ZIP…**，指定保存位置。导出可在运行中完成，结束后可打开所在文件夹。
+
+逐帧记录默认保留最近 5 段，每段最多 20 MiB。独立关键事件最多 4 MiB。旧记录按容量和会话数清理。导出包经本地脱敏，仍含游戏内驾驶轨迹和遥测数据，请按需私下分享。可用 `RHODES_NAV.exe --mode replay --input "行车日志.zip"` 离线回放。
+
 ## 导出故障诊断与反馈
 
-- **界面能打开**时，在初始化向导、「语音与地图」或主界面「诊断」抽屉点击 **「导出诊断报告」**，选择保存位置。
+- **界面能打开**时，在初始化向导、「语音与地图」或主界面「诊断」抽屉点击诊断包导出按钮，选择保存位置。
 - **界面无法启动**时，双击便携版目录中的 `导出故障诊断报告.bat`，或运行 `.\RHODES_NAV.exe --mode export-diagnostics`。默认输出到 `logs/diagnostics/`。
 - 压缩包包含运行模式、环境与插件摘要、轮转日志，以及可用的建图失败报告和游戏日志节选。程序在本机自动脱敏，由你决定是否分享。请先检查内容，再到 [GitHub Issues](https://github.com/Shimakazer233/RHODES-NAV/issues) 提交问题，附上助手与游戏版本、发生时间、地图模组及加载顺序、所选模式、是否设置导航、复现步骤。语音问题请注明播报类型、HUD 是否仍显示、是否暂停或急刹。请勿公开个人存档、地图资源或完整行车记录。
 

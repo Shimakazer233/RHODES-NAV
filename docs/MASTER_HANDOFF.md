@@ -16,6 +16,8 @@
 
 ## 当前状态与交接入口
 
+**2027-01-02 · v1.5.4-beta Windows x64 便携版。** 收费站接缝与纵坡、语音中断、图标可信恢复和悬浮窗负纵坐标已修复。首次使用自动重建 v5 收费附表。行车日志按帧和事件独立轮转，可从诊断界面导出历史会话。366 项回归、生产签名、成品启动和 v1.5.3-beta 隔离升级验证通过。[版本记录](versions/v1.5.4-beta/HANDOFF.md) · [发布说明](releases/v1.5.4-beta.md) · [行车日志验收](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
+
 **2027-01-02 · v1.5.3-beta 签名发行包已完成，打包版待实驾。** 四件套位于 `dist/candidate-20270102-v153-signed-6df1781a/`，ZIP SHA-256 为 `6df1781ad790bd985b0d438dd352d0436f537af80c3b7e6acd1bf4d4d6154272`。成品核实两项修复均已打入，完整回归 312 项通过。新版 EXE 自检、签名验证与旧版三种地图模式配置载入通过，隔离升级 `healthy`，冲突 0。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [构建与验收](versions/v1.5.3-beta/HANDOFF.md) · [版本说明](releases/v1.5.3-beta.md)
 
 **2027-01-02 · v1.5.3-beta 收费站兼容性修复，源码版法国同站实驾通过。** 欧洲 2.85 和大草原 1.7.1 的重复 HUD 消息曾使 v1.5.2-beta 建库失败。现在核对整组生效声明，仅合并全部明确为 `hud_message` 的重复动作。日志汇总合并来源，拒绝时记录具体原因。收费附表 v3 首次启用按需重建为 v4，主地图仍为 2.3 / v6。第二项修复分离图标显示状态和语音 `spoken` 锁，短暂横向失配可在连续性证据成立时恢复图标，向外发散、竞争道路、分岔、改道、高度、航向和隔离区仍撤销。四组实包共 16 次生命周期验证均进入 `ready`。故障轨迹回放覆盖两次短失配与恢复。用户确认同站同方向实驾通过，770.13 m 请求显示，连续可见 293 帧，0.91 m 因 `inside` 收起，语音完整播放一次。本趟定位稳定，未触发迟滞。`road_offset` 证据不足，暂不作为补偿量。绕行静默、节点接缝和跨隔离区恢复待实驾。[实驾与回放边界](versions/v1.5.3-beta/HANDOFF.md#旧版升级与验证边界) · [动作专项测试](../tests/test_toll_actions.py) · [显示迟滞测试](../tests/test_toll_display.py)

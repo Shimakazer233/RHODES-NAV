@@ -3,6 +3,7 @@ Independent read-only plaza projection and generation-bound side database.
 """
 
 from __future__ import annotations
+from bisect import bisect_left
 import json
 import logging
 import math
@@ -14,11 +15,13 @@ from functools import lru_cache
 from itertools import accumulate, pairwise
 from .map_index import MapIndex
 from .geometry import angle_between_xz_deg
-from .toll_data import signed, unsigned, SIDE_VERSION, build_side
+from .toll_data import signed, unsigned, SIDE_VERSION, build_side, road_axes
 
 logger = logging.getLogger(__name__)
 
-DISPLAY_ONLY = frozenset({"lateral", "lateral_diverging", "reacquiring"})
+DISPLAY_TRACKING = frozenset({"lateral", "lateral_diverging", "reacquiring", "grade_drift"})
+TRACKING_ONLY = DISPLAY_TRACKING | {"height_drift"}
+TRACKING_HEIGHT_LIMIT_M = 2.5
 
 
 def resolve(first, last, road):
@@ -41,20 +44,13 @@ def road_line(index, a, b, length):
     """Orient endpoint yaw axes along travel, independent of road storage order."""
     points = [index.get_node_xy(n) for n in (a, b)]
     dx, dz = (v - u for u, v in zip(*points))
-    chord = math.hypot(dx, dz)
-    if not 0 < chord <= length + 0.01 or length > 2.5 * chord:
+    rotations = [
+        index._conn.execute("SELECT qw,qy FROM nodes WHERE uid=?", (signed(n),)).fetchone()
+        for n in (a, b)
+    ]
+    axes = road_axes(dx, dz, length, *rotations)
+    if not axes:
         return None
-    axes = []
-    for node in (a, b):
-        w, y = index._conn.execute("SELECT qw,qy FROM nodes WHERE uid=?", (signed(node),)).fetchone()
-        if not 0.95 < math.hypot(w, y) < 1.05:
-            return None
-        yaw = 2 * math.atan2(y, w)
-        tx, tz = math.sin(yaw), math.cos(yaw)
-        along = tx * dx + tz * dz
-        if abs(along) < 0.1 * chord:
-            return None
-        axes.append((tx, tz) if along > 0 else (-tx, -tz))
     steps = math.ceil(length)
     line = []
     for j in range(steps + 1):
@@ -69,12 +65,30 @@ def road_line(index, a, b, length):
     return line
 
 
+def road_height(index, a, b, p, q, fraction):
+    """Interpolate the road centre, without fitting the curve to the truck."""
+    linear = p[1] + (q[1] - p[1]) * fraction
+    if index.side is None:
+        return linear
+    profile = index.grade(a, b)
+    if profile is None:
+        return linear
+    pieces, rise_in, rise_out = profile
+    # The route matcher reports horizontal arc fraction, whereas the Hermite
+    # samples in road_line are equally spaced in the curve parameter.
+    i = min(bisect_left(pieces, fraction, key=lambda piece: piece[2]), len(pieces) - 1)
+    _, lo, hi = pieces[i]
+    t = (i + (fraction - lo) / (hi - lo)) / len(pieces)
+    s = 1 - t
+    return p[1] + t * t * (1 + 2 * s) * (q[1] - p[1]) + t * s * (s * rise_in - t * rise_out)
+
+
 def interpolate(index, window):
     a, b = window.coords[window.best_local_i : window.best_local_i + 2]
     p, q = index.get_node_xyz(a[1]), index.get_node_xyz(b[1])
     if not p or not q:
         return None
-    return p[1] + (q[1] - p[1]) * window.proj_t
+    return road_height(index, a[1], b[1], p, q, window.proj_t)
 
 
 @dataclass(frozen=True)
@@ -83,7 +97,30 @@ class Road:
     start: tuple
     end: tuple
 
-    def error(self, x, y, z, fx, fz):
+    def error(self, x, y, z, fx, fz, *, index=None):
+        best = self._chord_error(x, y, z, fx, fz)
+        if index is None or index.side is None:
+            return best
+        pieces = index.line(*self.key, index.get_road_length_between(*self.key))
+        if not pieces:
+            return best
+        # Keep existing chord vetoes. Also check the actual curve and its
+        # local direction, without projecting past either end of the road.
+        for ((sx, sz), (ex, ez)), lo, hi in pieces:
+            dx, dz = ex - sx, ez - sz
+            length_sq = dx * dx + dz * dz
+            along = (x - sx) * dx + (z - sz) * dz
+            if not 0 <= along <= length_sq or fx * dx + fz * dz < 0.8 * math.sqrt(length_sq):
+                continue
+            t = along / length_sq
+            lateral = math.hypot(x - sx - t * dx, z - sz - t * dz)
+            if lateral < best:
+                expected = road_height(index, *self.key, self.start, self.end, lo + t * (hi - lo))
+                if abs(y - expected) <= 2:
+                    best = lateral
+        return best
+
+    def _chord_error(self, x, y, z, fx, fz):
         sx, sy, sz = self.start
         dx, dy, dz = (b - a for a, b in zip(self.start, self.end))
         length = math.hypot(dx, dz)
@@ -123,7 +160,39 @@ def road_seam_aligned(index, nodes, points):
     return angle_between_xz_deg(*tangent(p, q), *tangent(q, r)) <= 35
 
 
-def continuation(index, key, i, other, last, x, z):
+def connector_aligned(index, nodes, points, leaving, last, position, forward):
+    """Check a single-exit connector against the road's local direction of travel."""
+    a, b, c = nodes
+    p, q, r = points
+    if angle_between_xz_deg(*tangent(p, q), *tangent(q, r)) <= 35:
+        return True
+    # A long curved road's chord can point away from the connector. Require
+    # independent agreement of curve, truck heading and forward motion.
+    edge = (b, c) if leaving else (a, b)
+    attrs = index.get_directional_road_attrs(*edge)
+    if not forward or not attrs or attrs[1] < 1:
+        return False
+    line = index.line(*edge, attrs[3])
+    if not line:
+        return False
+    span = min(10, len(line))
+    if leaving:
+        (_, r), _, _ = line[span - 1]
+    else:
+        (p, _), _, _ = line[-span]
+    incoming, outgoing = tangent(p, q), tangent(q, r)
+    if angle_between_xz_deg(*incoming, *outgoing) > 35:
+        return False
+    # While straddling the seam, the truck may still follow the incoming
+    # leg. Heading and measured displacement must agree on the same leg.
+    motion = tangent(last[1:], position)
+    return any(
+        angle_between_xz_deg(*forward, *leg) <= 12 and angle_between_xz_deg(*motion, *leg) <= 12
+        for leg in (incoming, outgoing)
+    )
+
+
+def continuation(index, key, i, other, last, x, z, *, forward=None):
     """Recognize two projections of one continuous path at a shared endpoint."""
     if not last:
         return False
@@ -150,25 +219,24 @@ def continuation(index, key, i, other, last, x, z):
     ).fetchall()
     owners = index.owners(b)
     if owners:
-        if (
-            len(owners) != 1
-            or len(roads) != 1
-            or last[0] != start
-            or angle_between_xz_deg(*tangent(p, q), *tangent(q, r)) > 35
-        ):
+        if len(owners) != 1 or len(roads) != 1 or last[0] != start:
             return False
         if start == i:
             # Leaving the connector: the next road also projects onto the truck.
-            return (
+            connected = (
                 signed(c) in roads[0]
                 and index.movement(b, c) == (None, "")
                 and single_exit(index, a, b)
             )
-        # Entering the connector: only the road matched last frame can overlap.
-        return (
-            signed(a) in roads[0]
-            and index.movement(a, b) == (None, "")
-            and single_exit(index, b, c)
+        else:
+            # Entering the connector: only the road matched last frame can overlap.
+            connected = (
+                signed(a) in roads[0]
+                and index.movement(a, b) == (None, "")
+                and single_exit(index, b, c)
+            )
+        return connected and connector_aligned(
+            index, (a, b, c), (p, q, r), start == i, last, (x, z), forward
         )
     # Ordinary road seams have exactly two incident roads, in either storage order.
     return (
@@ -182,6 +250,9 @@ def continuation(index, key, i, other, last, x, z):
 
 class PositionGate:
     def __init__(self):
+        # Snapshot the attempted projection even when rejection resets the
+        # tracking state. These diagnostics never participate in admission.
+        self.projection = {}
         self.reset()
 
     def reset(self):
@@ -192,8 +263,10 @@ class PositionGate:
         self.hint = None
         self.window = None
         self.lateral_anchor = None
+        self.height_delta = None
+        self.expected_height = None
 
-    def _can_track_display(self, index, previous, edge, attrs):
+    def _can_track_approach(self, index, previous, edge, attrs):
         """Only follow a small excursion on the same unique, directed motorway curve."""
         w = self.window
         if (
@@ -210,7 +283,8 @@ class PositionGate:
             self.lateral_anchor = previous.best_lat
         return w.best_lat - self.lateral_anchor <= 1.2 and w.best_lat - previous.best_lat <= 0.4
 
-    def check(self, index, args, y, now, *, track_display=False):
+    def check(self, index, args, y, now, *, track_display=False, track_audio=False):
+        self.projection = {}
         hint, last, road = self.hint, self.last, self.previous_road
         nodes, x, z, fx, fz = args
         key = tuple(n.node_uid for n in nodes)
@@ -225,21 +299,47 @@ class PositionGate:
         previous = self.window
         w = index._project_truck_route_window(*args, track_key="pose")
         self.window = w
+        self.projection = {
+            "projection_error": w.error_reason,
+            "lateral_m": w.best_lat if math.isfinite(w.best_lat) else None,
+            "heading_error_deg": w.best_ang if math.isfinite(w.best_ang) else None,
+            "road": key[w.best_abs_idx : w.best_abs_idx + 2] if w.coords else None,
+        }
         if w.in_untrusted_sector:
             self.reset()
             return "untrusted_sector"
         if w.error_reason or not math.isfinite(w.best_lat) or not 0 <= w.best_ang <= 45:
             return self.reject(now, key, last, road, "pose")
         expected = interpolate(index, w)
-        if expected is None or not math.isfinite(expected) or abs(y - expected) > 2:
+        if expected is None or not math.isfinite(expected):
             self.reset()
             return "height"
+        delta = y - expected
+        self.projection["height_error_m"] = delta
+        height_drift = abs(delta) > 2
+        follow_grade = False
+        if height_drift:
+            # Only an existing lock may follow a smoothly changing residual
+            # on a descent. A step in elevation could indicate another deck.
+            follow_grade = (
+                track_display and self.height_delta is not None
+                and abs(delta - self.height_delta) <= 0.25
+                and previous.best_abs_idx == w.best_abs_idx
+                and expected < self.expected_height
+            )
+            # Otherwise suspend the icon. The same directed-road checks below
+            # still apply before retaining a recovery anchor or active audio.
+            if not (track_display or track_audio) or abs(delta) > TRACKING_HEIGHT_LIMIT_M or w.best_lat > 12:
+                self.reset()
+                return "height"
         i = w.best_abs_idx
         edge = key[i : i + 2]
         attrs = index.get_directional_road_attrs(*edge)
-        tracking = w.best_lat > 12 or self.lateral_anchor is not None
-        if tracking and not (track_display and self._can_track_display(index, previous, edge, attrs)):
-            return self.reject(now, key, last, road, "pose")
+        tracking = height_drift or w.best_lat > 12 or self.lateral_anchor is not None
+        if tracking and (
+            not (track_display or track_audio) or not self._can_track_approach(index, previous, edge, attrs)
+        ):
+            return self.reject(now, key, last, road, "height" if height_drift else "pose")
         if self.last is not None:
             last_i, lx, lz = self.last
             if not 0 <= i - last_i <= 2 or math.hypot(x - lx, z - lz) > 12:
@@ -251,9 +351,10 @@ class PositionGate:
                 return "untrusted_neighbor"
             if other.key == edge:
                 continue
-            if other.error(x, y, z, fx, fz) <= w.best_lat + 1.5:
-                if not tracking and continuation(index, key, i, other, self.last, x, z):
+            if other.error(x, y, z, fx, fz, index=index) <= w.best_lat + 1.5:
+                if not tracking and continuation(index, key, i, other, self.last, x, z, forward=(fx, fz)):
                     continue
+                self.projection["competing_road"] = other.key
                 return self.reject(now, key, last, road, "competing")
         if self.previous_road and self.previous_road != edge:
             old_end = self.previous_road[1]
@@ -261,9 +362,13 @@ class PositionGate:
                 self.reset()
                 return "discontinuous"
         self.last = (i, x, z)
-        if w.best_lat > 12:
-            # Never count a display-only observation toward normal admission.
+        self.height_delta = delta
+        self.expected_height = expected
+        if height_drift or w.best_lat > 12:
+            # A continuation sample cannot authorize a new reminder.
             self.count = 0
+            if height_drift:
+                return "grade_drift" if follow_grade else "height_drift"
             if w.best_lat > previous.best_lat and w.best_ang >= previous.best_ang:
                 return "lateral_diverging"
             return "lateral"
@@ -348,6 +453,7 @@ class TollIndex(MapIndex):
             ).fetchone():
                 raise ValueError("收费通路来源缺失")
             db.execute("SELECT points FROM arm LIMIT 1")
+            db.execute("SELECT node,tx,ty,tz FROM node_tangent LIMIT 1")
             db.execute("SELECT uid FROM vicinity WHERE minx<=0 LIMIT 1")
             db.execute("SELECT allowed,zones FROM passage LIMIT 1")
         finally:
@@ -361,6 +467,7 @@ class TollIndex(MapIndex):
         )
         self.bindings = {}
         self.line = lru_cache(96)(self._line)
+        self.grade = lru_cache(96)(self._grade)
         self.roads = lru_cache(256)(self._roads)
         self.arms = lru_cache(16)(self._arms)
         self.reset_pose()
@@ -381,7 +488,7 @@ class TollIndex(MapIndex):
         if self.side is not None:
             self.side.close()
             self.side = None
-            for cache in (self.line, self.roads, self.arms):
+            for cache in (self.line, self.grade, self.roads, self.arms):
                 cache.cache_clear()
         super().close()
 
@@ -446,6 +553,30 @@ class TollIndex(MapIndex):
             if move and not error:
                 return True, ""
         return ok, reason
+
+    def _grade(self, a, b):
+        attrs = self.get_directional_road_attrs(a, b)
+        if not attrs or attrs[0] < 4 or attrs[1] < 2:
+            return None
+        length = attrs[3]
+        pieces = self.line(a, b, length)
+        if not pieces or len(pieces) != math.ceil(length):
+            return None
+        dx, dz = tangent(self.get_node_xy(a), self.get_node_xy(b))
+        chord = math.hypot(dx, dz)
+        rises = []
+        for node in (a, b):
+            axis = self.side.execute(
+                "SELECT tx,ty,tz FROM node_tangent WHERE node=?", (signed(node),)
+            ).fetchone()
+            if not axis or None in axis or not 0.99 <= math.hypot(*axis) <= 1.01:
+                return None
+            tx, ty, tz = axis
+            along = tx * dx + tz * dz
+            if abs(ty) > 0.2 or abs(along) < 0.1 * chord:
+                return None
+            rises.append(length * (ty if along > 0 else -ty))
+        return pieces, rises[0], rises[1]
 
     def _line(self, a, b, length):
         if not length or length > 3000 or self.movement(a, b) != (None, ""):
@@ -527,9 +658,9 @@ class TollIndex(MapIndex):
             return "branch_conflict"
         return "" if choice == dest and self.observations >= 3 else "branch_wait"
 
-    def locate(self, now, args, y, *, track_display=False):
-        reason = self.gate.check(self, args, y, now, track_display=track_display)
-        if reason in DISPLAY_ONLY:
+    def locate(self, now, args, y, *, track_display=False, track_audio=False):
+        reason = self.gate.check(self, args, y, now, track_display=track_display, track_audio=track_audio)
+        if reason in TRACKING_ONLY:
             # Re-scan the live corridor, including topology, isolation and fork checks.
             hit, blocked = self.scan(self.gate.window, now, args[1:3])
             if blocked or not hit or hit.branch:

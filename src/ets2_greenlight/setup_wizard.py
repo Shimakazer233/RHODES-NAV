@@ -16,6 +16,7 @@ from typing import Callable
 from . import __version__
 from .config import AppConfig
 from .diagnostics import prompt_export_diagnostics_ui
+from .driving_log_ui import open_driving_log
 from .engine import CoreEngine
 from .map_builder import MapBuildStatus
 from .plugin_ops import import_plugin_update, inspect_plugins, install_plugins, uninstall_plugins
@@ -270,7 +271,6 @@ class FirstRunWizardDialog:
         self.win.title(f"RHODES NAV v{__version__} · 初始化向导与插件管理")
         self.win.configure(bg=BG_MAIN)
         self.win.geometry("680x610")
-        self.win.minsize(640, 560)
         self.win.transient(parent)
 
         self._game_dir_var = tk.StringVar()
@@ -534,7 +534,7 @@ class FirstRunWizardDialog:
 
         # Bottom action buttons
         foot = tk.Frame(self.win, bg=BG_MAIN, padx=16, pady=10)
-        foot.pack(fill=tk.X, side=tk.BOTTOM)
+        foot.pack(fill=tk.X, side=tk.BOTTOM, before=body)
 
         tk.Button(
             foot,
@@ -587,6 +587,22 @@ class FirstRunWizardDialog:
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         self._export_diag_btn.pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(
+            foot,
+            text="导出行车日志",
+            command=lambda: open_driving_log(self.win, self.cfg, self.engine.recorder),
+            bg="#173A54",
+            fg=FG_ACCENT,
+            activebackground=BORDER_ACCENT,
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        # Keep both export actions accessible at higher desktop text scales.
+        foot.update_idletasks()
+        self.win.minsize(max(640, foot.winfo_reqwidth()), 560)
 
     def _refresh_all_status(self, *, rescan: bool = True) -> None:
         if rescan:

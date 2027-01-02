@@ -1,17 +1,21 @@
 """Offline session replay & accuracy / coverage / green-wave analyzer (Section 7.2 & v1.1).
 
-Supports both v1.0 legacy logs (missing full route node snapshots -> explicitly flags
-route verifiability status) and v1.1 logs (full route snapshots + green wave metrics).
+Reads legacy JSONL, retained segments and local driving-log ZIP exports.
 """
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
-import json
+import math
+import os
 from pathlib import Path
 from typing import Any
+import zipfile
 
 from .config import AppConfig
+from .driving_log import _open_reader, _rows
 from .green_wave import GreenWaveController
 from .degradation import DynamicDegradationArbiter
 from .map_index import MapIndex
@@ -26,6 +30,7 @@ from .models import (
     TrafficLightState,
 )
 from .preview import IntersectionPreviewEngine
+from .recorder import frame_paths
 from .state_machine import AnnouncementStateMachine
 from .timing import TimingEstimator
 
@@ -135,6 +140,8 @@ def _deserialize_telemetry(d: dict[str, Any]) -> TelemetrySnapshot:
 
 def _deserialize_semaphores(d: dict[str, Any]) -> SemaphoreSnapshot:
     items = [SemaphoreItem(**item) for item in d.get("items", [])]
+    if any(not math.isfinite(value) for item in items for value in vars(item).values()):
+        raise ValueError("invalid semaphore data")
     return SemaphoreSnapshot(
         timestamp_mono=float(d["timestamp_mono"]),
         status=ChannelStatus(d["status"]),
@@ -153,7 +160,16 @@ def _deserialize_route(
 ) -> tuple[RouteSnapshot, bool]:
     rhash = str(d.get("route_hash", ""))
     has_full = False
-    if "nodes_snapshot" in d and d["nodes_snapshot"]:
+    status = ChannelStatus(d["status"])
+    timestamp = float(d["timestamp_mono"])
+    if not math.isfinite(timestamp):
+        raise ValueError("invalid route timestamp")
+    if status != ChannelStatus.ONLINE or d.get("node_count") == 0:
+        cached_nodes_by_hash.clear()
+        return RouteSnapshot(timestamp, status, [], rhash, bool(d.get("rerouted")), str(d.get("reason", ""))), False
+    if d.get("rerouted") or rhash not in cached_nodes_by_hash:
+        cached_nodes_by_hash.clear()
+    if d.get("nodes_snapshot"):
         nodes = [
             RouteNode(
                 node_uid=int(row[0]),
@@ -162,6 +178,8 @@ def _deserialize_route(
             )
             for row in d["nodes_snapshot"]
         ]
+        if any(not math.isfinite(n.distance_to_end_m) or not math.isfinite(n.time_to_end_sec) for n in nodes):
+            raise ValueError("invalid route data")
         if rhash:
             cached_nodes_by_hash[rhash] = nodes
         has_full = True
@@ -175,8 +193,8 @@ def _deserialize_route(
         ]
     return (
         RouteSnapshot(
-            timestamp_mono=float(d["timestamp_mono"]),
-            status=ChannelStatus(d["status"]),
+            timestamp_mono=timestamp,
+            status=status,
             nodes=nodes,
             route_hash=rhash,
             rerouted=bool(d.get("rerouted", False)),
@@ -186,6 +204,24 @@ def _deserialize_route(
     )
 
 
+def _replay_rows(path: Path) -> Generator[dict[str, Any] | None, None, None]:
+    """Stream only the frame log. Never extract archive members to disk."""
+    if path.suffix.lower() == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            try:
+                log = archive.getinfo("session.jsonl")
+            except KeyError as exc:
+                raise ValueError("压缩包中缺少行车日志 session.jsonl") from exc
+            if log.flag_bits & 1:
+                raise ValueError("请使用直接导出的行车日志 ZIP")
+            with archive.open(log) as stream:
+                yield from _rows(stream, log.file_size)
+        return
+    for part in frame_paths(path):
+        with _open_reader(part) as stream:
+            yield from _rows(stream, os.fstat(stream.fileno()).st_size)
+
+
 def replay_session_file(
     path: Path | str,
     *,
@@ -193,7 +229,7 @@ def replay_session_file(
     map_index: MapIndex | None = None,
     seed_verified_timings: dict[str, tuple[str, float | None]] | None = None,
 ) -> ReplayReport:
-    """Replay a recorded JSONL session file through the deterministic core logic."""
+    """Replay one retained session through the deterministic core logic."""
     p = Path(path)
     cfg = config or AppConfig()
     matcher = LaneTrafficLightMatcher(cfg)
@@ -213,24 +249,35 @@ def replay_session_file(
     seen_ix: set[str] = set()
     last_b_state: tuple[str | None, int | None] = (None, None)
     cached_routes: dict[str, list[RouteNode]] = {}
+    last_seq = None
 
-    with p.open("r", encoding="utf-8") as fh:
-        for raw_line in fh:
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                obj = json.loads(raw_line)
-            except json.JSONDecodeError:
+    with closing(_replay_rows(p)) as rows:
+        for obj in rows:
+            if not obj or obj.get("record_type") == "session_header":
+                cached_routes.clear()
                 continue
             if obj.get("record_type") != "frame":
                 continue
+            try:
+                seq = obj.get("frame_seq")
+                if last_seq is not None and seq != last_seq + 1:
+                    cached_routes.clear()
+                last_seq = seq if type(seq) is int else None
+                now_mono = float(obj["timestamp_mono"])
+                tel = _deserialize_telemetry(obj["telemetry"])
+                if not math.isfinite(now_mono) or any(
+                    isinstance(v, float) and not math.isfinite(v) for v in vars(tel).values()
+                ):
+                    cached_routes.clear()
+                    continue
+                sems = _deserialize_semaphores(obj["semaphores"])
+                route, has_full = _deserialize_route(obj["route"], cached_routes)
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError):
+                # A partial final write or a corrupt row must not hide later segments.
+                cached_routes.clear()
+                continue
 
             report.total_frames += 1
-            now_mono = float(obj["timestamp_mono"])
-            tel = _deserialize_telemetry(obj["telemetry"])
-            sems = _deserialize_semaphores(obj["semaphores"])
-            route, has_full = _deserialize_route(obj["route"], cached_routes)
             if has_full:
                 report.has_full_route_snapshots = True
 

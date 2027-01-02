@@ -56,7 +56,10 @@ class HighwayExitDiagLogger:
         self._last_cancel_sig: tuple[str, str] | None = None
 
         if self.enabled:
-            self._open()
+            try:
+                self._open()
+            except OSError:
+                self.close()
 
     def _open(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -102,7 +105,11 @@ class HighwayExitDiagLogger:
         with self._lock:
             if self._fh is None:
                 return
-            self._fh.write(line)
+            try:
+                self._fh.write(line)
+            except OSError:
+                self._close_file()
+                return
             self._bytes_written += len(line.encode("utf-8"))
             self._events_written += 1
 
@@ -308,9 +315,12 @@ class HighwayExitDiagLogger:
 
     def close(self) -> None:
         with self._lock:
-            if self._fh is not None:
-                try:
-                    self._fh.flush()
-                    self._fh.close()
-                finally:
-                    self._fh = None
+            self._close_file()
+
+    def _close_file(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None

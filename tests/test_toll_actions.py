@@ -142,6 +142,23 @@ class TollActionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lower/def/world/trigger_action.a.sii"):
             self.build()
 
+    def test_worker_replaces_old_side_with_grade_index(self):
+        self.build()
+        dest = self.main.with_suffix(".toll.sqlite")
+        (self.root / "side-1.sqlite").rename(dest)
+        with closing(sqlite3.connect(dest)) as db:
+            db.execute("UPDATE identity SET version=4")
+            db.execute("DROP TABLE node_tangent")
+            db.commit()
+        store = TollStore(threading.RLock(), lambda: self.env)
+        self.addCleanup(store.reset)
+        store._prepare(self.main, self.env, threading.Event(), True)
+        self.assertEqual(store.state, "ready")
+        side = store.index.side
+        self.assertEqual(side.execute("SELECT version FROM identity").fetchone(), (5,))
+        side.execute("SELECT node, tx, ty, tz FROM node_tangent")
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
     def test_worker_logs_rejection_and_does_not_publish(self):
         self.write("a", action("mixed", "hud_message"))
         self.write("b", action("mixed", "toll_start"))

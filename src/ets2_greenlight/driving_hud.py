@@ -1157,9 +1157,13 @@ class TollHudOverlay:
             right = screen - 36 if cfg.speed_hud_x < 0 else cfg.speed_hud_x + speed._s(80)
             y = cfg.speed_hud_y
         x = min(screen - 4, right) - width
-        if x < 0 or y < 0 or y + height > speed.root.winfo_screenheight():
+        screen_height = speed.root.winfo_screenheight()
+        if x < 0 or height > screen_height:
             self.hide()
             return
+        # A dragged speed window may straddle the top or bottom edge. Keep
+        # the toll icon visible without writing back to the speed HUD settings.
+        y = min(max(0, y), screen_height - height)
         self.win.geometry(f"+{x}+{y}")
         self.win.attributes("-alpha", cfg.hud_opacity)
         if self.token != advice.token:

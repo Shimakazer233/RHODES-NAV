@@ -10,18 +10,22 @@ import time
 import wave
 
 from .audio import PRIORITY_TOLL
+from .driving_events import record_event
 from .geometry import heading_turns_to_forward_xz
 from .models import ChannelStatus, TollAdvice
-from .toll_index import DISPLAY_ONLY, TollStore
+from .toll_index import DISPLAY_TRACKING, TRACKING_ONLY, TollStore
 
 
 REMINDER_RANGE_M = 800.0
 DISPLAY_HOLD_SEC = 1.5
+DISPLAY_HOLD_M = 40.0
 DISPLAY_RECOVERY_SEC = 3.0
+PLAYBACK_HOLD_SEC = 1.0
+PLAYBACK_HOLD_M = 30.0
 
 
 @dataclass(frozen=True)
-class DisplayGap:
+class TrackingGap:
     started: float
     distance: float
     progress: float
@@ -48,6 +52,8 @@ class TollController:
         self.audio = announcer
         self.voices = voices
         self.recorder = recorder
+        self.frame_seq = 0
+        self.projection = {}
         self.history = deque(maxlen=128)
         self.passages = {}
         self.progress = 0.0
@@ -57,6 +63,7 @@ class TollController:
         self.token = 0
         self.visible = False
         self.display_gap = None
+        self.audio_gap = None
         self.pending = False
         self.request = None
         self.playing = False
@@ -65,29 +72,34 @@ class TollController:
         self.advice = TollAdvice()
 
     def event(self, name, stamp=None, **details):
-        self.recorder.write_event(
+        record_event(
+            self.recorder,
             "toll",
             dict(
                 event=name,
                 mono=time.monotonic() if stamp is None else stamp,
+                frame_seq=self.frame_seq,
+                token=self.token,
                 station=self.advice.station,
                 occurrence=self.advice.occurrence,
                 distance_m=self.advice.distance_m,
+                **self.projection,
                 **details,
             ),
         )
 
-    def cancel(self, abort=False):
+    def cancel(self, abort=False, *, reason="cancelled"):
         if self.pending or self.request:
-            self.event("cancel")
+            self.event("cancel", reason=reason)
         self.pending = False
         if self.request or (abort and self.playing):
             self.request = None
             if abort and self.playing:
-                self.event("cancel_active")
+                self.event("cancel_active", reason=reason)
             self.audio.cancel_by_tag("toll", abort_active=abort)
             if abort:
                 self.playing = False
+                self.audio_gap = None
 
     def _hide(self, reason):
         if self.visible:
@@ -95,8 +107,14 @@ class TollController:
         self.visible = False
         self.token += 1
 
+    def _suspend_display(self, reason):
+        """Drop the HUD token, retaining only a bounded, previously shown fix."""
+        if self.visible and self.display_gap is None:
+            self.display_gap = TrackingGap(self.last, self.advice.distance_m, self.current.progress)
+        self._hide(reason)
+
     def clear(self, abort=True, *, reason="reset"):
-        self.cancel(abort)
+        self.cancel(abort, reason=reason)
         self._hide(reason)
         self.display_gap = None
         self.since = None
@@ -121,7 +139,7 @@ class TollController:
     def mute(self):
         if self.current:
             self.current.skipped = True
-        self.cancel(True)
+        self.cancel(True, reason="muted")
 
     def presented(self, token, visible):
         with self.lock:
@@ -134,8 +152,7 @@ class TollController:
                 self.display_gap = None
                 self.current.shown = True
             if not visible and self.visible:
-                self._hide("hud_hidden")
-                self.display_gap = None
+                self._suspend_display("hud_hidden")
             self.visible = visible
             return visible
 
@@ -158,6 +175,7 @@ class TollController:
         passage = self.current
         self.pending = False
         if clip is None:
+            self.event("cancel", now, reason="missing_clip")
             passage.missing_clip = True
             passage.skipped = True
             return
@@ -187,6 +205,7 @@ class TollController:
             with self.lock:
                 if self.playing is request:
                     self.playing = False
+                    self.audio_gap = None
                     self.event("preempt" if result.preempted else "done", reason=result.reason)
                 if self.request is request:
                     self.request = None
@@ -204,70 +223,121 @@ class TollController:
         )
         if not ok and self.request is request:
             self.request = None
+            self.event("cancel", now, reason="queue_rejected")
 
-    def _display_continuous(self, now, hit, speed, revision):
+    def _continuous(self, now, hit, speed, revision, gap):
         last_distance = self.advice.distance_m
         if (
-            not self.current or self.current.closed or not self.current.shown
+            not self.current or self.current.closed
             or hit.station != self.current.station or hit.occurrence != self.current.occurrence
             or revision != self.revision or hit.reason or hit.branch or not hit.highway
-            or self.last is None or last_distance is None or not 0 < now - self.last <= 0.3
-            or not 0 < hit.distance < last_distance or not math.isfinite(speed) or speed < 2
+            or self.last is None or not 0 < now - self.last <= 0.30000001
+            or not math.isfinite(speed) or speed < 2 or not math.isfinite(hit.distance) or hit.distance <= 0
         ):
             return False
-        if abs(last_distance - hit.distance - speed * (now - self.last)) > 1.5:
+        elapsed = now - self.last
+        if gap is not None:
+            travel = gap.distance - hit.distance
+            if travel <= 0 or abs(travel - (self.progress - gap.progress)) > 2:
+                return False
+            if last_distance is None:
+                # Missing fixes have no projected distance. Test the interval
+                # from the last usable projection against the same speed error.
+                last_distance = gap.distance
+                elapsed = now - gap.started
+        if last_distance is None or hit.distance >= last_distance:
             return False
-        if self.display_gap is None:
-            return self.visible
-        gap = self.display_gap
-        return (
-            now - gap.started <= DISPLAY_RECOVERY_SEC
-            and abs(gap.distance - hit.distance - (self.progress - gap.progress)) <= 2
-        )
+        return abs(last_distance - hit.distance - speed * elapsed) <= 1.5
 
-    def _track_display(self, now, hit, reason):
-        """A live, but not yet admissible, projection can only sustain an existing icon."""
-        if self.display_gap is None:
-            self.display_gap = DisplayGap(self.last, self.advice.distance_m, self.current.progress)
-            if reason != "lateral_diverging":
-                self.event("hold", now, reason=reason)
-        self.cancel(abort=True)
+    def _track_playback(self, now, hit, speed, revision, reason):
+        """Bridge a bounded projection error only for the clip already in flight."""
+        gap = self.audio_gap
+        if not self._continuous(now, hit, speed, revision, gap):
+            self.cancel(True, reason="continuity_lost")
+            return
+        if reason == "lateral_diverging" and self.advice.reason == reason:
+            self.cancel(True, reason=reason)
+            return
+        if gap is None:
+            gap = TrackingGap(self.last, self.advice.distance_m, self.current.progress)
+            self.audio_gap = gap
+            self.event("audio_hold", now, reason=reason)
+        if now - gap.started > PLAYBACK_HOLD_SEC or gap.distance - hit.distance > PLAYBACK_HOLD_M:
+            self.cancel(True, reason="audio_hold_expired")
+        elif not reason:
+            self.audio_gap = None
+            self.event("audio_recovered", now)
+
+    def _track_provisional(self, now, hit, reason, keep_display):
+        """A provisional projection can sustain existing outputs but never start them."""
+        if not keep_display:
+            self._hide(reason)
+            self.display_gap = None
+        elif reason not in DISPLAY_TRACKING:
+            self._suspend_display(reason)
+        else:
+            if self.display_gap is None:
+                self.display_gap = TrackingGap(self.last, self.advice.distance_m, self.current.progress)
+                if reason != "lateral_diverging":
+                    self.event("hold", now, reason=reason)
+            gap = self.display_gap
+            if self.visible and reason == "lateral_diverging":
+                self._hide(reason)
+            elif self.visible and (now - gap.started > DISPLAY_HOLD_SEC or gap.distance - hit.distance > DISPLAY_HOLD_M):
+                self._hide("hold_expired")
+        self.cancel(reason=reason)
         self.history.clear()
         self.since = None
-        gap = self.display_gap
-        if self.visible and reason == "lateral_diverging":
-            self._hide(reason)
-        elif self.visible and (now - gap.started > DISPLAY_HOLD_SEC or gap.distance - hit.distance > 40):
-            self._hide("hold_expired")
         self.last = now
         self.advice = TollAdvice(
             reason=reason, station=str(hit.station), occurrence=hit.occurrence,
             distance_m=hit.distance, token=self.token, visible=self.visible, show=self.visible,
+            audio="started" if self.playing else "",
         )
         return self.advice
 
     def update(self, now, hit, speed, revision, voice, reason=""):
         if self.last is not None and not 0 < now - self.last <= 0.30000001:
             self.clear(reason="frame_gap")
-        provisional = reason in DISPLAY_ONLY
+        provisional = reason in TRACKING_ONLY
+        if self.playing and not voice and (not reason or provisional):
+            self.cancel(True, reason="muted")
+        if hit and self.playing and (provisional or (self.audio_gap and not reason)):
+            self._track_playback(now, hit, speed, revision, reason)
         confirmed = False
         if hit and (provisional or (self.display_gap and not reason)):
-            if not self._display_continuous(now, hit, speed, revision):
-                if provisional:
-                    hit, reason = None, "continuity_lost"
-                else:
-                    self.clear(reason="continuity_lost")
-            elif provisional:
-                return self._track_display(now, hit, reason)
+            keep_display = (
+                (self.visible or self.display_gap is not None)
+                and (not self.display_gap or now - self.display_gap.started <= DISPLAY_RECOVERY_SEC)
+                and self._continuous(now, hit, speed, revision, self.display_gap)
+            )
+            if provisional:
+                if keep_display or self.audio_gap:
+                    return self._track_provisional(now, hit, reason, keep_display)
+                hit, reason = None, "continuity_lost"
+            elif not keep_display:
+                self._hide("continuity_lost")
+                self.display_gap = None
             elif self.visible:
                 self.display_gap = None
                 confirmed = True
-        self.last = now
         if not hit:
             reason = reason or "no_plaza"
-            self.clear(reason=reason)
+            # An unavailable fix suspends the icon. A negative road, route or
+            # trust decision revokes it, including any earlier recovery anchor.
+            if reason in ("missing_pose", "cold") and revision == self.revision:
+                self._suspend_display(reason)
+                if self.display_gap and now - self.display_gap.started > DISPLAY_RECOVERY_SEC:
+                    self.display_gap = None
+                self.cancel(True, reason=reason)
+                self.since = None
+                self.history.clear()
+            else:
+                self.clear(reason=reason)
+            self.last = now
             self.advice = TollAdvice(reason=reason)
             return self.advice
+        self.last = now
         station = hit.station
         passage = self.passages.get(station)
         # A real return requires both leaving the entry and forward travel.
@@ -290,7 +360,7 @@ class TollController:
             self.current = passage
         elif revision != self.revision or passage.occurrence != hit.occurrence:
             # A changed route cannot authorize recovery of a hidden icon.
-            self.cancel()
+            self.cancel(True, reason="route_changed")
             self.history.clear()
             self.since = None
         passage.occurrence = hit.occurrence
@@ -340,7 +410,7 @@ class TollController:
         if not voice and eligible:
             passage.skipped = True
         if not eligible or passage.spoken or passage.skipped or not voice:
-            self.cancel()
+            self.cancel(reason="muted" if not voice else "no_longer_eligible")
         elif self.pending and not self.audio.busy:
             self.submit(now)
         elif not self.pending and not self.request:
@@ -368,6 +438,7 @@ class TollController:
                 del self.passages[key]
 
     def step(self, now, tel, route, cfg, main, env, arbiter):
+        self.projection = {}
         if not cfg.toll_enabled:
             if self.store.index or self.store.cancel:
                 self.disable()
@@ -400,24 +471,32 @@ class TollController:
         if self.last is not None and not 0 < now - self.last <= 0.30000001:
             index.reset_pose()
         args = (route.nodes, tel.world_x, tel.world_z, *heading_turns_to_forward_xz(tel.heading_turns))
-        if route.rerouted:
-            self.cancel()
-            self.history.clear()
-            self.since = None
+        # The SDK route hash samples only three UIDs. A different intermediate
+        # branch must invalidate the previous fix even if the hash is unchanged.
+        revision = (route.route_hash, tuple(node.node_uid for node in route.nodes))
+        if route.rerouted or (self.revision is not None and revision != self.revision):
+            self.clear(reason="rerouted")
             index.reset_pose()
-        track_display = (
-            (self.visible or self.display_gap is not None)
-            and route.route_hash == self.revision and not route.rerouted
+            self.revision = None
+        can_track = (
+            revision == self.revision and not route.rerouted
             and not tel.blinker_left and not tel.blinker_right
         )
-        hit, reason = index.locate(now, args, tel.world_y, track_display=track_display)
-        if arbiter.toll_corridor_blocked(reason) and (not reason or reason in DISPLAY_ONLY):
+        voice = cfg.voice_enabled and cfg.toll_voice_enabled
+        gate = index.gate
+        hit, reason = index.locate(
+            now, args, tel.world_y,
+            track_display=can_track and (self.visible or self.display_gap is not None),
+            track_audio=can_track and voice and bool(self.playing),
+        )
+        self.projection = gate.projection
+        if arbiter.toll_corridor_blocked(reason) and (not reason or reason in TRACKING_ONLY):
             reason = "corridor_recovery"
         return self.update(
             now,
             hit,
             tel.speed_mps,
-            route.route_hash,
-            cfg.voice_enabled and cfg.toll_voice_enabled,
+            revision,
+            voice,
             reason,
         )

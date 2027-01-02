@@ -12,16 +12,18 @@ import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from . import scs_map_parser as parser
+from .geometry import quat_norm, rotate_vec3_by_quat
 from .map_builder import i64_to_u64 as unsigned, u64_to_i64 as signed
 from .scs_archive import LayeredScsFs
 
 logger = logging.getLogger(__name__)
-# v3 could miss an ambiguous command when checking duplicate definitions.
-SIDE_VERSION = 4
+# v5 retains the vertical component of trusted motorway node rotations.
+SIDE_VERSION = 5
 TOLL = {"toll_start", "toll_end", "toll_onetime", "_pay_toll"}
 WEIGHT = {"weigh_req", "weigh_check"}
 SCHEMA = """
 CREATE TABLE identity(fingerprint TEXT, parser TEXT, schema_version TEXT, version INTEGER, members INTEGER, movements INTEGER);
+CREATE TABLE node_tangent(node INTEGER PRIMARY KEY, tx REAL, ty REAL, tz REAL);
 CREATE TABLE passage(prefab INTEGER, entry INTEGER, destination INTEGER, kind TEXT,
                      allowed INTEGER, all_allowed INTEGER, zones TEXT, paths TEXT, ordinary INTEGER,
                      PRIMARY KEY(prefab,entry,destination));
@@ -118,6 +120,36 @@ def _load_actions(db, fs, effective):
     return definitions
 
 
+def road_axes(dx, dz, length, start_rotation, end_rotation):
+    """Orient the two yaw axes along the road, independent of storage order."""
+    chord = math.hypot(dx, dz)
+    if not 0 < chord <= length + 0.01 or length > min(3000, 2.5 * chord):
+        return None
+    axes = []
+    for w, y in (start_rotation, end_rotation):
+        if not 0.95 < math.hypot(w, y) < 1.05:
+            return None
+        yaw = 2 * math.atan2(y, w)
+        tx, tz = math.sin(yaw), math.cos(yaw)
+        along = tx * dx + tz * dz
+        if abs(along) < 0.1 * chord:
+            return None
+        axes.append((tx, tz) if along > 0 else (-tx, -tz))
+    return axes
+
+
+def road_bounds(uid, x, z, u, v, length, aw, ay, bw, by):
+    # A Hermite arc lies inside the hull of its four Bézier control points.
+    # Endpoint-only bounds miss roads that bend into the search radius.
+    axes = road_axes(u - x, v - z, length, (aw, ay), (bw, by))
+    if not axes:
+        return uid, min(x, u), max(x, u), min(z, v), max(z, v)
+    (ax, az), (bx, bz) = axes
+    xs = (x, u, x + ax * length / 3, u - bx * length / 3)
+    zs = (z, v, z + az * length / 3, v - bz * length / 3)
+    return uid, min(xs), max(xs), min(zs), max(zs)
+
+
 def build_side(index, archives, dest, cancel, *, allow_partial=False):
     if dest.exists() or json.loads(index.meta["archives_json"]) != [p.name for p in archives]:
         raise ValueError("地图层序发生变化")
@@ -145,13 +177,13 @@ def build_side(index, archives, dest, cancel, *, allow_partial=False):
                     ),
                 )
                 roads = index._conn.execute(
-                    """SELECT roads.uid,min(a.x,b.x),max(a.x,b.x),min(a.z,b.z),max(a.z,b.z)
+                    """SELECT roads.uid,a.x,a.z,b.x,b.z,length_m,a.qw,a.qy,b.qw,b.qy
                     FROM roads JOIN nodes a ON a.uid=start_uid JOIN nodes b ON b.uid=end_uid"""
                 )
                 while batch := roads.fetchmany(2048):
                     if cancel.is_set():
                         raise InterruptedError
-                    db.executemany("INSERT INTO vicinity VALUES(?,?,?,?,?)", batch)
+                    db.executemany("INSERT INTO vicinity VALUES(?,?,?,?,?)", (road_bounds(*r) for r in batch))
         finally:
             db.close()
 
@@ -180,6 +212,15 @@ def populate(db, index, fs, cancel):
     definitions = _load_actions(db, fs, effective)
 
     sql = index._conn.execute
+    highway_nodes = {
+        unsigned(node)
+        for pair in sql(
+            """SELECT start_uid,end_uid FROM roads JOIN road_attrs ON road_uid=uid
+               WHERE trust_flags=0 AND ((right_class>=4 AND right_lanes>=2)
+                                    OR (left_class>=4 AND left_lanes>=2))"""
+        )
+        for node in pair
+    }
     attrs = {
         unsigned(u): (path, trust, model)
         for u, path, trust, model in sql(
@@ -242,6 +283,22 @@ def populate(db, index, fs, cancel):
             raise ValueError("unexpected unreadable sector")
         stats["sectors"] += 1
         sector = parser.parse_sector_base(data, on_trigger=observe)
+        # A shared UID with multiple source records cannot supply a unique slope.
+        tangents = []
+        for node in sector.nodes:
+            if node.uid not in highway_nodes:
+                continue
+            rotation = (node.qw, node.qx, node.qy, node.qz)
+            norm = quat_norm(*rotation)
+            axis = (None, None, None)
+            if 0.99 <= norm <= 1.01:
+                axis = rotate_vec3_by_quat(0, 0, 1, *(v / norm for v in rotation))
+            tangents.append((signed(node.uid), *axis))
+        db.executemany(
+            """INSERT INTO node_tangent VALUES(?,?,?,?)
+               ON CONFLICT(node) DO UPDATE SET tx=NULL,ty=NULL,tz=NULL""",
+            tangents,
+        )
         for pf in sector.prefabs:
             if pf.uid in seen:
                 raise ValueError("duplicate prefab")

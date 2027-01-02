@@ -30,7 +30,10 @@ class GreenWaveDebugLogger:
         self._last_sig: tuple[Any, ...] | None = None
 
         if self.enabled:
-            self._open()
+            try:
+                self._open()
+            except OSError:
+                self.close()
 
     def _open(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -107,8 +110,11 @@ class GreenWaveDebugLogger:
             "voice_event": advice.voice_event,
             "voice_dedup": advice.voice_dedup_reason,
         }
-        self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._fh.flush()
+        try:
+            self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._fh.flush()
+        except OSError:
+            self.close()
 
     def close(self) -> None:
         if self._fh is not None:

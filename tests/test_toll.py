@@ -1,5 +1,7 @@
 """RHODES-NAV • SPDX-License-Identifier: GPL-3.0-only. Plaza integration boundaries."""
 
+import math
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -14,8 +16,8 @@ from ets2_greenlight.driving_hud import DrivingHudOverlay
 from ets2_greenlight.map_index import MapIndex
 from ets2_greenlight.models import ChannelStatus, RouteSnapshot, TelemetrySnapshot, TollAdvice
 from ets2_greenlight.toll import TollController
-from ets2_greenlight.toll_data import Zone, classify
-from ets2_greenlight.toll_index import Approach, TollIndex, TollStore, continuation
+from ets2_greenlight.toll_data import Zone, classify, road_bounds
+from ets2_greenlight.toll_index import Approach, Road, TollIndex, TollStore, continuation, road_height
 from ets2_greenlight.voice_pack import VoicePackManager, PcmClip
 
 
@@ -156,6 +158,102 @@ class PlazaTests(unittest.TestCase):
         self.assertFalse(seam(1))
         lines[2] = ()
         self.assertFalse(seam(1))
+
+    def french_approach(self):
+        # Anonymized local node numbers for ee1c0f00, route positions 3–6.
+        index = TollIndex()
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        index._conn = index.side = db
+        db.executescript("""
+            CREATE TABLE nodes(uid INTEGER PRIMARY KEY, qw REAL, qy REAL);
+            INSERT INTO nodes VALUES (4,-0.78557,0.61871),(5,-0.50565,0.86126),(6,-0.18627,0.98250);
+            CREATE TABLE node_tangent(node INTEGER PRIMARY KEY, tx REAL, ty REAL, tz REAL);
+            INSERT INTO node_tangent VALUES
+                (4,-0.97214437,0.00291902,0.23436469),
+                (5,-0.87316627,-0.05093290,-0.48475407),
+                (6,-0.36601370,-0.00000015,-0.93060946);
+            CREATE TABLE roads(start_uid INTEGER, end_uid INTEGER);
+            INSERT INTO roads VALUES (4,5),(5,6);
+        """)
+        xyz = {
+            3: (-13075.773, 76.090, 7924.797), 4: (-13088.773, 76.016, 7934.875),
+            5: (-13326.273, 62.312, 7930.109), 6: (-13526.148, 50.422, 7623.602),
+        }
+        index.get_node_xy = lambda n: xyz[n][::2]
+        index.get_node_xyz = xyz.__getitem__
+        index.first_untrusted_fraction = Mock(return_value=None)
+        index.movement = lambda a, b: ((9, 1, 0, False) if a == 3 else None, "")
+        index.owners = Mock(return_value={9: (0, 0, {"1->0": {}, "0->2": {}}, False)})
+        index.get_directional_road_attrs = lambda a, b: (4, 2, 0, 243.723 if min(a, b) == 4 else 374.084, 0)
+        index.line = index._line
+        index.grade = index._grade
+        return index
+
+    def test_french_connector_needs_one_exit_local_curve_and_matching_motion(self):
+        index = self.french_approach()
+        other = Road((4, 5), index.get_node_xyz(4), index.get_node_xyz(5))
+        last = (3, -13088.159, 7928.535)
+        forward = (-0.97113, 0.23856)
+
+        def seam(previous=last, direction=forward):
+            return continuation(index, (0, 1, 2, 3, 4, 5, 6), 3, other, previous,
+                                -13090.220, 7929.033, forward=direction)
+
+        self.assertTrue(seam())
+        self.assertFalse(seam(direction=(1, 0)))
+        self.assertFalse(seam(previous=(3, -13092, 7929)))
+        self.assertFalse(seam(previous=(2, *last[1:])))
+        owners = index.owners.return_value
+        owners[9][2]["1->2"] = {}
+        self.assertFalse(seam())
+        del owners[9][2]["1->2"]
+        owners[10] = owners[9]
+        self.assertFalse(seam())
+        del owners[10]
+        index.line = Mock(return_value=())
+        self.assertFalse(seam())
+        index.line.return_value = [((index.get_node_xy(4), index.get_node_xy(5)), 0, 1)]
+        self.assertFalse(seam())
+
+    def test_french_descent_uses_arc_fraction_and_reverses_both_tangents(self):
+        index = self.french_approach()
+        # Recorded projections, truck Y and corrected centre Y at frames 482, 570 and 816.
+        for a, fraction, y, expected in (
+            (4, 0.238409041, 74.75472, 74.72676),
+            (5, 0.159078372, 58.40696, 59.30935),
+            (5, 0.526694809, 54.02847, 53.53810),
+        ):
+            p, q = index.get_node_xyz(a), index.get_node_xyz(a + 1)
+            self.assertGreater(abs(y - p[1] - fraction * (q[1] - p[1])), 2)
+            height = road_height(index, a, a + 1, p, q, fraction)
+            self.assertAlmostEqual(height, expected, places=4)
+            self.assertAlmostEqual(road_height(index, a + 1, a, q, p, 1 - fraction), height)
+            self.assertLess(abs(y - height), 1)
+
+    def test_invalid_grade_falls_back_to_linear(self):
+        index = self.french_approach()
+        p, q = index.get_node_xyz(4), index.get_node_xyz(5)
+        for axis in ((None, None, None), (0, 0.99, 0.14), (0, 0, 0)):
+            index.side.execute("UPDATE node_tangent SET tx=?,ty=?,tz=? WHERE node=5", axis)
+            self.assertAlmostEqual(road_height(index, 4, 5, p, q, 0.25), 72.59)
+        index.side.execute("DELETE FROM node_tangent")
+        self.assertIsNone(index.grade(4, 5))
+
+    def test_bowed_competitor_outside_endpoint_box_respects_direction_and_level(self):
+        # Both endpoints lie at Z=0. The curve approaches Z=20 at its midpoint.
+        start, end = math.pi / 8, 3 * math.pi / 8
+        bounds = road_bounds(9, 0, 0, 100, 0, 112, math.cos(start), math.sin(start),
+                             math.cos(end), math.sin(end))
+        self.assertGreater(bounds[4], 20)
+        road = Road((1, 2), (0, 0, 0), (100, 0, 0))
+        index = Mock()
+        index.grade.return_value = None
+        index.line.return_value = [(((49, 20), (51, 20)), 0.49, 0.51)]
+        self.assertEqual(road.error(50, 0, 21, 1, 0, index=index), 1)
+        self.assertEqual(road.error(50, 0, 1, 1, 0, index=index), 1)
+        self.assertEqual(road.error(50, 0, 21, -1, 0, index=index), math.inf)
+        self.assertEqual(road.error(50, 3, 21, 1, 0, index=index), math.inf)
 
     def test_hide_event_preserves_rejection_and_last_visible_distance(self):
         for i in range(13):

@@ -2,6 +2,10 @@
 
 [协作规范](../AGENTS.md) · [主交接书](MASTER_HANDOFF.md) · [迁移记录](DOCUMENT_MIGRATION.md) · [使用说明](../README.md) · [软件许可](../LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)
 
+## v1.5.4-beta 收费站提醒修复与行车日志导出
+
+2027-01-02 · [发行记录与升级验收](versions/v1.5.4-beta/HANDOFF.md) · [版本说明](releases/v1.5.4-beta.md) · [日志系统、导航快照与压力验证](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [更新日志](releases/CHANGELOG.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
+
 ## v1.5.3-beta 收费站兼容性修复
 
 2027-01-02 · Windows x64 便携包已完成本地生产签名、验签、资源检查与 v1.5.2-beta 隔离升级。打包版实驾待验。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [构建与验收](versions/v1.5.3-beta/HANDOFF.md) · [版本说明](releases/v1.5.3-beta.md) · [更新日志](releases/CHANGELOG.md)

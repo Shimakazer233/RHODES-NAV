@@ -16,7 +16,7 @@
 
 ## 当前状态与交接入口
 
-**2027-01-02 · v1.5.4-beta Windows x64 便携版。** 收费站接缝与纵坡、语音中断、图标可信恢复和悬浮窗负纵坐标已修复。首次使用自动重建 v5 收费附表。行车日志按帧和事件独立轮转，可从诊断界面导出历史会话。366 项回归、生产签名、成品启动和 v1.5.3-beta 隔离升级验证通过。[版本记录](versions/v1.5.4-beta/HANDOFF.md) · [发布说明](releases/v1.5.4-beta.md) · [行车日志验收](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
+**2027-01-02 · v1.5.4-beta Windows x64 便携版已在 GitHub 和 Gitee 正式发布。** 收费站接缝与纵坡、语音中断、图标可信恢复和悬浮窗负纵坐标已修复。首次使用自动重建 v5 收费附表。行车日志按帧和事件独立轮转，可从诊断界面导出历史会话。发行提交 `7f0108a`，366 项回归通过。两端匿名回读与 Ed25519 验签通过。v1.5.3-beta 正式程序从 Gitee 在线更新至本版，配置与模拟语音文件全部保留，复查无重复更新。[版本记录](versions/v1.5.4-beta/HANDOFF.md) · [发布说明](releases/v1.5.4-beta.md) · [行车日志验收](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
 
 **2027-01-02 · v1.5.3-beta 签名发行包已完成，打包版待实驾。** 四件套位于 `dist/candidate-20270102-v153-signed-6df1781a/`，ZIP SHA-256 为 `6df1781ad790bd985b0d438dd352d0436f537af80c3b7e6acd1bf4d4d6154272`。成品核实两项修复均已打入，完整回归 312 项通过。新版 EXE 自检、签名验证与旧版三种地图模式配置载入通过，隔离升级 `healthy`，冲突 0。[GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [构建与验收](versions/v1.5.3-beta/HANDOFF.md) · [版本说明](releases/v1.5.3-beta.md)
 

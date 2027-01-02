@@ -29,3 +29,20 @@
 客户端按四个精确文件名查找唯一的 `assets` 记录，要求 `browser_download_url` 与仓库、标签和文件名组成的标准 HTTPS 地址一致。下载允许跳转至同仓库的 `attach_files/<编号>/download/<文件名>`，随后可到 `foruda.gitee.com/attach_file/`。清单与签名先验，下载时核对校验文件和 ZIP，安装前再验四件套。
 
 v1.5.2-beta 历史发行中 ZIP、清单和签名由浏览器补传。实测 v1.5.2-beta 和 v1.5.3-beta 的 API 附件字段均通过客户端检查，按原客户端网络规则匿名回读 v1.5.2-beta 四件套，30,381,217 字节 ZIP 通过签名和摘要验证。浏览器上传可用于补齐缺件，前提是 Gitee 生成上述正式发行附件并能匿名下载。
+
+## 双平台发布复核
+
+2027-01-02，GitHub 与 Gitee 正式公开发行，均为 `prerelease=false`。两个远端的附注标签对象为 `6b08666ac82bcb8ae11a668ea86d3b62fdcb224b`，均解析至 [发行提交 7f0108a](https://github.com/Shimakazer233/RHODES-NAV/commit/7f0108a1efb34723152bac76c612bbc7c54eab0c)。发布时两端 main 同步至该提交，后续验收文档独立提交。恢复发行源码请使用 `v1.5.4-beta` 标签。
+
+1. GitHub 先上传四件套至草稿，确认附件齐全后公开，并设为最新发行。GitHub 默认域名解析地址一度连接重置，本次 Git 传输使用 GitHub 公布的另一服务地址，保留原域名与 HTTPS 证书校验。
+2. [首次同步](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/53241832822) 已推送 Gitee 分支与标签、创建发行版并上传校验文件。ZIP 在 168 秒内仅发送 6,422,528 / 30,493,657 字节。确认工作流已取消后，复用 Chrome 登录，在 Gitee 现有发行版 `1560349` 的编辑页补传同一套 ZIP、签名清单及签名。
+3. [复核任务](https://github.com/Shimakazer233/RHODES-NAV/actions/runs/53242495959) 关闭强制替换，四件均跳过重复上传。核对标题、正文、标签、公开状态和附件，执行远端下载及验签，结果为 `ok=true`、`signature_verified=true`。匿名 API 回读的四个附件名称和下载地址均通过旧版客户端检查。
+4. 本机从 GitHub 公开地址匿名下载四件套，各跟随一次重定向后返回 HTTP 200。Gitee 四件套由下述旧版正式更新器匿名下载。两组逐件核对大小、SHA-256 和完整字节，均与签名原件相同。新版 EXE 对两组分别执行 `--verify-release`，均返回 `verified=true`。
+
+## 旧版正式程序在线更新
+
+在 `build/v154-20270102-release/online/RHODES/` 解压已验签的 v1.5.3-beta 正式包，使用合成配置和模拟自建语音目录。游戏暂停，选择纯 SDK 模式，提前量 4.5 秒，收费提醒及收费语音开关启用，限速窗纵坐标 −1，关闭测试录制和主语音。
+
+- 从正式程序界面点击「检查更新」，客户端通过 Gitee 公开 API 发现 v1.5.4-beta，显示 29.1 MiB、签名已验证。点击「立即更新」后由客户端完成真实下载、校验、外部助手交接和原位置重启。
+- 事务为 `healthy`，冲突 0。实际窗口版本为 v1.5.4-beta，更新结果页确认成功。新旧目录分别校验 1,169 个受管文件。配置与模拟自建语音目录共 107 个文件，逐字节与升级前一致。负责人也确认可正常更新。
+- 升级后的同一 EXE 通过 `--check-update` 再次访问 Gitee，返回 `local=remote=v1.5.4-beta`、`available=false`、`size=0`。本机证据包括 `new-online-check.json`、`release-metadata.json`、`github-public-verified.json`、`online/` 下的升级事务、健康报告、旧目录备份及四件套。保留原生产公钥和全部更新校验流程。

@@ -4,7 +4,7 @@
 
 ## v1.5.4-beta 收费站提醒修复与行车日志导出
 
-2027-01-02 · [发行记录与升级验收](versions/v1.5.4-beta/HANDOFF.md) · [版本说明](releases/v1.5.4-beta.md) · [日志系统、导航快照与压力验证](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [更新日志](releases/CHANGELOG.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
+2027-01-02 · 双平台已发布 `7f0108a`，旧版在线升级及同版本复查通过。 [发行记录与升级验收](versions/v1.5.4-beta/HANDOFF.md) · [版本说明](releases/v1.5.4-beta.md) · [日志系统、导航快照与压力验证](testing/V1.5.4_DRIVING_LOG_REPORT.md) · [更新日志](releases/CHANGELOG.md) · [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.4-beta)
 
 ## v1.5.3-beta 收费站兼容性修复
 

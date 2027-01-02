@@ -12,6 +12,8 @@
 - 逐帧记录默认 20 MiB × 5 段，关键事件独立保留。各段首次有效导航保存完整路线，重算、取消和重新规划时同步更新。
 - 诊断窗口可直接选择会话，后台导出脱敏 ZIP，标明轮转和覆盖范围。离线回放兼容历史单文件、留存分段和导出包。
 
+2027-01-02 已发布。两端四件套匿名回读和验签通过，v1.5.3-beta 正式程序在线升级成功，再次检查无可用更新。[发布复核](../versions/v1.5.4-beta/HANDOFF.md#双平台发布复核)
+
 ## [1.5.3-beta] - 2027-01-02
 
 [GitHub](https://github.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [Gitee](https://gitee.com/Shimakazer233/RHODES-NAV/releases/tag/v1.5.3-beta) · [版本说明](v1.5.3-beta.md) · [构建与验收](../versions/v1.5.3-beta/HANDOFF.md)
